@@ -80,6 +80,52 @@ publishes that version's section as the release's notes. The format follows
   in the game's settings instead of fixing it at every start, and shows whichever was chosen
   last, there or here. Your cap stays what it was: the next start writes it there once. 50 is
   the game at 60 held at 50 until the game is closed.
+- *Graphics › In the game (F10)*: the rest of the Picture page of the menu in the game, to set
+  before playing: frame generator, texture detail, the game's own render scale, temporal
+  anti-aliasing, motion blur with its limit and strength, gamma and sync interval, in English or
+  Portuguese. They are the same settings as the menu's, made from the same list: a change here
+  or there, the last one is kept. One that a variable fixes for the game says so and is not
+  changed; while the game runs they wait. The menu's untested options stay in the menu.
+- *Upscaler mode* has *Native (DLAA)*, in the launcher and in F10: DLSS or FSR at the output's
+  own size, for the sharpest picture at the highest cost to the card (and memory for targets of
+  the output's size). Off unless chosen; not yet played, and not tried on a Series S at 4K.
+
+### Comfort and pads
+
+- With *Symbols in the game* on *Automatic*, a key held down for good (one stuck, or a virtual
+  key an RGB or macro program keeps pressed) no longer turns the button prompts back to the
+  keyboard's every time the pad is let go: only a key pressed anew does.
+- When no frame begins for a while (the game waiting on its own streaming), its watchdog is fed
+  for up to two minutes instead of ending the game after 30 seconds. A game that has really
+  stopped still ends with its crash screen, half a minute after those two minutes
+  (`WHISKEY_STALL_FEED_S`, in seconds; `0` goes back).
+- The menu in the game (F10) has *Quit game* at the end of its Picture page: it closes the game
+  as closing its window does (suspended as on the console, the shaders made kept). It asks first:
+  A or Enter once more quits, any other key keeps playing. What the game has not saved is lost,
+  as with the window.
+- The mouse pointer hides over the game when a pad button or stick is pressed, as a console
+  shows none, and comes back as soon as the mouse moves or a key is pressed
+  (`WHISKEY_HIDE_PAD_CURSOR=0` keeps it shown).
+- A pad left aside no longer rumbles, and a DualSense's triggers no longer push back, while you
+  play on the keyboard and the mouse: the feedback follows the device in use and comes back
+  with the pad's next press. *Controller › Vibration › Only on the pad in use* turns it off.
+- Under Linux (Proton, Wine), the shader cache no longer keeps every old driver's or Proton's
+  set of compiled pipelines: once a run has written its own, the sets of hosts no longer run
+  are deleted, all but the most recent other, and the log says how much was freed
+  (`WHISKEY_CACHE_PRUNE=0` keeps them). On Windows nothing changes: a new driver already
+  replaces its entries in place, and translated shaders cannot be told apart by version.
+
+> Ideas from VODKA's open pull requests, written again for Whiskey. Built and unit-tested; **not
+> yet played in the game**.
+
+### The menu in the game (F10)
+
+- In Portuguese as well as English: its pages, every option's name and what it does (the
+  untested ones too), the values, when a change takes effect and its messages, in the launcher's
+  own words for the options both have. It follows the launcher's language, and its new first
+  option, *Language / Idioma*, changes it at once and keeps it in the game's settings. The
+  status lines of DLSS, frame generation, Reflex, sharpening and texture detail are still in
+  English. Not yet seen in the game.
 
 ## [0.1.0] - 2026-12-15
 

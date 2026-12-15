@@ -1550,9 +1550,11 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
-        self.keep(index, None);
         self.set_shift(index, 0);
-        let Some(host) = host() else { return };
+        let Some(host) = host() else {
+            self.keep(index, None);
+            return;
+        };
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -1574,6 +1576,10 @@ impl HostHeap {
             )
         };
         crate::shows::wrote(self.cpu(index), None, "null");
+        // Last, as `null_raw_at` does: the old resource is retired for the
+        // submissions running when it is let go, and one that starts before
+        // the null view is written may still read it through the slot.
+        self.keep(index, None);
     }
 
     /// The shader-visible handle of slot `index`.

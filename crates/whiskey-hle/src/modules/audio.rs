@@ -455,6 +455,9 @@ struct Voice {
     skip: usize,
     ended: bool,
     trace: Trace,
+    /// The bytes of the frame being decoded, kept from frame to frame
+    /// (`xma::read_frame_into`): one buffer for the voice, not one a frame.
+    frame: Vec<u8>,
 }
 
 /// What a voice did, for the debug log when it is disabled.
@@ -639,6 +642,7 @@ impl Xma {
                 ended_ms: None,
                 stall_said: false,
             },
+            frame: Vec::new(),
         });
         *lock(&slot.ring) = Taken::default();
         drop(voice);
@@ -976,7 +980,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
-    let frame = xma::read_frame(data, at);
+    let frame = xma::read_frame_into(data, at, &mut voice.frame);
     drop(input);
     let Some(frame) = frame else {
         // This input is used up.
@@ -989,13 +993,13 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     });
     let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+    if let Err(e) = decoder.decode(&voice.frame, frame.bits, &mut pcm) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
                 at,
                 bits = frame.bits,
-                head = ?&frame.data[..frame.data.len().min(8)],
+                head = ?&voice.frame[..voice.frame.len().min(8)],
                 %e,
                 "XMA frame: did not decode"
             );
@@ -1498,6 +1502,7 @@ mod tests {
                 ended_ms: None,
                 stall_said: false,
             },
+            frame: Vec::new(),
         }
     }
 

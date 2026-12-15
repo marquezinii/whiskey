@@ -104,27 +104,80 @@ impl Cursor<'_> {
     }
 }
 
+/// What [`read_frame_into`] tells of the frame it read: [`Frame`] without its
+/// bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameMeta {
+    pub bits: usize,
+    pub start: usize,
+    pub next: Option<usize>,
+}
+
 /// Reads the frame starting at bit `start` (a frame start inside a packet's
 /// payload) of `data`, a buffer of whole packets of one stream.
 pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
-    let mut cursor = Cursor { data, pos: start };
-    let bits = cursor.bits(LENGTH_BITS)? as usize;
-    if bits <= LENGTH_BITS as usize || bits == 0x7fff {
-        return None;
-    }
-    let mut out = vec![0u8; bits.div_ceil(8)];
-    let mut cursor = Cursor { data, pos: start };
-    for i in 0..bits {
-        out[i / 8] |= (cursor.bit()? as u8) << (7 - i % 8);
-    }
-    let end = cursor.pos;
-    let next = next_frame(data, start, end);
+    let mut out = Vec::new();
+    let FrameMeta { bits, start, next } = read_frame_into(data, start, &mut out)?;
     Some(Frame {
         data: out,
         bits,
         start,
         next,
     })
+}
+
+/// [`read_frame`] into `out` (emptied first; on `None` what it holds is no
+/// frame), so that a decoder that reads frame after frame keeps one buffer. The bytes are copied a packet's run at a time, shifted
+/// into place when the frame does not start on a byte, where they were
+/// gathered one bit at a time into a new buffer per frame; the bytes are the
+/// same (`a_frame_read_by_bytes_is_the_frame_read_by_bits`).
+pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<FrameMeta> {
+    out.clear();
+    let mut cursor = Cursor { data, pos: start };
+    let bits = cursor.bits(LENGTH_BITS)? as usize;
+    if bits <= LENGTH_BITS as usize || bits == 0x7fff {
+        return None;
+    }
+    out.reserve(bits.div_ceil(8));
+    let mut cursor = Cursor { data, pos: start };
+    let mut bytes = bits / 8;
+    while bytes > 0 {
+        // Into the next packet of this stream first, as `Cursor::bit` steps.
+        if cursor.pos.is_multiple_of(PACKET_BITS) {
+            let previous = cursor.pos / PACKET_BITS;
+            if previous > 0 {
+                let skip = packet(data, previous - 1)?.skip as usize;
+                cursor.pos = (previous + skip) * PACKET_BITS;
+            }
+            cursor.pos += HEADER_BITS;
+        }
+        let room = (PACKET_BITS - cursor.pos % PACKET_BITS) / 8;
+        if room == 0 {
+            // Fewer than 8 bits left in the packet: this byte spans two.
+            out.push(cursor.bits(8)? as u8);
+            bytes -= 1;
+            continue;
+        }
+        let n = bytes.min(room);
+        let at = cursor.pos / 8;
+        let shift = cursor.pos % 8;
+        if shift == 0 {
+            out.extend_from_slice(data.get(at..at + n)?);
+        } else {
+            // The last byte's high bits are still this packet's: the run
+            // ends `8 - shift` bits or more before the packet does.
+            let run = data.get(at..at + n + 1)?;
+            out.extend(run.windows(2).map(|pair| pair[0] << shift | pair[1] >> (8 - shift)));
+        }
+        cursor.pos += n * 8;
+        bytes -= n;
+    }
+    let tail = (bits % 8) as u32;
+    if tail != 0 {
+        out.push((cursor.bits(tail)? << (8 - tail)) as u8);
+    }
+    let next = next_frame(data, start, cursor.pos);
+    Some(FrameMeta { bits, start, next })
 }
 
 /// Where the frame after the one at `start`..`end` begins: right after it,
@@ -138,10 +191,11 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
     while at < start {
         let mut cursor = Cursor { data, pos: at };
         let bits = cursor.bits(LENGTH_BITS)? as usize;
-        // The same rule as `read_frame`: a length that does not cover its own
-        // field is not a frame. A zero length would never move `at`, so a
-        // damaged packet would loop here for good.
-        if bits <= LENGTH_BITS as usize {
+        // The same rule as `read_frame_into`: a length that does not cover its
+        // own field is not a frame, and `0x7fff` is the end-of-packet
+        // sentinel, not a length to step over. A zero length would never move
+        // `at`, so a damaged packet would loop here for good.
+        if bits <= LENGTH_BITS as usize || bits == 0x7fff {
             return None;
         }
         at += bits;
@@ -1131,6 +1185,108 @@ fn to_i16(v: f32) -> i16 {
     // round up once biased; the scaling by a power of two is exact.
     let scaled = f64::from(v) * 32768.0;
     (scaled + 0.5_f64.copysign(scaled)) as i16
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    /// The frame read as it was before `read_frame_into`: bit by bit, into a
+    /// new buffer.
+    fn read_frame_by_bits(data: &[u8], start: usize) -> Option<Frame> {
+        let mut cursor = Cursor { data, pos: start };
+        let bits = cursor.bits(LENGTH_BITS)? as usize;
+        if bits <= LENGTH_BITS as usize || bits == 0x7fff {
+            return None;
+        }
+        let mut out = vec![0u8; bits.div_ceil(8)];
+        let mut cursor = Cursor { data, pos: start };
+        for i in 0..bits {
+            out[i / 8] |= (cursor.bit()? as u8) << (7 - i % 8);
+        }
+        let next = next_frame(data, start, cursor.pos);
+        Some(Frame { data: out, bits, start, next })
+    }
+
+    fn put_bits(data: &mut [u8], at: usize, n: u32, value: u32) {
+        for i in 0..n as usize {
+            let bit = (value >> (n as usize - 1 - i)) & 1;
+            let (byte, shift) = ((at + i) / 8, 7 - (at + i) % 8);
+            data[byte] = data[byte] & !(1 << shift) | (bit as u8) << shift;
+        }
+    }
+
+    /// `packets` packets of noise, each with a header of its own: frames,
+    /// where the first begins, and how many packets of other streams follow.
+    fn noise_packets(seed: u64, packets: usize) -> Vec<u8> {
+        let mut state = seed | 1;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut data: Vec<u8> = (0..packets * PACKET_BYTES).map(|_| next() as u8).collect();
+        for p in 0..packets {
+            let r = next();
+            let frames = (r % 8) as u32;
+            let first = ((r >> 8) % (PACKET_BITS - HEADER_BITS) as u64) as u32;
+            let skip = if (r >> 40).is_multiple_of(4) { (r >> 44) as u32 % 3 } else { 0 };
+            let header = frames << 26 | first << 11 | skip;
+            data[p * PACKET_BYTES..p * PACKET_BYTES + 4].copy_from_slice(&header.to_be_bytes());
+        }
+        data
+    }
+
+    #[test]
+    fn a_frame_read_by_bytes_is_the_frame_read_by_bits() {
+        let mut out = Vec::new();
+        let mut read = 0;
+        for seed in 1..=6u64 {
+            let data = noise_packets(seed * 0x9e37_79b9_7f4a_7c15, 5);
+            // Every 37th bit of the first packets' payload: every shift, and
+            // the lengths the noise holds, frames crossing into the next
+            // packet and over other streams' packets among them.
+            for start in (HEADER_BITS..3 * PACKET_BITS).step_by(37).filter(|s| s % PACKET_BITS >= HEADER_BITS) {
+                let by_bits = read_frame_by_bits(&data, start);
+                let meta = read_frame_into(&data, start, &mut out);
+                match (&by_bits, meta) {
+                    (None, None) => {}
+                    (Some(f), Some(m)) => {
+                        assert_eq!((f.bits, f.start, f.next), (m.bits, m.start, m.next), "seed {seed} start {start}");
+                        assert_eq!(f.data, out, "seed {seed} start {start}");
+                        read += 1;
+                    }
+                    _ => panic!("seed {seed} start {start}: one read a frame and the other did not"),
+                }
+                // `read_frame` is the same read.
+                let whole = read_frame(&data, start);
+                assert_eq!(whole.map(|f| (f.data, f.bits, f.next)), by_bits.map(|f| (f.data, f.bits, f.next)));
+            }
+        }
+        assert!(read > 1_000, "the noise gave too few frames to compare: {read}");
+    }
+
+    #[test]
+    fn a_frame_cut_off_by_the_end_of_the_buffer_is_not_read() {
+        let mut data = noise_packets(7, 2);
+        // A frame of the longest length at the last bits of the last packet.
+        let start = 2 * PACKET_BITS - 100;
+        put_bits(&mut data, start, LENGTH_BITS, 0x7ffe);
+        assert!(read_frame_by_bits(&data, start).is_none());
+        assert!(read_frame_into(&data, start, &mut Vec::new()).is_none());
+    }
+
+    #[test]
+    fn the_next_frame_is_not_looked_for_past_an_end_of_packet_sentinel() {
+        let mut data = vec![0u8; 2 * PACKET_BYTES];
+        data[0..4].copy_from_slice(&(3u32 << 26).to_be_bytes());
+        data[PACKET_BYTES..PACKET_BYTES + 4].copy_from_slice(&(1u32 << 26).to_be_bytes());
+        put_bits(&mut data, HEADER_BITS, LENGTH_BITS, 0x7fff);
+        put_bits(&mut data, HEADER_BITS + 64, LENGTH_BITS, 40);
+        assert_eq!(next_frame(&data, HEADER_BITS + 64, HEADER_BITS + 104), None);
+        assert_eq!(read_frame(&data, HEADER_BITS + 64).unwrap().next, None);
+    }
 }
 
 #[cfg(test)]

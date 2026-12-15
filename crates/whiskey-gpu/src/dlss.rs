@@ -1442,10 +1442,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+            // No NaN or infinity reaches NGX: one spreads through the temporal history as
+            // blobs of a flat colour that stay for many frames. (The pre-exposure is made
+            // sound below, `usable_pre_exposure`.)
+            let (jitter, scale, frame_ms) = (sound_jitter(jitter), sound_vectors_scale(scale), sound_frame_ms(frame_ms));
             map.set_f32(c"Jitter.Offset.X", jitter[0]);
             map.set_f32(c"Jitter.Offset.Y", jitter[1]);
-            map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
-            map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
+            map.set_f32(c"MV.Scale.X", scale[0]);
+            map.set_f32(c"MV.Scale.Y", scale[1]);
             map.set_i32(c"Reset", i32::from(reset));
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
@@ -1476,8 +1480,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     vectors: title_vectors,
                     render,
                     upscale,
-                    vectors_scale: scale,
-                    jitter,
+                    // As NGX was given them: frame generation's inputs of this frame are
+                    // the upscaler's.
+                    vectors_scale: sound_vectors_scale(scale),
+                    jitter: sound_jitter(jitter),
                     reset,
                     planes: [read(desc, 0x19C), read(desc, 0x1A0)],
                     fov: read(desc, 0x1A4),
@@ -1554,6 +1560,37 @@ pub(crate) fn report(frames: f64) {
 /// flicker the picture DLSS hands back. Before, only an exact 0 was replaced.
 fn usable_pre_exposure(pre_exposure: f32) -> f32 {
     if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 }
+}
+
+/// A jitter offset that is not finite is none (0).
+fn sound_jitter(jitter: [f32; 2]) -> [f32; 2] {
+    jitter.map(|v| if v.is_finite() { v } else { 0.0 })
+}
+
+/// A motion vector scale of 0 or not finite is 1 (the vectors taken as they are); a finite
+/// negative one is the title's and stays. Before, only an exact 0 was replaced.
+fn sound_vectors_scale(scale: [f32; 2]) -> [f32; 2] {
+    scale.map(|v| if v.is_finite() && v != 0.0 { v } else { 1.0 })
+}
+
+/// A frame time that is negative or not finite is a 60 Hz frame's.
+fn sound_frame_ms(frame_ms: f32) -> f32 {
+    if frame_ms.is_finite() && frame_ms >= 0.0 { frame_ms } else { 16.667 }
+}
+
+#[cfg(test)]
+#[test]
+fn no_nan_or_infinity_reaches_ngx() {
+    assert_eq!(sound_jitter([0.25, -0.5]), [0.25, -0.5]);
+    assert_eq!(sound_jitter([f32::NAN, f32::INFINITY]), [0.0, 0.0]);
+    assert_eq!(sound_vectors_scale([-1.0, -0.5]), [-1.0, -0.5]);
+    assert_eq!(sound_vectors_scale([0.0, -0.0]), [1.0, 1.0]);
+    assert_eq!(sound_vectors_scale([f32::NAN, f32::NEG_INFINITY]), [1.0, 1.0]);
+    assert_eq!(sound_frame_ms(8.3), 8.3);
+    assert_eq!(sound_frame_ms(0.0), 0.0);
+    assert_eq!(sound_frame_ms(-1.0), 16.667);
+    assert_eq!(sound_frame_ms(f32::NAN), 16.667);
+    assert_eq!(sound_frame_ms(f32::INFINITY), 16.667);
 }
 
 #[cfg(test)]

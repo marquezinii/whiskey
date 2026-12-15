@@ -151,6 +151,32 @@ impl Pending {
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
     fn make(&self) {
+        self.catch_make(|| self.make_inner());
+    }
+
+    /// Runs `make` (this pipeline's making), and if it panics publishes the
+    /// pipeline as one that cannot be made and wakes those waiting for it.
+    /// Unwound past here, the panic ended the worker (one fewer for the rest
+    /// of the run) or the title's thread that made it, and left the pipeline
+    /// unpublished: its waiters slept until their budget ran out at every
+    /// draw, and the count of the queued ([`WAITING`]) never came down. The
+    /// caller counts the pipeline after this returns, as after a making.
+    fn catch_make(&self, make: impl FnOnce()) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).is_ok() {
+            return;
+        }
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        // (Made before the panic: what it holds stays.)
+        let unavailable = match self.made.get() {
+            Some(made) => made.is_none(),
+            None => self.made.set(None).is_ok(),
+        };
+        done.notify_all();
+        tracing::error!(pipeline = %self.key, unavailable, "pipeline: making panicked");
+    }
+
+    fn make_inner(&self) {
         if self.made.get().is_some() {
             return;
         }
@@ -699,9 +725,57 @@ fn tell_episode() {
     );
 }
 
+/// How long no frame may begin before the watchdog is fed for it ([`feeds_stall`]).
+const STALL_AFTER: Duration = Duration::from_secs(2);
+
+/// How long the watchdog is fed at most while no frame begins
+/// (`WHISKEY_STALL_FEED_S`, seconds, read once; `0` never, as before): 120.
+fn stall_cap() -> Duration {
+    static CAP: OnceLock<Duration> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let s = std::env::var("WHISKEY_STALL_FEED_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(120);
+        Duration::from_secs(s)
+    })
+}
+
+/// Whether the watchdog is fed because no frame has begun for `still`: from
+/// [`STALL_AFTER`] until `cap`, then no longer (a zero `cap`: never).
+///
+/// A run stopped mid-city with the pipeline queue empty and no title thread
+/// in a wait of ours: the title's main thread waited on an event of its
+/// own and every thread of the layer was idle. Nothing fed the watchdog,
+/// and it ended the run after 30 s, where streaming that catches up would
+/// have let the title go on (VODKA's open pull request #2983). Fed for as
+/// long as no frame begins, a title that has stopped for good would never
+/// end: its window would stay frozen, with no crash screen to say what
+/// happened. So the feeding stops at the cap, and the watchdog's 30 s run
+/// from there as before.
+fn feeds_stall(still: Duration, cap: Duration) -> bool {
+    !cap.is_zero() && still >= STALL_AFTER && still < cap
+}
+
+#[test]
+fn a_frozen_frame_is_fed_for_from_two_seconds_up_to_the_cap() {
+    let s = Duration::from_secs;
+    let cap = s(120);
+    assert!(!feeds_stall(Duration::from_millis(1500), cap), "a slow frame is no stall");
+    assert!(feeds_stall(s(2), cap) && feeds_stall(s(119), cap));
+    assert!(!feeds_stall(s(120), cap) && !feeds_stall(s(600), cap), "past the cap a hang ends the game");
+    assert!(!feeds_stall(s(30), Duration::ZERO), "0 turns it off");
+}
+
+/// What the feeder last said of a stretch without frames.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stall {
+    None,
+    Fed,
+    Capped,
+}
+
 /// Starts, once, the thread that feeds the title's watchdog twice a second
 /// while pipelines are queued or being made ([`WAITING`]) or a title thread
-/// waits for one, or all the time ([`feeds_always`]) (its heartbeat changes,
+/// waits for one, while no frame has begun for a while ([`feeds_stall`],
+/// up to a cap), or all the time ([`feeds_always`]) (its heartbeat changes,
 /// as when the title advances: the watchdog ends the title after 30 seconds
 /// without a change), and ends the wait episodes ([`end_episode`]).
 ///
@@ -717,22 +791,52 @@ fn feeder() {
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("whiskey-watchdog-feed".into()).spawn(|| {
             let mut fed = false;
+            let (mut last_frame, mut still_since, mut stall) = (u64::MAX, Instant::now(), Stall::None);
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 let at = HEARTBEAT.load(Ordering::Relaxed);
-                if at != 0
-                    && (WAITING.load(Ordering::Relaxed) != 0
-                        || IN_WAIT.load(Ordering::Relaxed) != 0
-                        || AT_PHASES.load(Ordering::Relaxed)
-                        || feeds_always())
-                {
+                let frame = crate::frame::current();
+                if frame != last_frame {
+                    if stall != Stall::None {
+                        tracing::info!(
+                            s = still_since.elapsed().as_secs(),
+                            "title's watchdog: a frame began again after a stretch without one"
+                        );
+                    }
+                    (last_frame, still_since, stall) = (frame, Instant::now(), Stall::None);
+                }
+                let cap = stall_cap();
+                let still = still_since.elapsed();
+                let stalled = at != 0 && feeds_stall(still, cap);
+                if stalled && stall == Stall::None {
+                    stall = Stall::Fed;
+                    tracing::info!(
+                        frame,
+                        cap_s = cap.as_secs(),
+                        "title's watchdog: no frame has begun for 2 s; fed while none does, up to the cap \
+                         (WHISKEY_STALL_FEED_S)"
+                    );
+                } else if at != 0 && !cap.is_zero() && still >= cap && stall != Stall::Capped {
+                    stall = Stall::Capped;
+                    tracing::warn!(
+                        frame,
+                        cap_s = cap.as_secs(),
+                        "title's watchdog: no frame has begun for the whole cap; no longer fed for it, so a title \
+                         that stopped for good ends as it did before (WHISKEY_STALL_FEED_S)"
+                    );
+                }
+                let making = WAITING.load(Ordering::Relaxed) != 0
+                    || IN_WAIT.load(Ordering::Relaxed) != 0
+                    || AT_PHASES.load(Ordering::Relaxed)
+                    || feeds_always();
+                if at != 0 && (making || stalled) {
                     // SAFETY: the heartbeat of this build of the title
                     // (`whiskey_loader::watchdog_heartbeat`), an aligned
                     // 8-byte value in its mapped data; the title only
                     // stores times there and compares them.
                     unsafe { (*(at as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
                     FEEDS.fetch_add(1, Ordering::Relaxed);
-                    if !fed {
+                    if !fed && making {
                         fed = true;
                         if feeds_always() {
                             tracing::info!("title's watchdog: fed for the whole run (GPU-based validation is on)");
@@ -1680,7 +1784,18 @@ fn say_drained() {
 
 #[cfg(test)]
 mod tests {
-    use super::{HISTORY, hold_for_needed, in_play};
+    use super::{HISTORY, Pending, hold_for_needed, in_play};
+
+    #[test]
+    fn a_making_that_panics_publishes_the_pipeline_as_not_made() {
+        let p = Pending::new(Vec::new(), None);
+        p.catch_make(|| panic!("a making that panics"));
+        assert!(matches!(p.made.get(), Some(None)));
+        // A making that went on: nothing changes.
+        let q = Pending::new(Vec::new(), None);
+        q.catch_make(|| {});
+        assert!(q.made.get().is_none());
+    }
 
     #[test]
     fn a_first_start_holds_for_every_pipeline() {

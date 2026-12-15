@@ -20,6 +20,10 @@
 // THE SOFTWARE.
 //
 
+// Whiskey: this is AMD's D3D12 Memory Allocator under the MIT licence above,
+// with changes of Whiskey's, which are GPL-3.0-or-later as the rest of Whiskey
+// is; each is marked "Whiskey:" where it is made, with where it comes from.
+
 #include "D3D12MemAlloc.h"
 
 #include <combaseapi.h>
@@ -4875,8 +4879,19 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     else
         sizeForNextList += smallSizeStep;
 
-    UINT32 nextListIndex = 0;
-    UINT32 prevListIndex = 0;
+    // Whiskey: both start past the last list, not at list 0 (from clancy-larp
+    // 8ae3a24 and 36f87af by ka1qux, GPL-3.0-or-later). FindFreeBlock leaves an
+    // index alone when no list from its size up has a free block; the full
+    // search below then starts from the end and walks nothing, where from 0 it
+    // walked every free block of the heap, all of them too small for this
+    // request (a heap with no room refused each placement only after that walk:
+    // on a card at its budget, at every texture made). It walks nothing only
+    // where no list past the one allocSize falls in has a free block; that one
+    // the best-fit search has walked, and the lists below it hold only smaller
+    // blocks, so the block found is the same. prevListIndex is read only with a
+    // block FindFreeBlock found, which sets it.
+    UINT32 nextListIndex = m_ListsCount;
+    UINT32 prevListIndex = m_ListsCount;
     Block* nextListBlock = NULL;
     Block* prevListBlock = NULL;
 

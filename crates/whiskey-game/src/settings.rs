@@ -51,6 +51,11 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// The language of the menu over the game (`whiskey_hle::settings`):
+    /// 0 English, 1 Portuguese. Its default is the launcher's, which it
+    /// passes as `WHISKEY_LANGUAGE` (not a variable that wins over the
+    /// file: the menu changes it while the game runs).
+    Language,
 }
 
 impl Target {
@@ -67,6 +72,21 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::Language => Some("launcher's"),
+        }
+    }
+
+    /// [`Target::layer_default`] in Portuguese.
+    pub const fn layer_default_portuguese(self) -> Option<&'static str> {
+        match self {
+            Target::Field { .. } | Target::OutputSize { .. } => None,
+            Target::Upscaler | Target::FrameGenerator => Some("DLSS ou FSR"),
+            Target::UpscalerScale => Some("desempenho"),
+            Target::Sharpening => Some("desligado"),
+            Target::Reflex => Some("ligado"),
+            Target::FrameGeneration => Some("desligado"),
+            Target::TextureDetail => Some("completo"),
+            Target::Language => Some("do launcher"),
         }
     }
 
@@ -81,7 +101,8 @@ impl Target {
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => false,
+            | Target::TextureDetail
+            | Target::Language => false,
         }
     }
 }
@@ -243,6 +264,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("WHISKEY_RESOLUTION"),
     },
     Setting {
+        key: "language",
+        page: Page::Picture,
+        label: "Language / Idioma",
+        about: "The language of this menu: English or Portuguese (Brazil). Its default is the launcher's.",
+        target: Target::Language,
+        choices: &[c("en", 0.0), c("pt-br", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "frame_rate",
         page: Page::Picture,
         label: "Frame-rate cap",
@@ -269,9 +300,12 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS or FSR upscales, each side as a part of the output's: quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Render size while DLSS or FSR upscales, each side as a part of the output's: native 1 (DLAA under DLSS, FSR's native anti-aliasing), quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels. Native costs the card the most, and memory for targets of the output's size.",
         target: Target::UpscalerScale,
+        // Native: `whiskey_gpu::dlss` asks DLSS for DLAA at a ratio of 1. No ultra quality
+        // (0.77): DLSS would be asked for its quality mode at a size past that mode's.
         choices: &[
+            c("native", 1.0),
             c("quality", 2.0 / 3.0),
             c("balanced", 0.58),
             c("performance", 0.5),
@@ -521,3 +555,194 @@ pub const SETTINGS: &[Setting] = &[
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
+
+/// An option's name and what it does in Portuguese (Brazil), beside [`Setting::label`] and
+/// [`Setting::about`]: for the launcher's rows of the game's settings and the menu in the game.
+/// The names are the launcher's own words for the same options, so the two read alike.
+#[derive(Debug, Clone, Copy)]
+pub struct Words {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub about: &'static str,
+}
+
+const fn w(key: &'static str, label: &'static str, about: &'static str) -> Words {
+    Words { key, label, about }
+}
+
+/// Every option of [`SETTINGS`] in Portuguese, by its key (a test holds them to the same keys).
+pub const PORTUGUESE: &[Words] = &[
+    w("resolution", "Resolução de saída", "Tamanho de saída em que o jogo renderiza: a janela, os back buffers e os alvos medidos pela saída (o tamanho de render é uma parte dele)."),
+    w("language", "Language / Idioma", "O idioma deste menu: inglês ou português (Brasil). O padrão é o do launcher."),
+    w("frame_rate", "Limite de quadros", "Quadros por segundo que o jogo busca: o intervalo de quadro que ele pede e o menor passo do relógio do jogo."),
+    w("upscaler", "Upscaler", "O que amplia a imagem: NVIDIA DLSS, ou AMD FSR (FSR 4 nas placas AMD que o têm, senão FSR 3.1), no lugar do upscaler do próprio jogo, que renderiza a dois terços da saída (desligado)."),
+    w("upscaler_mode", "Modo do upscaler", "Tamanho de render com DLSS ou FSR, cada lado como parte da saída: nativo 1 (DLAA com DLSS, o anti-aliasing nativo do FSR), qualidade 0,667, equilibrado 0,58, desempenho 0,5, ultra desempenho 0,333, no múltiplo de 16 pixels mais próximo. O nativo é o que mais pesa na placa, e ocupa memória com alvos do tamanho da saída."),
+    w("upscaler_sharpening", "Nitidez", "Nitidez da imagem ampliada: a do próprio FSR com FSR, a do NVIDIA Image Scaling com DLSS, nenhuma com o upscaler do jogo. A nitidez do próprio jogo nunca roda com um upscaler."),
+    w("frame_generation", "Geração de quadros", "Imagens geradas entre os quadros do jogo: uma, duas ou três para cada (2x a 4x; o FSR gera uma). Precisa de DLSS ou FSR."),
+    w("frame_generator", "Gerador de quadros", "O que gera as imagens entre os quadros do jogo: a geração de quadros do NVIDIA DLSS (pelo NVIDIA Streamline, que as mostra e cadencia; placas RTX 40 e 50) ou a do AMD FSR (qualquer placa; mostrada pela camada). Qualquer um funciona com qualquer upscaler."),
+    w("reflex", "NVIDIA Reflex", "O driver começa cada passo do jogo o mais tarde que a placa aguenta, então o que o controle faz aparece antes. O boost também segura a placa no clock mais alto. Placas NVIDIA."),
+    w("texture_detail", "Detalhe das texturas", "Texturas carregadas um ou dois níveis abaixo do que o jogo pede, a qualquer distância: cada nível tira cerca de três quartos da memória das texturas mais próximas na placa. Para uma placa cuja memória enche (a linha VRAM do painel, F9)."),
+    w("scaling_mode", "Escala de render (do jogo)", "O tamanho de render do próprio jogo como parte da saída; com DLSS ou FSR vale o tamanho deles."),
+    w("taa", "Anti-aliasing temporal", "O anti-aliasing temporal do jogo: 0 desliga, acima de 0 liga (1 é o padrão do jogo)."),
+    w("motion_blur", "Desfoque de movimento", "O desfoque de movimento do jogo."),
+    w("motion_blur_limit", "Limite do desfoque", "O rastro mais longo, o limite do comprimento do desfoque de movimento (o padrão do jogo é 16)."),
+    w("motion_blur_scale", "Intensidade do desfoque", "Força do desfoque de movimento, um fator no comprimento (o padrão do jogo é 1)."),
+    w("gamma", "Gama", "O gama da imagem, 2,4 no padrão do jogo, 15 (gama x 0,0533 + 1,6)."),
+    w("sync_interval", "Intervalo de sincronia", "Atualizações da tela por quadro; só define a taxa de quadros com o limite de quadros em 0."),
+    w("desired_fps", "Taxa de quadros desejada", "Uma taxa de quadros que o jogo guarda ao lado do limite; nenhum leitor dela foi achado."),
+    w("directional_shadow_quality", "Qualidade das sombras do sol", "Qualidade das sombras do sol."),
+    w("global_illumination_quality", "Qualidade da iluminação global", "Qualidade da iluminação global."),
+    w("graphics_quality_preset", "Predefinição gráfica", "O número da predefinição gráfica do jogo; nenhum leitor dela foi achado."),
+    w("lighting_quality", "Qualidade da iluminação", "Qualidade da iluminação."),
+    w("local_shadow_quality", "Qualidade das sombras locais", "Qualidade das sombras das luzes locais."),
+    w("mirror_quality", "Qualidade dos espelhos", "Qualidade dos reflexos em espelhos."),
+    w("particle_quality", "Qualidade das partículas", "Qualidade das partículas."),
+    w("reflection_quality", "Qualidade dos reflexos", "Qualidade dos reflexos."),
+    w("subsurface_scatter_quality", "Dispersão subsuperficial", "Qualidade da dispersão subsuperficial (pele e afins)."),
+    w("tessellation", "Tesselação", "Nível de tesselação."),
+    w("texture_quality", "Qualidade das texturas", "Qualidade das texturas; nenhum leitor dela foi achado."),
+    w("volumetrics_quality", "Qualidade volumétrica", "Qualidade dos efeitos volumétricos (neblina, feixes de luz)."),
+    w("water_quality", "Qualidade da água", "Qualidade da água."),
+    w("async_compute_enabled", "Computação assíncrona", "Deixa o jogo rodar trabalho na fila de computação assíncrona."),
+    w("alpha_transmission", "Luz por superfícies finas", "Qualidade da luz que atravessa superfícies finas (folhas, tecido)."),
+    w("bvh_quality", "Estrutura de ray tracing", "Qualidade das estruturas de ray tracing."),
+    w("damage_models_enabled", "Modelos de dano", "Modelos de dano de veículos e objetos."),
+    w("decal_quality", "Qualidade dos decalques", "Qualidade dos decalques."),
+    w("decoration_resolution_shift", "Texturas de decoração, redução", "Resolução das texturas de decoração, como uma redução em potência de dois."),
+    w("deepsurface_quality", "Superfícies que se deformam", "Qualidade das superfícies fundas (neve, lama, areia que se deformam)."),
+    w("directional_screen_space_shadow_quality", "Sombras de tela do sol", "Qualidade das sombras em espaço de tela do sol."),
+    w("fur_display_quality", "Qualidade do pelo", "Qualidade do pelo."),
+    w("grass_lod", "Dist. de detalhe da grama", "Escala da distância de detalhe da grama."),
+    w("hair_gpu_memory_budget", "Memória do cabelo", "Orçamento de memória do cabelo na placa."),
+    w("hair_simulation_quality", "Simulação do cabelo", "Qualidade da simulação do cabelo."),
+    w("lod_scale", "Dist. de detalhe dos objetos", "Escala da distância de detalhe dos objetos."),
+    w("tex_lod_scale_global", "Dist. de texturas, todas", "Escala da distância de detalhe das texturas, todas as texturas."),
+    w("tex_lod_scale_mat_high", "Dist. de texturas, mat. alto", "Escala da distância de detalhe das texturas, materiais de alto detalhe."),
+    w("tex_lod_scale_mat_med", "Dist. de texturas, mat. médio", "Escala da distância de detalhe das texturas, materiais de detalhe médio."),
+    w("tex_lod_scale_mat_low", "Dist. de texturas, mat. baixo", "Escala da distância de detalhe das texturas, materiais de baixo detalhe."),
+    w("tex_lod_scale_buildings", "Dist. de texturas, prédios", "Escala da distância de detalhe das texturas, prédios."),
+    w("tex_lod_scale_objects", "Dist. de texturas, objetos", "Escala da distância de detalhe das texturas, objetos."),
+    w("tex_lod_scale_hd", "Dist. de texturas, modelos HD", "Escala da distância de detalhe das texturas, modelos de alto detalhe."),
+    w("tex_lod_scale_orphan_hd", "Dist. de texturas, HD avulsos", "Escala da distância de detalhe das texturas, modelos de alto detalhe sem modelo pai."),
+    w("tex_lod_scale_lod", "Dist. de texturas, distantes", "Escala da distância de detalhe das texturas, modelos distantes."),
+    w("tex_lod_scale_slod1", "Dist. de texturas, longe 1", "Escala da distância de detalhe das texturas, modelos longe, nível 1."),
+    w("tex_lod_scale_slod2", "Dist. de texturas, longe 2", "Escala da distância de detalhe das texturas, modelos longe, nível 2."),
+    w("tex_lod_scale_slod3", "Dist. de texturas, longe 3", "Escala da distância de detalhe das texturas, modelos longe, nível 3."),
+    w("tex_lod_scale_slod4", "Dist. de texturas, longe 4", "Escala da distância de detalhe das texturas, modelos longe, nível 4."),
+    w("small_cull_threshold", "Corte de objetos pequenos", "Tamanho abaixo do qual objetos pequenos não são desenhados."),
+    w("max_tex_upgrades_per_frame", "Melhorias de textura por quadro", "Melhorias de detalhe de textura que o streaming faz por quadro, no máximo."),
+    w("texture_streaming_quality", "Streaming de texturas", "Qualidade do streaming de texturas."),
+    w("lens_flares_screen_res_div_exponent", "Redução dos reflexos de lente", "Resolução dos reflexos de lente, como uma divisão da tela em potência de dois."),
+    w("ped_max_texture_quality", "Limite de textura das pessoas", "Qualidade de textura mais alta das pessoas."),
+    w("ped_prop_max_texture_quality", "Textura máx. dos acessórios", "Qualidade de textura mais alta dos acessórios das pessoas."),
+    w("pom_quality", "Oclusão por paralaxe", "Qualidade do mapeamento de oclusão por paralaxe."),
+    w("rt_directional_shadows", "Sombras do sol com ray tracing", "Sombras do sol com ray tracing."),
+    w("rt_local_shadows", "Sombras locais com ray tracing", "Sombras das luzes locais com ray tracing."),
+    w("rt_lod_light_shadows", "Luzes distantes com ray tracing", "Sombras das luzes distantes com ray tracing."),
+    w("rt_dynamic_shadows", "Sombras móveis com ray tracing", "Sombras de objetos em movimento com ray tracing."),
+    w("shadow_alpha_shadow_quality", "Sombras de transparentes", "Qualidade das sombras de superfícies transparentes."),
+    w("shadow_alpha_tinted_shadows", "Sombras coloridas transparentes", "Sombras coloridas de superfícies transparentes."),
+    w("shadow_grass_shadows", "Sombras da grama", "Qualidade das sombras da grama."),
+    w("shadow_long_shadows", "Sombras longas", "Sombras longas."),
+    w("shadow_particle_shadows", "Sombras de partículas", "Sombras das partículas."),
+    w("shadow_soft_shadows", "Sombras suaves", "Sombras suaves."),
+    w("sharpen_intensity", "Força da nitidez (avanç.)", "Uma segunda força de nitidez, da parte avançada; nenhum leitor dela foi achado."),
+    w("ssro_sample_count", "Amostras de tela", "Amostras do reflexo e da oclusão em espaço de tela."),
+    w("transfer_queues_enabled", "Filas de transferência", "Deixa o jogo usar as filas de transferência."),
+    w("tree_quality", "Qualidade das árvores", "Qualidade das árvores."),
+    w("tree_tessellation_enabled", "Tesselação das árvores", "Tesselação das árvores."),
+    w("imposter_quality", "Qualidade dos impostores", "Qualidade dos impostores (substitutos planos de objetos distantes)."),
+    w("vehicle_lod_bias", "Viés de detalhe dos veículos", "Viés de detalhe dos veículos."),
+    w("vehicle_max_texture_quality", "Limite de textura dos veículos", "Qualidade de textura mais alta dos veículos."),
+    w("vehicle_hd_count", "Veículos em alto detalhe", "Veículos em alto detalhe ao mesmo tempo."),
+    w("volumetrics_lighting_quality", "Iluminação volumétrica", "Qualidade da iluminação dos efeitos volumétricos."),
+    w("volumetrics_raymarch_resolution_unclamped", "Volumétricos em resolução total", "Ray marching dos efeitos volumétricos sem limite de resolução."),
+    w("water_lighting_quality", "Iluminação da água", "Qualidade da iluminação da água."),
+    w("water_reflection_res_x", "Largura do reflexo da água", "Largura do reflexo da água."),
+    w("water_reflection_res_y", "Altura do reflexo da água", "Altura do reflexo da água."),
+    w("water_reflection_ssr", "Reflexo de tela na água", "Reflexos em espaço de tela na água."),
+    w("water_simulation_quality", "Simulação da água", "Qualidade da simulação da água."),
+    w("water_surface_wave_sim_quality", "Simulação das ondas", "Qualidade da simulação das ondas na superfície da água."),
+    w("water_tessellation_quality", "Tesselação da água", "Tesselação da água."),
+    w("weapon_max_texture_quality", "Limite de textura das armas", "Qualidade de textura mais alta das armas."),
+    w("world_height_shadow_quality", "Sombras do mapa de altura", "Qualidade das sombras do mapa de altura do mundo."),
+    w("map_msaa", "Multiamostragem do mapa", "Multiamostragem do mapa."),
+    w("vrs_enabled", "Sombreamento de taxa variável", "Sombreamento de taxa variável."),
+    w("timecycle_quality", "Qualidade da hora do dia", "Qualidade dos efeitos da hora do dia."),
+    w("manual_mip_bias", "Viés de nível de textura", "Viés de nível de textura somado à mão (abaixo de 0 mais nítido, acima de 0 mais borrado)."),
+];
+
+/// The Portuguese words of the option `key`.
+pub fn portuguese(key: &str) -> Option<&'static Words> {
+    PORTUGUESE.iter().find(|w| w.key == key)
+}
+
+/// A choice's text as the menu and the launcher show it, in Portuguese where `portuguese`: a
+/// language by its own name, else [`choice_portuguese`] or the text as it is.
+pub fn choice_shown(text: &str, portuguese: bool) -> &str {
+    match text {
+        "en" => "English",
+        "pt-br" => "Português",
+        t if portuguese => choice_portuguese(t),
+        t => t,
+    }
+}
+
+/// A choice's text ([`Choice::text`], as the file writes it) in Portuguese: a word of the
+/// choices translated, a number or a name (`2x`, `DLSS`, `1/2`) as it is.
+pub fn choice_portuguese(text: &str) -> &str {
+    match text {
+        "off" => "desligado",
+        "on" => "ligado",
+        "low" => "baixa",
+        "medium" => "média",
+        "high" => "alta",
+        "ultra" => "ultra",
+        "quality" => "qualidade",
+        "balanced" => "equilibrado",
+        "performance" => "desempenho",
+        "ultra performance" => "ultra desempenho",
+        "native" => "nativo",
+        "boost" => "ligado + boost",
+        "full" => "completo",
+        "1 level down" => "1 nível abaixo",
+        "2 levels down" => "2 níveis abaixo",
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every option has its name and what it does in both languages, none empty, and every word
+    /// of its choices has a Portuguese one (numbers and names are the same in both).
+    #[test]
+    fn the_layers_defaults_are_in_both_languages() {
+        for s in SETTINGS {
+            assert_eq!(s.target.layer_default().is_some(), s.target.layer_default_portuguese().is_some(), "{}", s.key);
+        }
+        let language = SETTINGS.iter().find(|s| s.key == "language").unwrap();
+        assert_eq!((language.page, language.env, language.at_launch()), (Page::Picture, None, false), "changed in the menu");
+        assert_eq!(language.choices.iter().map(|c| choice_shown(c.text, false)).collect::<Vec<_>>(), ["English", "Português"]);
+    }
+
+    #[test]
+    fn every_option_is_in_both_languages() {
+        assert_eq!(PORTUGUESE.len(), SETTINGS.len(), "one entry each");
+        for s in SETTINGS {
+            let pt = portuguese(s.key).unwrap_or_else(|| panic!("{} has no Portuguese", s.key));
+            assert!(!s.label.is_empty() && !s.about.is_empty(), "{}", s.key);
+            assert!(!pt.label.is_empty() && !pt.about.is_empty(), "{}", s.key);
+            // The menu over the game has 31 columns for a name (`whiskey_hle` menu).
+            for label in [s.label, pt.label] {
+                assert!(label.chars().count() <= 31, "{}: {label}", s.key);
+            }
+            for c in s.choices {
+                let same_in_both = c.text.chars().all(|ch| !ch.is_ascii_lowercase() || "x".contains(ch))
+                    || ["dlss", "fsr", "ultra"].contains(&c.text);
+                assert!(same_in_both || choice_shown(c.text, true) != c.text, "{}: {}", s.key, c.text);
+            }
+        }
+    }
+}

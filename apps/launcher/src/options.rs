@@ -107,6 +107,9 @@ pub struct Options {
     pub haptics: bool,
     /// What a PlayStation pad's touchpad does.
     pub touchpad: Touchpad,
+    /// Whether the pads' rumble, triggers and haptics stop while the keyboard or the mouse is
+    /// the device in use (`WHISKEY_VIBRATION_FOLLOWS_INPUT=0` when off).
+    pub vibration_follows_input: bool,
     /// Whether the game's Opus voices and its reverb are computed on threads of their own, not the
     /// game's mixer's (`WHISKEY_AUDIO_ASYNC=1`). Experimental and off: whether the game reads their
     /// late results as the layer expects has not been played.
@@ -234,6 +237,7 @@ impl Default for Options {
             trigger_strength: 0,
             haptics: true,
             touchpad: Touchpad::On,
+            vibration_follows_input: true,
             audio_threads: false,
             mods: true,
             performance_panel: false,
@@ -380,6 +384,11 @@ haptics = on
 ; (the map only), split (as on, and a click on its right half is Menu) or off. Its click is View
 ; in every case.
 touchpad = on
+
+; The pads' rumble, a DualSense's triggers and haptics, only while a pad is the device in use: on
+; (a pad left on the desk is still while you play on the keyboard and the mouse) or off (it
+; rumbles whatever you play with).
+vibration_follows_input = on
 
 ; Experimental: the game's audio decoding (its Opus voices) and its reverb on threads of their
 ; own, not the game's mixer's: off or on. It can help where the radio or the sound stutters in
@@ -588,6 +597,7 @@ impl Options {
                 }
                 "adaptive_triggers" => o.adaptive_triggers = on_off("adaptive_triggers", &value)?,
                 "haptics" => o.haptics = on_off("haptics", &value)?,
+                "vibration_follows_input" => o.vibration_follows_input = on_off("vibration_follows_input", &value)?,
                 "touchpad" => {
                     o.touchpad = match value.as_str() {
                         "on" => Touchpad::On,
@@ -694,6 +704,7 @@ impl Options {
                 }
                 .to_owned(),
             ),
+            ("vibration_follows_input", on(self.vibration_follows_input)),
             ("audio_threads", on(self.audio_threads)),
             ("mods", on(self.mods)),
             ("performance_panel", on(self.performance_panel)),
@@ -917,6 +928,7 @@ mod tests {
             adaptive_triggers: false,
             haptics: false,
             touchpad: Touchpad::Split,
+            vibration_follows_input: false,
             audio_threads: true,
             mods: false,
             performance_panel: true,

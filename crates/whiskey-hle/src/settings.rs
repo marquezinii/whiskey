@@ -80,6 +80,23 @@ impl Opt {
         }
     }
 
+    /// [`Opt::text`] as the menu shows it, in its language.
+    fn shown(&self, pick: Pick, pt: bool) -> String {
+        use whiskey_game::settings::choice_shown;
+        let t = |en: &str, pt_text: &str| if pt { pt_text.to_owned() } else { en.to_owned() };
+        match pick {
+            Some(i) => choice_shown(self.def.choices[i].text, pt).to_owned(),
+            None if let Some(ours) = self.def.target.layer_default() => {
+                let ours = if pt { self.def.target.layer_default_portuguese().unwrap_or(ours) } else { ours };
+                format!("{} ({ours})", t("default", "padrão"))
+            }
+            None => match self.title {
+                Some(v) => format!("{} ({})", t("title", "do jogo"), choice_shown(&self.number(v), pt)),
+                None => t("title", "do jogo"),
+            },
+        }
+    }
+
     fn text(&self, pick: Pick) -> String {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
@@ -197,6 +214,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // Named by no variable that wins (its default follows `WHISKEY_LANGUAGE`).
+        Target::Language => None,
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -225,6 +244,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Sharpening => whiskey_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::FrameGenerator => whiskey_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => whiskey_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::Language => set_language(value),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -239,8 +259,32 @@ fn ours_status(target: Target) -> String {
         Target::Sharpening => whiskey_gpu::sharpen::status(),
         Target::FrameGenerator => whiskey_gpu::dlssfg::status(),
         Target::TextureDetail => whiskey_gpu::cardmem::texture_drop_status(),
-        Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::Field { .. } | Target::OutputSize { .. } | Target::Language => String::new(),
     }
+}
+
+/// Whether the menu is shown in Portuguese ([`Target::Language`]).
+static PORTUGUESE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the launcher's language, `WHISKEY_LANGUAGE` (`en`, `pt-br`), is
+/// Portuguese: the menu's language where the file leaves it at default.
+fn launchers_language(var: Option<&str>) -> bool {
+    var.is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("pt"))
+}
+
+/// The menu's language: the file's choice (1 Portuguese), else the
+/// launcher's.
+fn set_language(value: Option<f64>) {
+    let portuguese = match value {
+        Some(v) => v == 1.0,
+        None => launchers_language(std::env::var("WHISKEY_LANGUAGE").ok().as_deref()),
+    };
+    PORTUGUESE.store(portuguese, Ordering::Relaxed);
+}
+
+/// Whether the menu is shown in Portuguese.
+fn portuguese() -> bool {
+    PORTUGUESE.load(Ordering::Relaxed)
 }
 
 /// Writes the file's text, through a new file put in its place.
@@ -545,7 +589,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => None,
+            | Target::TextureDetail
+            | Target::Language => None,
         }
     }
 }
@@ -571,7 +616,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => {}
+            | Target::TextureDetail
+            | Target::Language => {}
         }
     }
 }
@@ -838,4 +884,30 @@ fn thread() -> String {
     // SAFETY: a plain query.
     let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     format!("thread {id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The menu's language is the file's choice, read and written as the menu does, and where the
+    /// file leaves it at default the launcher's (`WHISKEY_LANGUAGE`).
+    #[test]
+    fn the_language_is_read_and_written() {
+        let def = SETTINGS.iter().find(|s| s.target == Target::Language).unwrap();
+        assert_eq!(parse(def, "pt-br"), Some(Some(1)));
+        assert_eq!(parse(def, "EN"), Some(Some(0)));
+        assert_eq!(parse(def, "default"), Some(None));
+        assert_eq!(parse(def, "klingon"), None);
+        let mut f = file::File::parse("[picture]\nframe_rate = 30\n");
+        f.set(def.key, def.choices[1].text, def.page);
+        let text = f.text();
+        assert_eq!(text, "[picture]\nframe_rate = 30\nlanguage = pt-br\n");
+        let read = file::File::parse(&text);
+        let value = read.entries().find(|e| e.key == "language").map(|e| e.value.to_owned());
+        assert_eq!(value.as_deref(), Some("pt-br"));
+        assert!(launchers_language(Some("pt-br")) && launchers_language(Some("PT")));
+        assert!(!launchers_language(Some("en")) && !launchers_language(None));
+        assert!(file::default_text().contains("\nlanguage = default\n"), "in the file the layer writes");
+    }
 }

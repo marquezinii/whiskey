@@ -14,6 +14,7 @@
 //! off ([`motion_on`]); once still, nothing is painted until something changes.
 
 use crate::brand::*;
+use crate::game_settings::{Page as MenuPage, SETTINGS, Setting, choice_portuguese, portuguese};
 use crate::canvas::{Canvas, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_PATH_ELLIPSIS, DT_RIGHT, DT_WORDBREAK, Paint, Rgb};
 use crate::lang::tr;
 use crate::options::{ADDONS, AfterLaunch, Language, MipBias, PadSymbols, Priority, ShaderWait, Touchpad};
@@ -115,6 +116,9 @@ pub enum Id {
     FrameGeneration,
     Reflex,
     DlssPreset,
+    /// An option of the game's own menu (F10), by its place in the layer's table
+    /// (`whiskey_game::settings::SETTINGS`): the section "In the game (F10)".
+    Title(usize),
     RayTracing,
     TextureBudget,
     MipBias,
@@ -140,6 +144,7 @@ pub enum Id {
     TriggerStrength,
     Haptics,
     Touchpad,
+    VibrationFollowsInput,
     Pads,
     ModsOn,
     ModsUpdate,
@@ -240,6 +245,7 @@ fn title_word(value: &str) -> String {
         "on" => tr("On", "Ligado").to_owned(),
         "dlss" => "DLSS".to_owned(),
         "fsr" => "FSR".to_owned(),
+        "native" => tr("Native (DLAA)", "Nativo (DLAA)").to_owned(),
         "quality" => tr("Quality", "Qualidade").to_owned(),
         "balanced" => tr("Balanced", "Equilibrado").to_owned(),
         "performance" => tr("Performance", "Desempenho").to_owned(),
@@ -297,14 +303,61 @@ fn mode_sizes(mode: &str, output: (u32, u32)) -> Option<String> {
 pub fn title_values(id: Id) -> Option<(&'static str, &'static str, &'static [&'static str])> {
     Some(match id {
         Id::Upscaler => ("picture", "upscaler", &["default", "dlss", "fsr", "off"]),
-        Id::UpscalerMode => ("picture", "upscaler_mode", &["default", "quality", "balanced", "performance", "ultra performance"]),
+        Id::UpscalerMode => ("picture", "upscaler_mode", &["default", "native", "quality", "balanced", "performance", "ultra performance"]),
         Id::Sharpening => ("picture", "upscaler_sharpening", &["default", "off", "0.2", "0.4", "0.6", "0.8", "1"]),
         // The layer's default is off. 3x and 4x on an NVIDIA card alone ([`FRAME_GENERATION_ELSEWHERE`]):
         // DLSS's on an RTX 50 makes them; the layer gives any other card the most it makes.
         Id::FrameGeneration => ("picture", "frame_generation", &["off", "2x", "3x", "4x"]),
         Id::Reflex => ("picture", "reflex", &["default", "off", "on", "boost"]),
+        Id::Title(i) => ("picture", SETTINGS.get(i)?.key, menu_values(i)?),
         _ => return None,
     })
+}
+
+/// The keys of the game's menu's options the launcher has rows of its own for, by another name
+/// or with more said (the output size is given at the start, not in the menu); the menu's
+/// language follows the launcher's own (System › Language).
+const OWN_ROWS: [&str; 7] = ["frame_rate", "upscaler", "upscaler_mode", "upscaler_sharpening", "frame_generation", "reflex", "language"];
+
+/// The rows of the section "In the game (F10)": every option of the Picture page of the game's
+/// own menu the launcher has no row of its own for, in the menu's order, made from the layer's
+/// table so that the two hold the same options. The menu's Untested page stays in the menu.
+pub fn menu_rows() -> impl Iterator<Item = Id> {
+    SETTINGS
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.page == MenuPage::Picture && !s.at_launch() && !OWN_ROWS.contains(&s.key))
+        .map(|(i, _)| Id::Title(i))
+}
+
+/// The values the option `i` of the layer's table goes through in the launcher: the game's own
+/// (or the layer's) first, then its choices as `settings.ini` writes them.
+fn menu_values(i: usize) -> Option<&'static [&'static str]> {
+    static ALL: std::sync::OnceLock<Vec<Vec<&'static str>>> = std::sync::OnceLock::new();
+    let all = ALL.get_or_init(|| SETTINGS.iter().map(|s| std::iter::once("default").chain(s.choices.iter().map(|c| c.text)).collect()).collect());
+    all.get(i).map(Vec::as_slice)
+}
+
+/// A value of the option `s`, as `settings.ini` writes it, in the language shown.
+fn menu_word(s: &Setting, value: &str) -> String {
+    if value == "default" || value.is_empty() {
+        return if s.target.in_block() { tr("Game's own", "O do jogo") } else { tr("Automatic", "Automático") }.to_owned();
+    }
+    let text = s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(value)).map_or(value, |c| c.text);
+    let shown = match text {
+        "dlss" => "DLSS",
+        "fsr" => "FSR",
+        _ => tr(text, choice_portuguese(text)),
+    };
+    let mut chars = shown.chars();
+    chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+}
+
+/// The first part of what an option does, up to its first colon, semicolon or full stop: a row's
+/// hint has one line.
+fn first_part(about: &str) -> &str {
+    let end = [": ", "; ", ". "].iter().filter_map(|m| about.find(m)).min().unwrap_or(about.len());
+    about[..end].trim_end_matches('.')
 }
 
 /// How many of frame generation's values a card other than NVIDIA's goes through: off and 2x,
@@ -538,6 +591,39 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
                 tr("In the game F9 goes compact, detailed, hidden", "No jogo o F9 alterna compacto, detalhado, escondido"),
                 o.performance_panel,
             ));
+            all.push(Item::Heading(tr("In the game (F10)", "No jogo (F10)")));
+            all.push(Item::Text(
+                tr(
+                    "The Picture page of the menu in the game, F10: changed here or there, the last change is kept. Its untested options are in the menu only.",
+                    "A página Imagem do menu do jogo, o F10: mudado aqui ou lá, vale a última mudança. As opções não testadas ficam só no menu.",
+                )
+                .to_owned(),
+            ));
+            let fixed = play::reaching(&a.layout, o, amd);
+            for id in menu_rows() {
+                let Id::Title(i) = id else { continue };
+                let s = &SETTINGS[i];
+                let pt = portuguese(s.key);
+                let name = tr(s.label, pt.map_or(s.label, |w| w.label));
+                let hint = first_part(tr(s.about, pt.map_or(s.about, |w| w.about)));
+                let mut item = match s.env.filter(|var| fixed.iter().any(|n| n == var)) {
+                    // A variable that wins over the file, as the menu says too: not changed here.
+                    Some(var) => Row {
+                        id,
+                        name: name.to_owned(),
+                        hint: format!("{var} {}", tr("is set for the game", "está definida para o jogo")),
+                        control: Control::Value(tr("Set by the environment", "Definida pelo ambiente").to_owned()),
+                        alert: false,
+                        enabled: false,
+                    },
+                    None => Row { id, name: name.to_owned(), hint: hint.to_owned(), control: Control::Cycle(menu_word(s, title(id))), alert: false, enabled: true },
+                };
+                // The menu writes the whole file while the game runs: a change here would be lost.
+                if a.running {
+                    item.enabled = false;
+                }
+                all.push(Item::Row(item));
+            }
         }
         Page::Game => {
             all.push(Item::Heading(tr("Launch", "Abertura")));
@@ -633,6 +719,16 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
                     PadSymbols::Xbox => "Xbox",
                     PadSymbols::PlayStation => "PlayStation",
                 },
+            ));
+            all.push(Item::Heading(tr("Vibration", "Vibração")));
+            all.push(switch(
+                Id::VibrationFollowsInput,
+                tr("Only on the pad in use", "Só no controle em uso"),
+                tr(
+                    "A pad left aside is still while you play on the keyboard and the mouse",
+                    "Um controle deixado de lado fica parado enquanto você joga no teclado e mouse",
+                ),
+                o.vibration_follows_input,
             ));
             all.push(Item::Heading("DualSense (PS5)"));
             all.push(switch(
@@ -2131,6 +2227,46 @@ mod tests {
         assert!(title_values(Id::Preset).is_none());
     }
 
+    /// The section "In the game (F10)" holds every option of the menu's Picture page the launcher
+    /// has no row of its own for, from the layer's table, and none of its Untested page; each row
+    /// goes through the game's own value and every choice, both ways, and comes back.
+    #[test]
+    fn the_menus_picture_page_is_in_the_launcher() {
+        let keys: Vec<&str> = menu_rows()
+            .map(|id| match id {
+                Id::Title(i) => SETTINGS[i].key,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            ["frame_generator", "texture_detail", "scaling_mode", "taa", "motion_blur", "motion_blur_limit", "motion_blur_scale", "gamma", "sync_interval"]
+        );
+        // With the launcher's own rows, the whole Picture page but the output size (given at the
+        // start) is in the launcher.
+        let picture = SETTINGS.iter().filter(|s| s.page == MenuPage::Picture && !s.at_launch()).count();
+        assert_eq!(keys.len() + OWN_ROWS.len(), picture);
+        for id in menu_rows() {
+            let (section, key, values) = title_values(id).unwrap();
+            let s = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            assert_eq!((section, values[0]), ("picture", "default"), "{key}");
+            assert_eq!(values.len(), s.choices.len() + 1, "{key}");
+            assert!(portuguese(key).is_some_and(|w| !w.label.is_empty() && !first_part(w.about).is_empty()), "{key}");
+            let mut now = "default";
+            for _ in 0..values.len() {
+                now = next_title_value(values, now, false);
+                assert!(!menu_word(s, now).is_empty(), "{key}: {now}");
+            }
+            assert_eq!(now, "default", "{key} comes back");
+            for _ in 0..values.len() {
+                now = next_title_value(values, now, true);
+            }
+            assert_eq!(now, "default", "{key} comes back the other way");
+        }
+        assert_eq!(first_part("The title's motion blur."), "The title's motion blur");
+        assert_eq!(first_part("Display refreshes a frame; it sets"), "Display refreshes a frame");
+    }
+
     /// A sharpening the menu in the game (F10) wrote between the launcher's steps goes on to the
     /// next step either way, not back to the layer's choice; a listed one as before.
     #[test]
@@ -2157,6 +2293,12 @@ mod tests {
         assert_eq!(render_size((3840, 2160), mode_scale("ultra performance").unwrap()), (1280, 720));
         assert_eq!(render_size((3840, 2160), mode_scale("balanced").unwrap()), (2224, 1248));
         assert_eq!(mode_scale("nonsense"), None);
+        // Native: the output's own size, which DLSS takes as DLAA (a ratio of 1).
+        assert_eq!(render_size((3840, 2160), mode_scale("native").unwrap()), (3840, 2160));
+        assert_eq!(render_size((2560, 1080), mode_scale("native").unwrap()), (2560, 1072), "the grid, never past the output");
+        // Every mode the row goes through is one of the layer's.
+        let (_, _, modes) = title_values(Id::UpscalerMode).unwrap();
+        assert!(modes.iter().all(|m| mode_scale(m).is_some()), "{modes:?}");
         assert_eq!(mode_sizes("quality", (2560, 1440)).as_deref(), Some("1440p \u{2192} 960p"));
     }
 

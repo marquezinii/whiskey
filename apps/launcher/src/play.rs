@@ -140,6 +140,10 @@ pub fn env(l: &Layout, o: &Options, amd: bool) -> Vec<(&'static str, OsString)> 
     if let Some(size) = &o.resolution {
         env.push(("WHISKEY_RESOLUTION", size.into()));
     }
+    // The menu in the game (F10) in the launcher's language, unless chosen in it (its own
+    // Language option, which this does not fix).
+    let language = if crate::lang::now() == crate::lang::Lang::Portuguese { "pt-br" } else { "en" };
+    env.push(("WHISKEY_LANGUAGE", language.into()));
     env.push(("WHISKEY_DLSS_PATH", l.bin.join("dlss").into()));
     env.push(("WHISKEY_FSR_PATH", l.bin.join("fsr").into()));
     let owned = o.owned_ids();
@@ -239,8 +243,15 @@ pub fn driver_crashed(l: &Layout) -> bool {
 /// first (`WHISKEY_FAST_BCPACK`), with the old reading of BC7's dictionary to compare against
 /// (`WHISKEY_BCPACK_OLD_BC7`, which leaves fast-bcpack out too). And the look at the card's memory
 /// once a second by a thread of its own, not by the one that presents
-/// (`WHISKEY_MEMORY_LOOK_ASIDE`).
-const MEASURES: [&str; 16] = [
+/// (`WHISKEY_MEMORY_LOOK_ASIDE`). And the card memory given back: view heaps let go only once the
+/// card is done with them (`WHISKEY_HEAP_RETIRE`), heaps left free given back when the card is
+/// short of room (`WHISKEY_HEAP_RETIRE_IDLE`), the upload arenas trimmed (`WHISKEY_STAGING_TRIM`,
+/// off), and draws that run no work let go of (`WHISKEY_SKIP_EMPTY_WORK`, off). And the title's
+/// watchdog fed while no frame begins, up to a cap in seconds (`WHISKEY_STALL_FEED_S`, `0` as
+/// before), the cursor hidden while a pad is played (`WHISKEY_HIDE_PAD_CURSOR`, `0` as before),
+/// and the pipeline blobs of hosts no longer run let go of under Wine (`WHISKEY_CACHE_PRUNE`, `0`
+/// keeps them).
+const MEASURES: [&str; 23] = [
     "WHISKEY_CARD_TIMES",
     "WHISKEY_LOG",
     "WHISKEY_PERF_OVERLAY",
@@ -257,7 +268,24 @@ const MEASURES: [&str; 16] = [
     "WHISKEY_FAST_BCPACK",
     "WHISKEY_BCPACK_OLD_BC7",
     "WHISKEY_MEMORY_LOOK_ASIDE",
+    "WHISKEY_HEAP_RETIRE",
+    "WHISKEY_HEAP_RETIRE_IDLE",
+    "WHISKEY_STAGING_TRIM",
+    "WHISKEY_SKIP_EMPTY_WORK",
+    "WHISKEY_STALL_FEED_S",
+    "WHISKEY_HIDE_PAD_CURSOR",
+    "WHISKEY_CACHE_PRUNE",
 ];
+
+/// The names of the layer's variables a start gives the game: the launcher's own switches
+/// ([`env`]) and the measurements taken over from where the launcher was started ([`MEASURES`]).
+/// A setting of the game's whose variable is one of them is fixed by it, in the menu in the game
+/// (F10) as in the launcher's rows.
+pub fn reaching(l: &Layout, o: &Options, amd: bool) -> Vec<String> {
+    let mut names: Vec<String> = env(l, o, amd).into_iter().map(|(k, _)| k.to_owned()).collect();
+    names.extend(MEASURES.iter().filter(|m| std::env::var_os(m).is_some()).map(|m| (*m).to_owned()));
+    names
+}
 
 /// Starts the game, its output in `logs\play.log` (written anew each start, after a heading that
 /// says what it was started with).
@@ -505,6 +533,33 @@ mod tests {
         assert_eq!(wait(ShaderWait::Auto), None, "the layer's own choice");
         assert_eq!(wait(ShaderWait::Every).as_deref(), Some("all"));
         assert_eq!(wait(ShaderWait::Needed).as_deref(), Some("needed"));
+    }
+
+    /// No start fixes a setting of the game's menu (F10) by a variable, so each can be changed
+    /// there and in the launcher; the output size, which the game takes only at its start, is
+    /// given by one when chosen.
+    #[test]
+    fn no_setting_of_the_games_menu_is_fixed_by_a_start() {
+        let l = layout();
+        for o in [Options::default(), Options { frame_rate: 50, vrr: true, resolution: Some("2560x1440".to_owned()), ..Options::default() }] {
+            let names = reaching(&l, &o, true);
+            for s in crate::game_settings::SETTINGS.iter().filter(|s| !s.at_launch()) {
+                if let Some(var) = s.env {
+                    assert!(!names.iter().any(|n| n == var), "{} fixed by {var}", s.key);
+                }
+            }
+        }
+        let chosen = Options { resolution: Some("2560x1440".to_owned()), ..Options::default() };
+        assert!(reaching(&l, &chosen, false).iter().any(|n| n == "WHISKEY_RESOLUTION"));
+    }
+
+    /// The menu in the game follows the launcher's language, without fixing its own choice.
+    #[test]
+    fn the_games_menu_gets_the_launchers_language() {
+        let language = env(&layout(), &Options::default(), false).into_iter().find(|(k, _)| *k == "WHISKEY_LANGUAGE").map(|(_, v)| v);
+        assert!(language.is_some_and(|v| v == "en" || v == "pt-br"));
+        let menu = crate::game_settings::SETTINGS.iter().find(|s| s.key == "language").unwrap();
+        assert_eq!(menu.env, None, "a default, not a variable that wins over the menu");
     }
 
     #[test]

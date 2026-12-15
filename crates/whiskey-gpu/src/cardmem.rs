@@ -300,6 +300,35 @@ pub(crate) fn short_of_room() -> bool {
     }
 }
 
+/// Whether the card is pressed for room now: short of room ([`short_of_room`]) and its use past
+/// the target ([`Figures::target`]: less free than a sixteenth of the budget, at least
+/// [`MARGIN_LEAST`]). Where memory kept for speed alone is given back (`crate::heaps`' empty
+/// heaps). With no figures, not pressed.
+pub(crate) fn pressed() -> bool {
+    pressed_by(short_of_room(), figures())
+}
+
+/// [`pressed`] of a card short of room or not, with figures `f`.
+fn pressed_by(short: bool, f: Option<Figures>) -> bool {
+    short && f.is_some_and(|f| f.used > f.target())
+}
+
+#[cfg(test)]
+#[test]
+fn a_card_is_pressed_only_when_short_of_room_and_past_its_target() {
+    const MB: u64 = 1 << 20;
+    let at = |budget: u64, free: u64| Some(Figures { budget, system: budget, used: budget - free });
+    // 8 GB: the target leaves a sixteenth, 512 MB.
+    assert!(pressed_by(true, at(8192 * MB, 400 * MB)));
+    assert!(!pressed_by(true, at(8192 * MB, 600 * MB)));
+    // A card with room, or no figures, is never pressed.
+    assert!(!pressed_by(false, at(8192 * MB, 100 * MB)));
+    assert!(!pressed_by(true, None));
+    // A small budget keeps the least margin.
+    assert!(pressed_by(true, at(3072 * MB, 250 * MB)));
+    assert!(!pressed_by(true, at(3072 * MB, 300 * MB)));
+}
+
 /// The budget under which the alias pool's host copies share memory
 /// ([`share_pool`]): as a Series S, with a host copy each, the layer held
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
