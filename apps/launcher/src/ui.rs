@@ -144,6 +144,7 @@ pub enum Id {
     TriggerStrength,
     Haptics,
     Touchpad,
+    VibrationFollowsInput,
     Pads,
     ModsOn,
     ModsUpdate,
@@ -718,6 +719,16 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
                     PadSymbols::Xbox => "Xbox",
                     PadSymbols::PlayStation => "PlayStation",
                 },
+            ));
+            all.push(Item::Heading(tr("Vibration", "Vibração")));
+            all.push(switch(
+                Id::VibrationFollowsInput,
+                tr("Only on the pad in use", "Só no controle em uso"),
+                tr(
+                    "A pad left aside is still while you play on the keyboard and the mouse",
+                    "Um controle deixado de lado fica parado enquanto você joga no teclado e mouse",
+                ),
+                o.vibration_follows_input,
             ));
             all.push(Item::Heading("DualSense (PS5)"));
             all.push(switch(

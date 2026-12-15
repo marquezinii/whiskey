@@ -208,6 +208,8 @@ pub fn shutdown() {
 
 pub(crate) fn note_input(input: LastInput) {
     LAST_INPUT.store(input.code(), Ordering::Relaxed);
+    // The pads' feedback follows the device in use (`feedback::set_input_muted`).
+    feedback::set_input_muted(input == LastInput::KeyboardMouse);
 }
 
 /// The kind of device the player used last; `None` until any input is seen.

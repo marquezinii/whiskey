@@ -106,6 +106,9 @@ publishes that version's section as the release's notes. The format follows
 - The mouse pointer hides over the game when a pad button or stick is pressed, as a console
   shows none, and comes back as soon as the mouse moves or a key is pressed
   (`WHISKEY_HIDE_PAD_CURSOR=0` keeps it shown).
+- A pad left aside no longer rumbles, and a DualSense's triggers no longer push back, while you
+  play on the keyboard and the mouse: the feedback follows the device in use and comes back
+  with the pad's next press. *Controller › Vibration › Only on the pad in use* turns it off.
 
 > Ideas from VODKA's open pull requests, written again for Whiskey. Built and unit-tested; **not
 > yet played in the game**.

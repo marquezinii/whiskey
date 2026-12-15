@@ -2,14 +2,29 @@
 //! GameInput levels, trigger effects and PadHaptics audio. Mute all three,
 //! without applying a second gain curve at any other slider position.
 //!
-//! Ported from VODKA (skuza-oss/vodka, commit 926b76c), GPL-3.0-or-later.
+//! And mute them while the keyboard or the mouse is the device in use
+//! ([`set_input_muted`]): a pad lying on the desk went on rumbling, and a
+//! DualSense's triggers went on pushing back, while the player drove with
+//! the keyboard.
+//!
+//! Ported from VODKA (skuza-oss/vodka, commit 926b76c), GPL-3.0-or-later;
+//! the mute by the device in use from its open pull request #2767, written
+//! again here.
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::{haptics, playstation};
 
-// Even generations are audible. Invalidate requests on each edge so even
-// a mute/unmute between worker ticks cannot replay a held effect.
+// Bit 0 stays free for the request marker `Motors` packs. Bit 1 mutes while
+// the keyboard or the mouse was used last (`set_input_muted`), bit 2 while
+// the title's strength is zero. The bits above count every change, so even
+// a mute and unmute between two of the workers' ticks cannot replay a held
+// effect.
 static GENERATION: AtomicU32 = AtomicU32::new(0);
+
+/// The two mutes' bits.
+const INPUT_MUTE: u32 = 0b010;
+const STRENGTH_MUTE: u32 = 0b100;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct Feedback(u32);
@@ -20,19 +35,33 @@ impl Feedback {
     }
 
     pub(super) fn enabled(self) -> bool {
-        self.0 & 1 == 0
+        self.0 & (INPUT_MUTE | STRENGTH_MUTE) == 0
     }
 
     pub(super) fn allows(self) -> bool {
         self.enabled() && self == Self::current()
     }
 
+    /// `low_bits` for the mutes, one change counted.
+    fn bumped(self, low_bits: u32) -> Self {
+        Self(((self.0 >> 3).wrapping_add(1) << 3) | (low_bits & 0b111))
+    }
+
     fn with_strength(self, strength: u32) -> Self {
-        if strength <= 10 && (strength != 0) != self.enabled() {
-            Self(self.0.wrapping_add(1))
+        // The title's mute is its bit alone: a strength set under the input's
+        // mute still lands, and a zero outlasts the input's unmute.
+        if strength <= 10 && (strength != 0) != (self.0 & STRENGTH_MUTE == 0) {
+            self.bumped((self.0 & !STRENGTH_MUTE) | if strength == 0 { STRENGTH_MUTE } else { 0 })
         } else {
             self
         }
+    }
+
+    fn with_input_muted(self, muted: bool) -> Self {
+        if (self.0 & INPUT_MUTE != 0) == muted {
+            return self;
+        }
+        self.bumped((self.0 & !INPUT_MUTE) | if muted { INPUT_MUTE } else { 0 })
     }
 
     pub(super) fn motors(self, low: u16, high: u16) -> Motors {
@@ -44,20 +73,64 @@ impl Feedback {
     }
 }
 
+/// Whether the pads' feedback follows the device in use: on unless
+/// `WHISKEY_VIBRATION_FOLLOWS_INPUT=0` (the launcher's Controller page), read
+/// once.
+fn follows_input() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("WHISKEY_VIBRATION_FOLLOWS_INPUT")
+            .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(
+            on,
+            "controller feedback: muted while the keyboard or the mouse is used (WHISKEY_VIBRATION_FOLLOWS_INPUT)"
+        );
+        on
+    })
+}
+
+/// Sets the state from the one last seen through `change`, so the strength's
+/// writer and the input's never lose each other's bit. The state before and
+/// after.
+fn update(change: impl Fn(Feedback) -> Feedback) -> (Feedback, Feedback) {
+    let mut previous = Feedback::current();
+    loop {
+        let next = change(previous);
+        if next == previous {
+            return (previous, next);
+        }
+        match GENERATION.compare_exchange_weak(previous.0, next.0, Ordering::Release, Ordering::Acquire) {
+            Ok(_) => return (previous, next),
+            Err(seen) => previous = Feedback(seen),
+        }
+    }
+}
+
+/// The device used last (`super::note_input`): the keyboard or the mouse
+/// (`muted`) mutes every pad's rumble, triggers and haptics, a pad unmutes
+/// them. The mute's edge drops held trigger effects and queued haptic sound,
+/// as the title's zero does.
+pub(super) fn set_input_muted(muted: bool) {
+    let muted = muted && follows_input();
+    let (previous, next) = update(|state| state.with_input_muted(muted));
+    if previous != next && muted {
+        playstation::clear_triggers();
+        haptics::clear_pending();
+    }
+}
+
 /// Only the title's settings manager publishes this value. Hardware I/O
 /// stays on the output threads, even when the title stops issuing requests.
 pub(crate) fn set_feedback_strength(strength: u32) {
-    let previous = Feedback::current();
-    let next = previous.with_strength(strength);
+    let (previous, next) = update(|state| state.with_strength(strength));
     if previous != next {
-        GENERATION.store(next.0, Ordering::Release);
         if !next.enabled() {
             playstation::clear_triggers();
             haptics::clear_pending();
         }
         tracing::info!(
             strength,
-            muted = !next.enabled(),
+            muted = next.0 & STRENGTH_MUTE != 0,
             "controller feedback: applied in-game Vibration & Haptics Strength"
         );
     }
@@ -131,5 +204,28 @@ mod tests {
         let resumed = muted.with_strength(10);
         assert!(empty.needs_send(&mut seen, resumed));
         assert!(resumed.motors(0, 0).needs_send(&mut seen, resumed));
+    }
+
+    #[test]
+    fn the_keyboard_mutes_the_pads_and_the_titles_zero_outlasts_it() {
+        let enabled = Feedback::default();
+        let muted = enabled.with_input_muted(true);
+        assert!(!muted.enabled());
+        assert_eq!(muted.with_input_muted(true), muted, "no change, no count");
+        // A level asked before the keyboard is a stop at the pad, and the edge alone has the
+        // rumble thread send one.
+        let held = enabled.motors(0x4000, 0x8000);
+        assert_eq!(held.at(muted), (0, 0));
+        let mut seen = enabled;
+        assert!(Motors::default().needs_send(&mut seen, muted));
+        // Asked under the mute: no levels, and none played after it.
+        assert_eq!(muted.motors(0x4000, 0x8000).0, 0);
+        // The title's zero, set under the mute, outlasts the pad taken up again.
+        assert!(!muted.with_strength(0).with_input_muted(false).enabled());
+        // While the title still wants its effects, the pad brings them back at once.
+        let back = muted.with_input_muted(false);
+        assert!(back.enabled());
+        assert_eq!(back.motors(1, 2).at(back), (1, 2));
+        assert_eq!(held.at(back), (0, 0), "but nothing asked before the mute");
     }
 }

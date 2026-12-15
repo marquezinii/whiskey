@@ -1127,6 +1127,7 @@ fn step(o: &mut Options, id: Id, back: bool) -> bool {
         Id::AdaptiveTriggers => o.adaptive_triggers = !o.adaptive_triggers,
         Id::Haptics => o.haptics = !o.haptics,
         Id::Touchpad => o.touchpad = around(&[Touchpad::On, Touchpad::Map, Touchpad::Split, Touchpad::Off], &o.touchpad, back),
+        Id::VibrationFollowsInput => o.vibration_follows_input = !o.vibration_follows_input,
         Id::AutoUpdate => o.check_updates = !o.check_updates,
         Id::Language => o.language = around(&[Language::Auto, Language::English, Language::Portuguese], &o.language, back),
         _ => return false,
@@ -2229,6 +2230,7 @@ mod tests {
             Id::AdaptiveTriggers,
             Id::Haptics,
             Id::Touchpad,
+            Id::VibrationFollowsInput,
             Id::AutoUpdate,
             Id::Language,
         ] {
