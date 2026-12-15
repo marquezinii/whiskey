@@ -618,6 +618,18 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     PENDING_ANY.store(true, Relaxed);
 }
 
+/// The upscaler's dispatch in `title_list` recorded nothing or failed: an
+/// earlier recording's inputs held for the list are of another frame, and
+/// go, so that its submission hands frame generation none rather than
+/// those ([`dispatched`] replaces them the same way).
+pub(crate) fn missed_upscale(title_list: This) {
+    if generated_each() == 0 || !PENDING_ANY.load(Relaxed) {
+        return;
+    }
+    let key = title_list as usize;
+    held(&PENDING).retain(|(k, _)| *k != key);
+}
+
 /// The title submits `lists`, in this order, on the thread that presents:
 /// on the card's queue now, or held by their queue and run by the next
 /// present at the latest (`crate::queue::release_held`).
