@@ -43,6 +43,24 @@ publishes that version's section as the release's notes. The format follows
   for 4K too, where the game stopped at the opening. That was also the case of *Game's own* on a
   Series S after a Series X session had saved 4K. Built and unit-tested, not played in the game.
 
+### Weather
+
+- Off for now, `WHISKEY_WEATHER_FIX=1` to try it, with no option to show: rain in the wet weathers
+  of the game's own schedule. It becomes the layer's own once a run in the game shows the rain
+  falling and a scripted hurricane still coming. In this version of the game most of
+  them (rain, showers, drizzle, storms) show a preset in which it does not rain, so rain clouds
+  came and nothing fell; on the console today it rains. Such a weather now takes the preset of the
+  game's own rain of its kind, sky and light included, while the schedule has it, and the falling
+  rain follows. Which weather comes and when, the season, hurricanes and tropical storms, and
+  anything a mission or a script sets stay exactly as the game has them: the moment one holds the
+  weather, every weather has its own preset back. **Built and unit-tested, not yet played in the
+  game.**
+- Not changed: the weather that stays on one type, and the season that stays the first winter.
+  What other projects do for those either lets go of what a script may still hold (one such fix
+  kept a scripted hurricane from coming) or needs facts from a source without a licence. The log
+  now says who holds the weather, from when to when in the game's time, and the season in use, so
+  a run can show where it is stuck.
+
 ### The launcher
 
 - A look of its own. The pages are tabs along the top; the home page holds the whiskey, with

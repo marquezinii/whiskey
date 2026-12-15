@@ -2417,6 +2417,47 @@ pub fn rain_height_range(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Entered at the title's weather update (`whiskey_hle::weather`).
+unsafe extern "C" fn weather_update(_regs: *mut whiskey_loader::callhook::Regs) {
+    // SAFETY: the update's entry, on the thread that runs it; the hook is
+    // placed only after its table was compared with the image.
+    unsafe { whiskey_hle::weather::update() };
+}
+
+/// Hooks the title's weather update in the image of `size` bytes at `base`
+/// for the wet weathers' rain (`whiskey_hle::weather`), if it is a build we
+/// have it for, its code is what the table says and `WHISKEY_WEATHER_FIX`
+/// is not `0`. One line in the log either way. Call before the title runs.
+pub fn weather(blake3_hex: &str, base: usize, size: usize) {
+    let asked = std::env::var("WHISKEY_WEATHER_FIX").ok();
+    if !whiskey_hle::weather::wanted(asked.as_deref()) {
+        tracing::info!("weather fix: off (WHISKEY_WEATHER_FIX=0), nothing placed: the game's weather as this build has it");
+        return;
+    }
+    let Some(w) = whiskey_game::hooks::hooks(blake3_hex).and_then(|h| h.weather.as_ref()) else {
+        tracing::info!("weather fix: none for this build, nothing placed");
+        return;
+    };
+    // SAFETY: the title's image of `size` bytes is mapped at `base`, and no
+    // title code runs yet.
+    if let Err(why) = unsafe { whiskey_hle::weather::check(w, base, size) } {
+        tracing::warn!("weather fix: left out, nothing placed: {why}");
+        return;
+    }
+    whiskey_hle::weather::hooked(w, base);
+    // SAFETY: as above; `hook_entry` compares the prologue, whole
+    // instructions without a relative operand.
+    match unsafe { whiskey_loader::callhook::hook_entry(base + w.update.rva, w.update.entry, weather_update) } {
+        Ok(()) => tracing::info!(
+            "weather fix: on{} for this build, not yet tried in the game: the wet weathers of the game's schedule rain \
+             with its own rain presets; the schedule, the season, hurricanes and anything a script or a mission holds \
+             are left to the game; WHISKEY_WEATHER_FIX=0 turns it off",
+            if asked.as_deref().map(str::trim) == Some("1") { " (WHISKEY_WEATHER_FIX=1)" } else { " by default" }
+        ),
+        Err(e) => tracing::warn!("weather fix: the weather update at title+{:#x} not hooked, nothing placed: {e}", w.update.rva),
+    }
+}
+
 /// Detours the title's settings apply and its settings manager's update
 /// in the image at `base`, if it is a build we have them for: the layer's
 /// settings (the settings file and the menu, `whiskey_hle::settings`,

@@ -67,6 +67,17 @@ Each ported file says where it came from, at its top.
   allocator's lock (there from Victory-xmem, by vMohammad24), the larger alias pool, the in-place
   monitorx/mwaitx and insertq patches, and the mip reads dropped with their queue.
 
+- **The wet weathers' rain**, written anew from ideas, no code taken (the addresses and the
+  instruction bytes it checks for the game's build are facts from Palmline's and VODKA's tables,
+  LarpCity's and sov87's in turn): KetcappDev's
+  [Larp Universal Rain Fix](https://github.com/KetcappDev/Larp-Universal-Rain-Fix) (MIT), as
+  Enlil's rain fix and VODKA's `rain.rs` (kGierek's pull request 2326, GPL-3.0-or-later) carry it:
+  the game's own rainy presets for the wet weather types and the falling rain's intensity set
+  while they rain. The account of what holds the game's weather, and of why it stays stuck, is
+  that of [sov87/larp-weather-fix](https://github.com/sov87/larp-weather-fix)
+  (GPL-3.0-or-later) and of LarpCity's weather fix (lowbit, FIocker, boludoz, maxdoorman), which
+  VODKA, larp-amd, Palmline and clancy carry; their changes to the schedule were not taken.
+
 ## What Whiskey adds
 
 Its own launcher (the window drawn whole, the pages, English and Brazilian Portuguese, presets
