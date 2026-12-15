@@ -404,6 +404,13 @@ impl Drop for FrameSet {
     fn drop(&mut self) {
         let inner = std::mem::take(self.inner.get_mut().unwrap_or_else(|e| e.into_inner()));
         SETS[0].fetch_sub(1, Relaxed);
+        // No list can name an empty set: it ends at once, and does not wait
+        // behind a live list (one record per thread that ever made a set).
+        if inner.slots.is_empty() {
+            count(N::EndedSets);
+            drop(Ended::Set(inner));
+            return;
+        }
         if let Some(heap) = heap() {
             for &slot in &inner.slots {
                 heap.owner[slot as usize].store(0, Release);
@@ -1947,15 +1954,7 @@ static MINES: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
 
 thread_local! {
     static MINE: Arc<Mutex<Mine>> = {
-        let mine = Arc::new(Mutex::new(Mine {
-            slots: Vec::new(),
-            set: FrameSet::new(),
-            framed_in: 0,
-            fallback: Map::default(),
-            made: 0,
-            heap: Vec::new(),
-            heap_told: u64::MAX,
-        }));
+        let mine = Arc::new(Mutex::new(Mine::new()));
         MINES.lock().unwrap_or_else(|e| e.into_inner()).push(mine.clone());
         mine
     };
@@ -1968,6 +1967,24 @@ fn with_mine<R>(f: impl FnOnce(&mut Mine) -> R) -> R {
 }
 
 impl Mine {
+    fn new() -> Self {
+        Mine {
+            slots: Vec::new(),
+            set: FrameSet::new(),
+            framed_in: 0,
+            fallback: Map::default(),
+            made: 0,
+            heap: Vec::new(),
+            heap_told: u64::MAX,
+        }
+    }
+
+    /// Whether the thread has made no view of per-frame memory for a while
+    /// at `frame`: its set ends at the sweep.
+    fn idle(&self, frame: u64) -> bool {
+        frame >= self.framed_in + 4 * SWEEP_FRAMES
+    }
+
     /// Before a view of per-frame memory is made or looked for: another set
     /// at a new frame, and the graphics heap's runs as told.
     fn begin(&mut self) {
@@ -2214,11 +2231,43 @@ pub(crate) fn sweep() {
         retire_all(gone.into_iter().map(Ended::Kept));
         drop(unindexed);
     }
-    // Threads that make views of per-frame memory no more: their sets end.
-    let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    sweep_mines(&MINES, frame, |slots| {
+        if let Some(heap) = heap() {
+            heap.free.lock().unwrap_or_else(|e| e.into_inner()).append(slots);
+        }
+    });
+}
+
+/// Threads that make views of per-frame memory no more: their sets end, and
+/// the own of a thread that has exited leaves `registry`. A thread takes
+/// staging slots a block at a time ([`BLOCK`]), and those it never used
+/// stayed its own after it exited: enough threads come and gone and the
+/// staged region was full, every view made at a single slot of its list.
+/// Those go back through `recycle`, outside the registry's lock; a set that
+/// made views keeps its grace and ends through [`FrameSet`], in list order.
+fn sweep_mines(registry: &Mutex<Vec<Arc<Mutex<Mine>>>>, frame: u64, mut recycle: impl FnMut(&mut Vec<u32>)) {
+    let (mines, exited) = {
+        let mut all = registry.lock().unwrap_or_else(|e| e.into_inner());
+        // The thread's own handle and an earlier sweep's copy each hold one:
+        // only an entry the registry alone holds is of a thread that exited.
+        let exited: Vec<_> = all
+            .extract_if(.., |m| {
+                let Some(m) = Arc::get_mut(m) else { return false };
+                let mine = m.get_mut().unwrap_or_else(|e| e.into_inner());
+                mine.made == 0 || mine.idle(frame)
+            })
+            .collect();
+        (all.clone(), exited)
+    };
+    for mine in exited {
+        let mut mine = mine.lock().unwrap_or_else(|e| e.into_inner());
+        if !mine.slots.is_empty() {
+            recycle(&mut mine.slots);
+        }
+    }
     for mine in mines {
         let Ok(mut mine) = mine.try_lock() else { continue };
-        if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
+        if mine.idle(frame) {
             mine.next_set(frame);
         }
     }
@@ -2636,5 +2685,55 @@ mod set_bounds_tests {
         assert_eq!(taken.bounds, Bounds { from: 0x4000, to: 0x5000 });
         assert_eq!(inner.bounds, Bounds::default());
         assert!(!inner.bounds.meets(0x4800, 0x4900));
+    }
+}
+
+#[cfg(test)]
+mod mines_tests {
+    use super::*;
+
+    #[test]
+    fn an_exited_threads_unused_slots_go_back_once_outside_the_registry_lock() {
+        let registry = Mutex::new(Vec::new());
+        // The thread's own handle drops when it exits; the copy the earlier
+        // sweep took stays until that sweep is done.
+        let earlier_sweep = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let mine = Arc::new(Mutex::new(Mine::new()));
+                    registry.lock().unwrap().push(mine.clone());
+                    mine.lock().unwrap().slots.extend(0..BLOCK);
+                    sweep_mines(&registry, 100, |_| panic!("the thread still holds its slots"));
+                    registry.lock().unwrap().clone()
+                })
+                .join()
+                .unwrap()
+        });
+        sweep_mines(&registry, 104, |_| panic!("an earlier sweep still holds the entry"));
+        drop(earlier_sweep);
+        let mut free = Vec::new();
+        sweep_mines(&registry, 108, |slots| {
+            assert!(registry.try_lock().unwrap().is_empty());
+            free.append(slots);
+        });
+        sweep_mines(&registry, 112, |_| panic!("slots given back twice"));
+        assert_eq!(free, (0..BLOCK).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn an_exited_thread_that_made_views_keeps_its_set_until_idle() {
+        let mut mine = Mine::new();
+        mine.framed_in = 10;
+        mine.made = 1;
+        mine.slots.push(5);
+        let serial = mine.set.serial;
+        let registry = Mutex::new(vec![Arc::new(Mutex::new(mine))]);
+        let idle = 10 + 4 * SWEEP_FRAMES;
+        sweep_mines(&registry, idle - 1, |_| panic!("the set is still recent"));
+        assert_eq!(registry.lock().unwrap()[0].lock().unwrap().set.serial, serial);
+        let mut free = Vec::new();
+        sweep_mines(&registry, idle, |slots| free.append(slots));
+        assert_eq!(free, [5]);
+        assert!(registry.lock().unwrap().is_empty());
     }
 }
