@@ -9478,13 +9478,14 @@ impl Host {
         if setup && queue == crate::queues::GRAPHICS {
             self.order(crate::queues::GRAPHICS, submitted[crate::queues::COMPUTE], crate::queues::WHY_SETUP);
         }
+        // The alias pool's textures placed since the last submission are
+        // initialised ahead of it (`crate::poolheap::init_on`), and ahead of
+        // the uploads below: a discard behind a texture's fill would undo it.
+        self.pool_init_send(this_submission);
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
         self.object_send(this_submission);
-        // The alias pool's textures placed since the last submission are
-        // initialised ahead of it (`crate::poolheap::init_on`).
-        self.pool_init_send(this_submission);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -9728,6 +9729,12 @@ impl Host {
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
         crate::sparse::send(self);
+        // Textures of the alias pool given their host copy while this
+        // submission was prepared (its lists' steps above) are initialised
+        // ahead of its lists too, not of the next submission's, behind
+        // this one's use of them. (Their fills, if any, go with the next
+        // submission's uploads.) Nothing is sent where there are none.
+        self.pool_init_send(this_submission);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let card = self.card_before(runs, flown);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {

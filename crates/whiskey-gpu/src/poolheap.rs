@@ -60,8 +60,9 @@
 //! - so does a target of the output's size in a format [`screen_formats`]
 //!   names (by default the RGBA8 and RG8 pair the Focus view's composite
 //!   reads: shared, it drew full-screen bands);
-//! - the shoreline pair ([`kept_apart`]) overlaps only where the title has
-//!   all of one in the other's pages (in part, a blue fringe at the shore).
+//! - the shoreline pair ([`kept_apart`]) overlaps only where the title lays
+//!   the two over each other whole, each all in what they have in common
+//!   (in part, a blue fringe at the shore).
 //!
 //! Memory of their own is taken where the bytes it costs fit the card's room
 //! ([`fits`]; else the layout is made without, and the log says so), or
@@ -827,8 +828,10 @@ fn formats_named(var: Option<&str>, default: &[i32]) -> Vec<i32> {
 
 /// Whether the members of `a` and `b`, each with its bytes of title memory,
 /// `common` of them in common on the title's pages, are kept apart on the
-/// host though they share a page: the shoreline pair ([`shoreline_pair`])
-/// where neither lies whole in what they have in common.
+/// host though they share a page: the shoreline pair ([`shoreline_pair`]),
+/// unless each lies whole in what they have in common (the title lays the
+/// two exactly over each other). One whole in the other is not enough: the
+/// larger still holds bytes the console leaves to it alone.
 fn kept_apart((a, bytes_a): (&D3D12_RESOURCE_DESC, u64), (b, bytes_b): (&D3D12_RESOURCE_DESC, u64), common: u64) -> bool {
     if common >= bytes_a && common >= bytes_b {
         return false;
