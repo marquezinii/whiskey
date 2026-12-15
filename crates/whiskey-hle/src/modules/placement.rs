@@ -726,8 +726,10 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
         note_asked(thread, priority);
     }
     let given = if capping(cap, PHASE.load(Relaxed)) { capped(priority) } else { priority };
+    // Said in every build: in a run, the line that shows the title's calls
+    // come through here at all.
     if given != priority && CAPPED.fetch_add(1, Relaxed) == 0 {
-        tracing::debug!(asked = priority, given, "thread priority: a title thread's priority is capped (said once)");
+        tracing::info!(asked = priority, given, "thread priority: a title thread's priority is capped (said once)");
     }
     set(thread, given)
 }
