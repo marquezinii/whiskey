@@ -790,6 +790,19 @@ impl Drop for Feature {
     }
 }
 
+/// Puts in `slot` the feature `create` makes, the slot's share of the one it held let go
+/// first. Dropping the last share calls NGX and takes [`lock`], which `create` takes too, so
+/// the caller holds it for neither. `None` if `create` made none: the slot is empty then, as it
+/// was when the replaced feature stayed until `create` had answered.
+///
+/// From vodka pull request 1666 (skuza-oss/vodka, GPL-3.0): the feature it replaced stayed on
+/// the card while the new one was made. Written anew.
+fn replace_feature<T>(slot: &mut Option<Arc<T>>, create: impl FnOnce() -> Option<T>) -> Option<Arc<T>> {
+    drop(slot.take());
+    *slot = create().map(Arc::new);
+    slot.clone()
+}
+
 /// A context the title made.
 struct Context {
     flags: u32,
@@ -1347,14 +1360,19 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 (None, slot.take())
             } else {
                 made_here = true;
-                let made = {
+                // The context's share of the feature it replaces goes before the new one is
+                // made, not after: the old feature's memory is on the card until the last share
+                // goes, and both were there at once while the new one was made. The lists that
+                // evaluated the old one hold shares of their own until they have run, so what
+                // runs still has it. Dropped under the context's locks, whose order the
+                // creation here takes the same (the context's, then NGX's: `Feature::drop` and
+                // `make_feature` both take [`lock`]; nothing takes the context's under it).
+                let feature = replace_feature(&mut *slot, || {
                     let _held = lock();
                     make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)
-                };
-                *refused = made.is_none().then_some(asked);
-                let feature = made.map(Arc::new);
-                let old = std::mem::replace(&mut *slot, feature.clone());
-                (feature, old)
+                });
+                *refused = feature.is_none().then_some(asked);
+                (feature, None)
             }
         };
         // The context's share of a feature replaced goes outside the lock.
@@ -1515,4 +1533,36 @@ fn a_feature_renders_at_most_the_output_and_at_least_the_dispatch() {
     assert_eq!(feature_render([1280, 720], [1707, 960], [2560, 1440]), [1707, 960]);
     // Native: the output.
     assert_eq!(feature_render([2560, 1440], [2560, 1440], [2560, 1440]), [2560, 1440]);
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::*;
+
+    #[test]
+    fn a_feature_is_let_go_by_the_context_before_the_one_that_replaces_it_is_made() {
+        for in_flight in [false, true] {
+            let mut slot = Some(Arc::new(1));
+            let old = Arc::downgrade(slot.as_ref().unwrap());
+            // A list that evaluated it and has not run keeps its share.
+            let list = in_flight.then(|| slot.clone().unwrap());
+            let made = replace_feature(&mut slot, || {
+                assert_eq!(old.upgrade().is_some(), in_flight, "the context's share was still held");
+                Some(2)
+            });
+            assert_eq!(made.as_deref(), Some(&2));
+            assert_eq!(slot.as_deref(), Some(&2));
+            drop(list);
+            assert!(old.upgrade().is_none(), "the old feature went with its last share");
+        }
+    }
+
+    #[test]
+    fn a_feature_that_could_not_be_made_leaves_the_slot_empty() {
+        let mut slot = Some(Arc::new(1));
+        assert!(replace_feature(&mut slot, || None).is_none());
+        assert!(slot.is_none());
+        // An empty slot is filled as well.
+        assert_eq!(replace_feature(&mut slot, || Some(3)).as_deref(), Some(&3));
+    }
 }
