@@ -3707,9 +3707,9 @@ impl State {
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
         // Declared before the lock's guard so that they are dropped after it.
-        let forgotten;
+        let _forgotten;
         let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
-        forgotten = take_forgotten(kept.get_or_insert_with(Default::default));
+        _forgotten = take_forgotten(kept.get_or_insert_with(Default::default));
         let picks = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)

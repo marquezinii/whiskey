@@ -196,11 +196,12 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_is_off_unless_it_says_1() {
-        for v in [None, Some(""), Some("0"), Some("on"), Some("2")] {
+    fn the_switch_is_off_unless_it_says_1_on_or_true() {
+        for v in [None, Some(""), Some("0"), Some("off"), Some("2")] {
             assert!(!asked(v), "{v:?}");
         }
-        assert!(asked(Some("1")));
-        assert!(asked(Some(" 1 ")));
+        for v in ["1", " 1 ", "on", "True"] {
+            assert!(asked(Some(v)), "{v}");
+        }
     }
 }
