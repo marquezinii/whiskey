@@ -19,7 +19,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
@@ -121,10 +121,14 @@ impl Heap {
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
     let layout = Layout::from_size_align(size.max(1), align.max(16)).ok()?;
-    let mut heap = lock(&HEAP);
-    let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
+    // The device range is taken under the lock, the memory is not: zeroing a large block (the
+    // title's audio memory comes in tens of megabytes) would hold the lock the decoder takes
+    // at every block, and a pass that waits there is a gap in the sound. Nothing can find the
+    // range before it is entered below, since only the title knows its address.
+    let apu = lock(&HEAP).take(u32::try_from(layout.size()).ok()?, align as u32)?;
     // SAFETY: non-zero size.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    let mut heap = lock(&HEAP);
     if ptr.is_null() {
         heap.give_back(apu, apu + layout.size() as u32);
         return None;
@@ -1074,9 +1078,8 @@ extern "system" fn submit(
     data: *const c_void,
     notification: u32,
 ) -> HRESULT {
-    static SEEN: Mutex<u64> = Mutex::new(0);
-    if command < 64 && *lock(&SEEN) & 1 << command == 0 {
-        *lock(&SEEN) |= 1 << command;
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    if command < 64 && SEEN.fetch_or(1 << command, Ordering::Relaxed) & 1 << command == 0 {
         tracing::debug!(command, "audio coprocessor: first command of this kind");
     }
     let word = |at: usize| -> Option<u32> {

@@ -188,6 +188,18 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
     RING_STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The ring if nobody holds it. The mixer's thread takes a frame with this: the player thread
+/// holds the ring at a normal priority, and a mixer (time-critical) that waits for it when the
+/// processor is busy misses its 5 ms block, which the whole mix hears; a frame of haptics
+/// dropped on a clash (a quarter of a block of the pad's motors) is not felt.
+fn try_lock() -> Option<std::sync::MutexGuard<'static, Option<Ring>>> {
+    match RING_STATE.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 /// Writes `frames` (stereo, before gain) into `out`, an interleaved buffer of
 /// `channels` channels, on channels 3 and 4; every other channel is zero.
 fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) {
@@ -299,8 +311,9 @@ unsafe fn take(group: usize, feedback: super::Feedback) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        if let Some(ring) = lock().as_mut()
-            && feedback.allows()
+        if feedback.allows()
+            && let Some(mut guard) = try_lock()
+            && let Some(ring) = guard.as_mut()
         {
             ring.push(left, right);
         }
