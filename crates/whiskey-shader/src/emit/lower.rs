@@ -13060,6 +13060,10 @@ impl<'a> Lower<'a> {
                     // length of 0 gives minus infinity, which the sampler
                     // clamps to level 0.
                     let lod = self.unary(23, texels);
+                    // SampleLevel has no minimum-level operand: the floor of
+                    // `image_sample_d_cl` is applied to the level itself
+                    // (a maximum, which also lifts minus infinity to it).
+                    let lod = if has_cl { self.binary(35, lod, clamp) } else { lod };
                     args.extend(&os);
                     args.push(lod);
                     Some(("sampleLevel.f32", 62))
@@ -15252,6 +15256,81 @@ mod translation_tests {
         let shader = crate::emit::emit(&c, native, &p, &st, &io, &res).expect("emit");
         validated(&shader.dxil);
         shader
+    }
+
+    /// SMEM `s_load_dwordx8 s[dst:dst+7], s[base:base+1], 0`.
+    const fn s_load_dwordx8(dst: u8, base: u8) -> [u32; 2] {
+        [0x3D << 26 | 0x03 << 18 | (dst as u32) << 6 | (base as u32 >> 1), 125 << 25]
+    }
+
+    /// A one-thread console compute program with a view of an image from a second table (user
+    /// data `s6`) in `s[16:23]` beside [`cs`]'s buffer: runs `body`, then stores `v0` to the
+    /// buffer. Lowered once (no other form tried).
+    fn image_cs(body: &[u32]) -> Vec<u8> {
+        use crate::native::{ComputeIo, ResourceType, RootParam, RootType, UsedResource};
+        let mut native = cs(&[], 1, false);
+        let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(&s_load_dwordx8(16, 6));
+        words.extend_from_slice(body);
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+        native.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        native.vgprs = 12;
+        native.layout.push(RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 6, slot: 2 });
+        native.used.push(UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 6,
+            slot: 2,
+        });
+        native.io = StageIo::Cs(ComputeIo { rsrc2: 7 << 1, threads: [1, 1, 1] });
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+        .dxil
+    }
+
+    #[test]
+    fn a_cube_sampled_by_gradients_keeps_the_floor_of_its_level() {
+        // `image_sample_d` (0x22) and `image_sample_d_cl` (0x23) of channel x into v0, from
+        // v1.. (two gradients of two, the coordinates, and for `_cl` the floor), the sampler
+        // in s[12:15] (all zero) and the image in s[16:23]; `dim` 1 a 2D image, 3 a cube.
+        let sample = |cl: bool, dim: u32| {
+            let mut body: Vec<u32> = (12..16).map(|s| s_mov_b32(s, 128)).collect();
+            body.extend((0..3u8).map(|i| vop1(1, 5 + i, u16::from(i))));
+            // v8 = 2.5
+            body.extend([vop1(1, 8, 255), 2.5f32.to_bits()]);
+            let op = if cl { 0x23 } else { 0x22 };
+            body.extend([0x3C << 26 | op << 18 | 1 << 8 | dim << 3, 3 << 21 | 4 << 16 | 1]);
+            let dxil = image_cs(&body);
+            validated(&dxil);
+            dxil
+        };
+        // A cube's gradients are turned into a level here, sampled at that level: the floor is
+        // one maximum more. Before, it was left out and a cube read levels below its floor.
+        let (cube, cube_cl) = (sample(false, 3), sample(true, 3));
+        assert_eq!(dxil_calls(&cube_cl), dxil_calls(&cube) + 1);
+        // Elsewhere the host's sample by gradients takes the floor as an operand.
+        let (flat, flat_cl) = (sample(false, 1), sample(true, 1));
+        assert_eq!(dxil_calls(&flat_cl), dxil_calls(&flat));
     }
 
     mod descriptor_joins {
