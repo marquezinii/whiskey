@@ -95,6 +95,9 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
+mod batch;
+
+use batch::{Active, Scratch, batch_needs_barrier};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1031,16 +1034,28 @@ fn live() -> Arc<Live> {
             .unwrap_or_default();
         (at, live)
     };
-    // (in the order of the title addresses: the map's)
-    let mut buffers: Vec<ID3D12Resource> = live.iter().map(|e| e.2.clone()).collect();
+    // Move the holds out of the snapshot in address order. Cloning them here
+    // would add a second AddRef and Release for every bottom level.
+    let mut table = Vec::with_capacity(live.len() * 2);
+    let mut offsets = Vec::with_capacity(live.len());
+    let (mut buffers, mut ranges, mut leases, mut spans) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (name, gpu, buffer, range, lease, span) in live {
+        table.extend([name, gpu]);
+        offsets.push(range.as_ref().map_or(NONE, |r| r.at as u32));
+        ranges.extend(range);
+        leases.extend(lease);
+        spans.extend(span);
+        // Adjacent structures often share an arena block.
+        if buffers.last().is_none_or(|last: &ID3D12Resource| last.as_raw() != buffer.as_raw()) {
+            buffers.push(buffer);
+        }
+    }
     buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
     buffers.dedup_by_key(|r| r.as_raw() as usize);
-    let leases = live.iter().filter_map(|e| e.4.clone()).collect();
-    let spans = live.iter().filter_map(|e| e.5.clone()).collect();
     let live = Arc::new(Live {
-        table: live.iter().flat_map(|e| [e.0, e.1]).collect(),
-        offsets: live.iter().map(|e| e.3.as_ref().map_or(NONE, |r| r.at as u32)).collect(),
-        ranges: Arc::new(live.iter().filter_map(|e| e.3.clone()).collect()),
+        table,
+        offsets,
+        ranges: Arc::new(ranges),
         holds: Arc::new(Holds { buffers, leases, spans }),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
@@ -2058,7 +2073,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let count = u64::from(count.min(4096));
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
-    let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
+    let scratches = Scratch::new(
+        (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect(),
+    );
     let mut jobs = Vec::new();
     for i in 0..count {
         let d = descs as u64 + i * 80;
@@ -2081,7 +2098,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
             let Some((block, span, range)) = placed(dest, need, what) else { continue };
-            let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
+            let Some(scratch) = title_scratch(dest, scratches.at(i as usize)) else { continue };
             job.block = Some(block);
             job.span = span.map(|s| (s, need));
             job.range = range;
@@ -2095,15 +2112,15 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 /// The scratch the title gave the build of the structure at `dest`: its address `at` in the
 /// title's scratch buffer (`rt_BuildBvhBatch_dup` hands each build of a batch the next range
 /// of it, on 256 bytes, of the size its prebuild returned, the host's), as the host address
-/// of the buffer's copy, and the bytes to the next build's range in the same call (`all`, the
-/// call's scratch addresses) or to the buffer's end. The title's buffer is memory the card
+/// of the buffer's copy, and the bytes to the next build's range in the same call (`limit`)
+/// or to the buffer's end. The title's buffer is memory the card
 /// owns (`gbuf_new_rw_transient`: the alias pool or the write-combined heap), whose copy is a
 /// buffer in the card's memory with unordered access that nothing copies in or out
 /// (`crate::shadow`, `owned_copy`), kept by the list it is used on; between batches that
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
 /// counted (the record at `dest` ends), when the description names no scratch, the address
 /// is in no memory the card owns, or its host address is not on 256 bytes.
-fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
+fn title_scratch(dest: u64, (at, limit): (u64, u64)) -> Option<(u64, u64)> {
     let refuse = |why: usize| {
         C[why].fetch_add(1, Ordering::Relaxed);
         map().as_mut().and_then(|m| gone(m, dest));
@@ -2123,7 +2140,7 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
         return refuse(C_SCRATCH_NOT_OWNED);
     };
     let left = copy.left(at);
-    let range = all.iter().filter(|&&s| s > at).min().map_or(left, |&next| (next - at).min(left));
+    let range = limit.min(left);
     let gpu = copy.gpu(at);
     // D3D12 wants a build's scratch on 256 bytes; the title's are (its cursor steps by 256 from
     // its buffer's start), so the host's are when the copy begins where the title's buffer does.
@@ -3399,10 +3416,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // The scratch and destination ranges written since the last barrier: a build that overlaps
     // one (the title's scratch shared, or two builds into one place) waits behind a barrier, so
     // back-to-back builds do not race on the same memory. Disjoint builds add none.
-    let mut active_scratch: Vec<(u64, u64)> = Vec::new();
-    let mut active_dest: Vec<(u64, u64)> = Vec::new();
+    let mut active_scratch = Active::new(n);
+    let mut active_dest = Active::new(n);
     // (`descs` and `scratch_at` are parallel: a build is one index of both)
-    let mut build = |i: usize, active_scratch: &mut Vec<(u64, u64)>, active_dest: &mut Vec<(u64, u64)>| {
+    let mut build = |i: usize, active_scratch: &mut Active, active_dest: &mut Active| {
         let (desc, _, slot) = &mut descs[i];
         let (at, need, dest_size) = scratch_at[i];
         let s_addr = match at {
@@ -3412,7 +3429,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let s_range = (s_addr, s_addr.saturating_add(need));
         let d_addr = desc.DestAccelerationStructureData;
         let d_range = (d_addr, d_addr.saturating_add(dest_size));
-        if batch_needs_barrier(active_scratch, active_dest, s_range, d_range) {
+        if n > 1 && batch_needs_barrier(active_scratch, active_dest, s_range, d_range) {
             // SAFETY: an open list.
             unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
         }
@@ -3742,31 +3759,6 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
         let n = self::with(&ENDED, |e| unnamed.iter().filter(|a| e.contains_key(a)).count());
         C[C_NAMED_ENDED].fetch_add(n as u64, Ordering::Relaxed);
     }
-}
-
-#[inline]
-fn ranges_overlap((a0, a1): (u64, u64), (b0, b1): (u64, u64)) -> bool {
-    a0 < b1 && b0 < a1
-}
-
-/// Returns `true` when the next acceleration-structure build in a batch overlaps any scratch or
-/// destination interval written since the previous UAV barrier, resetting the active sets to this
-/// build so callers emit a `uav_barrier()` before recording it.
-fn batch_needs_barrier(
-    active_scratch: &mut Vec<(u64, u64)>,
-    active_dest: &mut Vec<(u64, u64)>,
-    scratch: (u64, u64),
-    dest: (u64, u64),
-) -> bool {
-    let overlaps = active_scratch.iter().any(|&r| ranges_overlap(scratch, r))
-        || active_dest.iter().any(|&r| ranges_overlap(dest, r));
-    if overlaps {
-        active_scratch.clear();
-        active_dest.clear();
-    }
-    active_scratch.push(scratch);
-    active_dest.push(dest);
-    overlaps
 }
 
 /// Checks whether an existing structure `(top, updatable, build_flags, geom_sig)` can legally be
@@ -5211,33 +5203,6 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod update_tests {
-    #[test]
-    fn batch_needs_barrier_only_on_scratch_or_dest_overlap() {
-        use super::batch_needs_barrier;
-
-        let mut scratch = Vec::new();
-        let mut dest = Vec::new();
-
-        // Disjoint scratch and destination ranges emit zero barriers.
-        assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x2000), (0x10000, 0x11000)));
-        assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x2000, 0x3000), (0x11000, 0x12000)));
-        assert_eq!(scratch.len(), 2);
-        assert_eq!(dest.len(), 2);
-
-        // Overlapping title-supplied scratch range triggers a barrier and resets active sets.
-        assert!(batch_needs_barrier(&mut scratch, &mut dest, (0x1800, 0x2800), (0x12000, 0x13000)));
-        assert_eq!(scratch, vec![(0x1800, 0x2800)]);
-        assert_eq!(dest, vec![(0x12000, 0x13000)]);
-
-        // Previous ranges before the barrier no longer collide.
-        assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x1800), (0x10000, 0x11000)));
-
-        // Overlapping destination range (e.g. build + update on same AS) triggers a barrier.
-        assert!(batch_needs_barrier(&mut scratch, &mut dest, (0x4000, 0x5000), (0x12800, 0x13800)));
-        assert_eq!(scratch, vec![(0x4000, 0x5000)]);
-        assert_eq!(dest, vec![(0x12800, 0x13800)]);
-    }
-
     #[test]
     fn update_compatible_rejects_flag_and_geometry_mismatches() {
         use super::{

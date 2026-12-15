@@ -360,7 +360,7 @@ struct Change {
     open: u32,
     issued: bool,
     /// The new levels' pieces detiled from its buffers, (level, slice).
-    done: BTreeSet<(u32, u32)>,
+    done: Vec<(u32, u32)>,
     /// The name of its texture, if the handle's content has one.
     name: Option<Name>,
     /// Its texture was found in the store ([`Store::find`]): the change is
@@ -597,7 +597,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         hosted,
         open: 0,
         issued: false,
-        done: BTreeSet::new(),
+        done: Vec::new(),
         name,
         found,
         found_hashes,
@@ -1124,7 +1124,11 @@ pub fn landed(into: Destination, ok: bool) {
         // detiled outside the lock.
         commit_cpu_slices(r, d.cpu, |r| cpu_image_of(r, &shape));
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
-        c.done.extend(d.done);
+        if c.done.is_empty() {
+            c.done = d.done;
+        } else {
+            c.done.extend(d.done);
+        }
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
         advance(&mut m.store, handle, r);
@@ -1247,7 +1251,12 @@ fn relocated(
     r.slice_size = len;
     r.size = len;
     for (level, m) in r.mips.iter_mut().enumerate() {
-        m.offset = if pieces.contains(&(level as u32 + shift, slice)) { place(layout, level as u32, slice).0 - offset } else { 0 };
+        // The pieces are collected in (level, slice) order before footprints are assigned.
+        m.offset = if pieces.binary_search(&(level as u32 + shift, slice)).is_ok() {
+            place(layout, level as u32, slice).0 - offset
+        } else {
+            0
+        };
     }
     r
 }
@@ -1342,22 +1351,30 @@ fn detile(
         return d;
     };
     let mut copies = Vec::with_capacity(parts.len());
-    let slices: BTreeSet<u32> = parts.iter().map(|p| p.1).collect();
-    for slice in slices {
-        // (The title's slice in the layout as it is; the one slice of a
-        // relocated one.)
-        let (r, in_layout) = if whole { (layout.clone(), slice) } else { (relocated(layout, slice, offset, len, &pieces, shift), 0) };
-        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64)> =
-            parts.iter().filter(|p| p.1 == slice).collect();
-        let detile_parts: Vec<crate::texture::Part> = these
-            .iter()
-            .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
-            .collect();
-        if !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
+    // Offsets are fixed now. Group once in the order the copies are issued, instead
+    // of searching all the footprints again for each slice of an array.
+    if slices > 1 {
+        parts.sort_unstable_by_key(|p| (p.1, p.0));
+    }
+    let mut detile_parts = Vec::new();
+    for these in parts.chunk_by(|a, b| a.1 == b.1) {
+        let slice = these[0].1;
+        let local;
+        let (r, in_layout) = if whole {
+            (layout, slice)
+        } else {
+            local = relocated(layout, slice, offset, len, &pieces, shift);
+            (&local, 0)
+        };
+        detile_parts.clear();
+        detile_parts.extend(these.iter().map(|&(mip, _, _, footprint, rows, _)| {
+            crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows }
+        }));
+        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
-        for &&(level, slice, sub, f, rows, row_bytes) in &these {
+        for &(level, slice, sub, f, rows, row_bytes) in these {
             d.done.push((level, slice));
             if hashes {
                 // SAFETY: the upload memory holds the footprint, written by
@@ -1450,6 +1467,16 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
     }
 }
 
+/// Completion is the only reader of the piece list. Count each piece once, in
+/// the storage the detiler handed us, even when reads overlapped or arrived late.
+fn missing_pieces(mut done: Vec<(u32, u32)>, levels: std::ops::Range<u32>, slices: u32) -> usize {
+    // Within a read the detiler already emits slices in this order.
+    done.sort_unstable_by_key(|&(level, slice)| (slice, level));
+    done.dedup();
+    let present = done.iter().filter(|&&(level, slice)| levels.contains(&level) && slice < slices).count();
+    levels.len() * slices as usize - present
+}
+
 /// The change `c` of `handle` is complete: the levels it keeps are copied on
 /// the card from the texture the handle shows into its own, which the
 /// handle shows from now on, and the drain makes the slots showing the
@@ -1476,10 +1503,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     }
     let layout = shape.layout();
     let slices = if layout.desc.dimension == whiskey_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-    let missing = (c.new.0..c.new.1.min(layout.desc.mips))
-        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
-        .filter(|p| !c.done.contains(p))
-        .count();
+    let missing = missing_pieces(c.done, c.new.0..c.new.1.min(layout.desc.mips), slices);
     if missing > 0 {
         premise(PLACE, || {
             format!(
@@ -2728,6 +2752,52 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod piece_tests {
+    use super::{BTreeSet, missing_pieces, place, relocated};
+    use whiskey_formats::texture::{Desc, Dimension, Layout, Swizzle};
+
+    #[test]
+    fn duplicate_and_unrequested_pieces_cannot_fill_a_gap() {
+        let mut done: Vec<_> = (0..16).flat_map(|l| (0..129).map(move |s| (l, s))).collect();
+        done.retain(|&(l, s)| (l + s) % 11 != 0);
+        done.reverse();
+        done.extend_from_within(..300);
+        let unique: BTreeSet<_> = done.iter().copied().collect();
+        for levels in [0..16, 2..8, 15..16, 7..7] {
+            for slices in [0, 1, 6, 64, 128, 130] {
+                let expected = levels.clone()
+                    .flat_map(|l| (0..slices).map(move |s| (l, s)))
+                    .filter(|piece| !unique.contains(piece))
+                    .count();
+                assert_eq!(missing_pieces(done.clone(), levels.clone(), slices), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_partial_array_keeps_only_the_shifted_levels_of_its_slice() {
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 64, height: 64, depth: 6, mips: 4, element_bytes: 4,
+            block: 1, samples: 1, swizzle: Swizzle(0),
+        }).unwrap();
+        let pieces = [(2, 3), (3, 1), (3, 4), (4, 1), (4, 3), (5, 4)];
+        let offset = layout.slice_size;
+        for slice in 1..6 {
+            let r = relocated(&layout, slice, offset, layout.size - offset, &pieces, 2);
+            for level in 0..4 {
+                let expected = if pieces.contains(&(level + 2, slice)) {
+                    place(&layout, level, slice).0 - offset
+                } else {
+                    0
+                };
+                assert_eq!(r.mips[level as usize].offset, expected);
+            }
+        }
     }
 }
 

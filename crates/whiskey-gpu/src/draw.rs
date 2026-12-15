@@ -1631,15 +1631,28 @@ const SWEEP_PASSES: usize = 16;
 
 /// What the pass over the buffer views shaders pick by index
 /// ([`State::heap_buffers`]) keeps of a title slot from pass to pass.
-struct Picked {
+struct Picked<T = crate::shadow::Shadow> {
     /// The host copy the slot's view reads and the range `[from, to)` it
     /// reads there; none while its memory has no copy.
-    copy: Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    copy: Option<(std::sync::Arc<T>, u64, u64)>,
     /// The title memory whose host copies decide `copy`
     /// (`descriptor::host::buffer_copy_watched`).
     watch: (u64, u64),
     /// The view table's entry the slot's record names, if it names one.
     entry: Option<u32>,
+}
+
+impl<T> Picked<T> {
+    #[cfg(any(test, not(feature = "diagnostics")))]
+    fn unchanged(&self, other: &Self) -> bool {
+        self.watch == other.watch && self.entry == other.entry && match (&self.copy, &other.copy) {
+            (None, None) => true,
+            (Some((a, from, to)), Some((b, start, end))) => {
+                std::sync::Arc::ptr_eq(a, b) && from == start && to == end
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The pass's look at each of `slots`, in their order: the slot's view made
@@ -1656,11 +1669,9 @@ fn look_at_slots(
 ) -> Vec<Option<Picked>> {
     const SPREAD: usize = 4;
     const SHARE: usize = 512;
-    // The records' handles first, here: the title's heap object stays on
-    // this thread.
-    let records: Vec<(u32, Option<u64>)> = slots.iter().map(|&i| (i, heap.handle(i))).collect();
-    let look = |&(index, handle): &(u32, Option<u64>)| -> Option<Picked> {
-        let handle = handle?;
+    let handle = heap.handles();
+    let look = |&index: &u32| -> Option<Picked> {
+        let handle = handle(index)?;
         let view = host.mirror(index, handle, true)?;
         crate::descriptor::host::buffer_copy_watched(&view).map(|(found, watch)| Picked {
             copy: found.map(|((shadow, address, len), _)| (shadow.shared(), address, address + len)),
@@ -1668,17 +1679,18 @@ fn look_at_slots(
             entry: crate::descriptor::entry_at(handle),
         })
     };
-    let parts = (records.len() / SHARE).clamp(1, SPREAD);
+    let parts = (slots.len() / SHARE).clamp(1, SPREAD);
     if parts == 1 {
-        return records.iter().map(look).collect();
+        return slots.iter().map(look).collect();
     }
-    let chunk = records.len().div_ceil(parts);
+    let chunk = slots.len().div_ceil(parts);
     std::thread::scope(|s| {
-        let rest: Vec<_> = records[chunk..]
+        let rest: Vec<_> = slots[chunk..]
             .chunks(chunk)
             .map(|part| s.spawn(move || part.iter().map(look).collect::<Vec<_>>()))
             .collect();
-        let mut out: Vec<Option<Picked>> = records[..chunk].iter().map(look).collect();
+        let mut out = Vec::with_capacity(slots.len());
+        out.extend(slots[..chunk].iter().map(look));
         for part in rest {
             out.extend(part.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
         }
@@ -1724,6 +1736,21 @@ struct Span {
 }
 
 impl Picks {
+    /// The mirror and the lookup still run for every named slot. If their answer
+    /// stands, so do the entry, watch and both ends of the copy's span.
+    #[cfg(any(test, not(feature = "diagnostics")))]
+    fn replace(&mut self, slot: u32, now: Option<Picked>) {
+        if let Some(picked) = now {
+            if self.slots.get(&slot).is_some_and(|old| old.unchanged(&picked)) {
+                return;
+            }
+            self.take(slot);
+            self.put(slot, picked);
+        } else {
+            self.take(slot);
+        }
+    }
+
     fn take(&mut self, slot: u32) -> Option<Picked> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
@@ -1791,17 +1818,80 @@ impl Picks {
     }
 }
 
+#[cfg(test)]
+mod heap_pass_tests {
+    use super::{Picked, Picks, joined, meets};
+    use std::sync::Arc;
+
+    #[test]
+    fn a_worker_computes_only_the_handles_inside_the_heap() {
+        let mut heap = crate::descriptor::test_view_heap();
+        heap.start = 4096;
+        let handle = heap.handles();
+        assert_eq!(handle(0), Some(4096));
+        assert_eq!(handle(31), Some(4096 + 31 * 32));
+        assert_eq!(handle(32), None);
+        assert_eq!(handle(u32::MAX), None);
+    }
+
+    #[test]
+    fn a_slot_keeps_its_indexes_only_for_the_same_copy_and_ranges() {
+        let copy = Arc::new(7);
+        let pick = |shadow| Picked { copy: Some((shadow, 4, 9)), watch: (3, 10), entry: Some(1) };
+        let old = pick(copy.clone());
+        assert!(old.unchanged(&pick(copy.clone())));
+        assert!(!old.unchanged(&pick(Arc::new(7))));
+        for other in [
+            Picked { watch: (3, 11), ..pick(copy.clone()) },
+            Picked { entry: None, ..pick(copy.clone()) },
+            Picked { copy: Some((copy.clone(), 5, 9)), ..pick(copy.clone()) },
+            Picked { copy: Some((copy.clone(), 4, 8)), ..pick(copy.clone()) },
+            Picked { copy: None, ..pick(copy.clone()) },
+        ] {
+            assert!(!old.unchanged(&other));
+        }
+    }
+
+    #[test]
+    fn replacing_a_slot_preserves_its_neighbours_and_removes_stale_watches() {
+        let mut picks = Picks::default();
+        let pick = |entry, watch| Some(Picked { entry: Some(entry), watch, copy: None });
+        for slot in [4, 5, 4] {
+            picks.replace(slot, pick(1, (10, 20)));
+        }
+        picks.replace(4, pick(2, (30, 40)));
+        assert_eq!(picks.by_entry, [(1, 5), (2, 4)].into());
+        assert_eq!(picks.by_watch[&(10, 20)], [5].into());
+        assert_eq!(picks.by_watch[&(30, 40)], [4].into());
+        picks.replace(4, None);
+        assert!(!picks.by_watch.contains_key(&(30, 40)));
+        assert_eq!(picks.by_entry, [(1, 5)].into());
+    }
+
+    #[test]
+    fn joined_changes_cover_the_same_watches_as_the_separate_ranges() {
+        let changes = vec![(12, 16), (1, 8), (2, 3), (16, 18), (4, 9), (8, 10), (1, 8)];
+        let merged = joined(changes.clone());
+        assert_eq!(merged, [(1, 10), (12, 18)]);
+        for a in 0..20 {
+            for b in a + 1..21 {
+                assert_eq!(meets(&merged, (a, b)), changes.iter().any(|&(x, y)| a < y && x < b));
+            }
+        }
+    }
+}
+
 /// `ranges` in order, those that meet joined.
 fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges.sort_unstable();
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-    for (start, end) in ranges {
-        match out.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => out.push((start, end)),
+    ranges.dedup_by(|next, kept| {
+        if next.0 > kept.1 {
+            return false;
         }
-    }
-    out
+        kept.1 = kept.1.max(next.1);
+        true
+    });
+    ranges
 }
 
 /// Whether one of the ranges of [`joined`] meets `[start, end)`.
@@ -3668,10 +3758,7 @@ impl State {
                 crate::host::log_removal_context();
             }
             for (&index, now) in slots.iter().zip(looks) {
-                let _ = picks.take(index);
-                if let Some(now) = now {
-                    picks.put(index, now);
-                }
+                picks.replace(index, now);
             }
         }
         #[cfg(feature = "diagnostics")]

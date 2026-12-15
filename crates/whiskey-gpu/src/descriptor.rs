@@ -106,8 +106,17 @@ impl Heap {
 
     /// The handle of descriptor `index` of this heap.
     pub(crate) fn handle(&self, index: u32) -> Option<u64> {
-        let step = u64::from(increment(self.desc.kind)?);
-        (index < self.desc.count).then(|| self.start + u64::from(index) * step)
+        self.handles()(index)
+    }
+
+    /// The arithmetic for a pass over the heap. Workers need only these three
+    /// values, so the heap object itself stays on the recording thread.
+    pub(crate) fn handles(&self) -> impl Fn(u32) -> Option<u64> + Copy + use<> {
+        let (start, count, step) = (self.start, self.desc.count, increment(self.desc.kind));
+        move |index| {
+            let step = u64::from(step?);
+            (index < count).then(|| start + u64::from(index) * step)
+        }
     }
 
     /// The descriptor index of `handle` in this heap, if it lies in it.

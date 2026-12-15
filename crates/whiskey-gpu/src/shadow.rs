@@ -849,17 +849,47 @@ type Job = Box<dyn FnOnce() + Send>;
 /// Threads kept for [`wide`]: what they are to do, a batch to each call
 /// of it, and the word that there is something.
 struct Workers {
-    jobs: Mutex<Vec<WideBatch>>,
+    jobs: Mutex<std::collections::VecDeque<WideBatch>>,
     more: std::sync::Condvar,
 }
 
-/// The jobs of one call of [`wide`] not yet taken: the call's number and
-/// the jobs.
+/// Keep the caller's allocation. A refresh can have thousands of jobs, and wrapping
+/// each in another box while holding the queue lock keeps every worker waiting.
 struct WideBatch {
+    #[cfg(feature = "diagnostics")]
     id: u64,
-    jobs: std::collections::VecDeque<Job>,
+    jobs: std::vec::IntoIter<Job>,
+    done: Arc<Completion>,
 }
 
+struct Completion {
+    left: std::sync::atomic::AtomicUsize,
+    lock: Mutex<()>,
+    ready: std::sync::Condvar,
+}
+
+impl Completion {
+    fn finish(&self) {
+        // Each decrement publishes the job's writes. Only the last worker needs the
+        // lock, so it cannot signal between the caller's check and the wait.
+        if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.ready.notify_one();
+        }
+    }
+
+    fn wait(&self) {
+        if self.left.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.left.load(Ordering::Acquire) != 0 {
+            guard = self.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
 thread_local! {
     /// This thread's calls of [`wide`] are counted apart ([`wide_behind`]).
     static WIDE_BEHIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -867,6 +897,7 @@ thread_local! {
 
 /// The calling thread's calls of [`wide`] are counted apart from the
 /// submitting side's ([`WIDE_POOL`]: the thread that lands flights).
+#[cfg(feature = "diagnostics")]
 pub(crate) fn wide_behind() {
     WIDE_BEHIND.with(|b| b.set(true));
 }
@@ -876,6 +907,7 @@ pub(crate) fn wide_behind() {
 /// time those callers waited for the kept threads after their own jobs;
 /// the same for calls from behind ([`wide_behind`]); jobs of another call
 /// run by a caller.
+#[cfg(feature = "diagnostics")]
 static WIDE_POOL: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// [`WIDE_POOL`], taken.
@@ -884,19 +916,25 @@ pub(crate) fn wide_stats() -> [u64; 7] {
     std::array::from_fn(|i| WIDE_POOL[i].swap(0, Ordering::Relaxed))
 }
 
-/// The next job: the first batch's; empty batches are let go.
-fn next_job(batches: &mut Vec<WideBatch>) -> Option<Job> {
-    let pick = batches.iter().position(|b| !b.jobs.is_empty())?;
-    let job = batches[pick].jobs.pop_front();
-    batches.retain(|b| !b.jobs.is_empty());
-    job
+/// Only nonempty batches enter the queue. Every caller can help the oldest one.
+fn next_job(batches: &mut std::collections::VecDeque<WideBatch>) -> Option<impl FnOnce() + use<>> {
+    let batch = batches.front_mut()?;
+    let job = batch.jobs.next().expect("a queued batch has work");
+    let done = batch.done.clone();
+    if batch.jobs.len() == 0 {
+        batches.pop_front();
+    }
+    Some(move || {
+        job();
+        done.finish();
+    })
 }
 
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
     let workers = WORKERS.get_or_init(|| Workers {
-        jobs: Mutex::new(Vec::new()),
+        jobs: Mutex::default(),
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
@@ -935,41 +973,33 @@ fn wide(jobs: Vec<Job>) {
         }
         return;
     }
-    static CALLS: AtomicU64 = AtomicU64::new(0);
-    let id = CALLS.fetch_add(1, Ordering::Relaxed);
-    let behind = WIDE_BEHIND.with(|b| b.get());
-    let started = std::time::Instant::now();
+    #[cfg(feature = "diagnostics")]
+    let (id, behind, started) = {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        (CALLS.fetch_add(1, Ordering::Relaxed), WIDE_BEHIND.with(|b| b.get()), std::time::Instant::now())
+    };
     let workers = workers();
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
-    {
-        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let jobs = jobs
-            .into_iter()
-            .map(|job| {
-                let left = left.clone();
-                Box::new(move || {
-                    job();
-                    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                    *n -= 1;
-                    if *n == 0 {
-                        left.1.notify_all();
-                    }
-                }) as Job
-            })
-            .collect();
-        queue.push(WideBatch { id, jobs });
-    }
+    let done = Arc::new(Completion {
+        left: jobs.len().into(),
+        lock: Mutex::new(()),
+        ready: std::sync::Condvar::new(),
+    });
+    let batch = WideBatch {
+        #[cfg(feature = "diagnostics")]
+        id,
+        jobs: jobs.into_iter(),
+        done: done.clone(),
+    };
+    workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).push_back(batch);
     workers.more.notify_all();
     loop {
         let job = {
             let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            // Whatever is at the head of the line.
-            let foreign = queue.iter().position(|b| !b.jobs.is_empty()).is_some_and(|i| queue[i].id != id);
-            let job = next_job(&mut queue);
-            if foreign && job.is_some() {
+            #[cfg(feature = "diagnostics")]
+            if queue.front().is_some_and(|b| b.id != id) {
                 WIDE_POOL[6].fetch_add(1, Ordering::Relaxed);
             }
-            job
+            next_job(&mut queue)
         };
         match job {
             Some(job) => {
@@ -979,23 +1009,57 @@ fn wide(jobs: Vec<Job>) {
             None => break,
         }
     }
+    #[cfg(feature = "diagnostics")]
     let ran = started.elapsed();
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    let _noted = crate::stall::doing(crate::stall::Doing::WideWait, *n as u64);
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    let _noted = crate::stall::doing(crate::stall::Doing::WideWait, done.left.load(Ordering::Relaxed) as u64);
+    done.wait();
+    #[cfg(feature = "diagnostics")]
+    {
+        let at = if behind { 3 } else { 0 };
+        WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
+        WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        WIDE_POOL[at + 2].fetch_add(started.elapsed().saturating_sub(ran).as_micros() as u64, Ordering::Relaxed);
     }
-    drop(n);
-    let at = if behind { 3 } else { 0 };
-    WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
-    WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-    WIDE_POOL[at + 2].fetch_add(started.elapsed().saturating_sub(ran).as_micros() as u64, Ordering::Relaxed);
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's
 /// refreshes, the merge of what shaders wrote to card copies).
 pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
     wide(jobs);
+}
+
+#[cfg(test)]
+mod wide_tests {
+    use super::{Arc, Job, Ordering, wide};
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn concurrent_callers_see_all_their_jobs_done_once_on_return() {
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    for n in [0, 1, 2, 67, 4096, 3, 1, 257] {
+                        let counts = Arc::new((0..n).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+                        let jobs = (0..n)
+                            .map(|i| {
+                                let counts = counts.clone();
+                                Box::new(move || {
+                                    if i % 31 == 0 {
+                                        std::thread::yield_now();
+                                    }
+                                    counts[i].fetch_add(1, Ordering::Relaxed);
+                                }) as Job
+                            })
+                            .collect();
+                        wide(jobs);
+                        assert!(counts.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+                    }
+                });
+            }
+        });
+    }
 }
 
 /// About this many bytes to a piece of work for [`wide`].
