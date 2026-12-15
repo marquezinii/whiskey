@@ -4671,9 +4671,13 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
 
+/// Windows made for an ask that another thread's window, made at the same
+/// time, answered first ([`loose`]): let go unused, since the start.
+static WINDOWS_LOST: AtomicU64 = AtomicU64::new(0);
+
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
-    let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    let caller = std::panic::Location::caller();
     let (start, len) = window_of(address, end, WINDOW);
     // A window that would begin in the first 64 KiB, for an ask above it
     // ([`NULL_PAGE`]): none either. One run refused every ask below
@@ -4686,14 +4690,13 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     // without a length; on Wine 0x10000 holds a thread's stack ("a copy of
     // title memory spans a guard page ... copy=0x0+0x400000 region=0x11000").
     if start < NULL_PAGE {
-        drop(map);
         #[cfg(feature = "diagnostics")]
-        say_null_ask(address, end - address, std::panic::Location::caller());
+        say_null_ask(address, end - address, caller);
         NULL_ASKS.fetch_add(1, Ordering::Relaxed);
         return None;
     }
     // Under the lock, with the handing out: see `let_go_idle`.
-    let note = |shadow: &Shadow| {
+    let note = |shadow: &Arc<Shadow>| {
         crate::host::note_used(&shadow.used);
         shadow.asked[0].fetch_min(address, Ordering::Relaxed);
         shadow.asked[1].fetch_max(end, Ordering::Relaxed);
@@ -4701,60 +4704,230 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
-    if let Some(shadow) = map.get(&(start, len)) {
-        note(shadow);
-        return Some(shadow.clone());
-    }
     // Memory the GPU owns: a window of its own in the card's memory, kept
     // for the run. Outside buffers there it shows bytes no buffer's copy
     // shares (said once: no such ask is expected, the title's pool holds
     // buffer and texture objects only).
-    if crate::regions::owned(start as usize, len as usize) {
-        crate::regions::refused(crate::regions::Refused::Window, address as usize, (end - address) as usize);
-        let shadow = Arc::new(Shadow::owned_copy(start, len, true)?);
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        crate::descriptor::stage::changed(start, start + len);
-        return Some(shadow);
-    }
-    // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
-    // its bytes there title memory's (counted, and said).
-    if crate::regions::touches_taken(start as usize, len as usize) {
-        crate::regions::window_over_taken(
-            address as usize,
-            (end - address) as usize,
-            start as usize,
-            len as usize,
-            std::panic::Location::caller(),
+    let owned = || crate::regions::owned(start as usize, len as usize);
+    let made_owned = std::cell::Cell::new(false);
+    let make = || {
+        if owned() {
+            made_owned.set(true);
+            return Some(Arc::new(Shadow::owned_copy(start, len, true)?));
+        }
+        // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
+        let mapped = window_mapped_for(len);
+        let is_mapped = mapped.is_some();
+        let (buffer, data) = match mapped {
+            Some(made) => made,
+            None => host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?,
+        };
+        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        tracing::trace!(
+            start = format_args!("{start:#x}"),
+            len,
+            "host copy: of loose memory, made"
         );
-    }
-    // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
-    let mapped = window_mapped_for(len);
-    let is_mapped = mapped.is_some();
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?,
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+        shadow.window = true;
+        shadow.mapped = is_mapped;
+        Some(Arc::new(shadow))
     };
-    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    tracing::trace!(
-        start = format_args!("{start:#x}"),
-        len,
-        "host copy: of loose memory, made"
-    );
-    #[cfg(feature = "diagnostics")]
-    if crate::bufobj::counts_miss(address as usize) {
-        padded::window_made();
+    // What is said and counted of a window once it is the table's.
+    let won = |_: &Arc<Shadow>| {
+        if made_owned.get() {
+            crate::regions::refused(crate::regions::Refused::Window, address as usize, (end - address) as usize);
+        } else {
+            // Partly over a taken buffer (`crate::wcheap`): mirrored as any
+            // window, its bytes there title memory's (counted, and said).
+            if crate::regions::touches_taken(start as usize, len as usize) {
+                crate::regions::window_over_taken(
+                    address as usize,
+                    (end - address) as usize,
+                    start as usize,
+                    len as usize,
+                    caller,
+                );
+            }
+            #[cfg(feature = "diagnostics")]
+            if crate::bufobj::counts_miss(address as usize) {
+                padded::window_made();
+            }
+        }
+        crate::descriptor::stage::changed(start, start + len);
+    };
+    // Nothing handed it out: it goes as any idle window does.
+    let lost = |shadow: Arc<Shadow>| {
+        let n = WINDOWS_LOST.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::debug!(
+                since_start = n,
+                "host copy: a window made while another thread made the same one was let go unused"
+            );
+        }
+        crate::host::retire(shadow);
+    };
+    hand_out(&LOOSE, (start, len), crate::perf_flags::make_outside_locks(), note, make, won, lost)
+}
+
+/// What `table` hands out for `key`: the value found there, or one made by
+/// `make`, put in and handed out (`None`: none could be made). Every hand-out
+/// is noted by `hand`, a value put in first by `won`, both under the
+/// table's lock.
+///
+/// With `outside`, the value is made with the table's lock let go: a
+/// creation (a driver call that makes and maps a 4 MiB buffer, for a
+/// window) holds up no other thread's look in the table. Two threads that
+/// miss the same key then both make one: the lock is taken again before
+/// either is put in, the first to take it puts its own in, and the second
+/// finds that one there, hands it out and gives its own, which nothing has
+/// seen, to `lost`. So the table holds one value per key and every hand-out
+/// is of the table's value under the lock, as with the lock held
+/// throughout; what a race costs is one creation more. Without `outside`
+/// the lock is held throughout, as before.
+fn hand_out<K: Ord + Copy, V: Clone>(
+    table: &Mutex<BTreeMap<K, V>>,
+    key: K,
+    outside: bool,
+    hand: impl Fn(&V),
+    make: impl FnOnce() -> Option<V>,
+    won: impl FnOnce(&V),
+    lost: impl FnOnce(V),
+) -> Option<V> {
+    let lock = || table.lock().unwrap_or_else(|e| e.into_inner());
+    let map = lock();
+    if let Some(found) = map.get(&key) {
+        hand(found);
+        return Some(found.clone());
     }
-    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
-    shadow.window = true;
-    shadow.mapped = is_mapped;
-    let shadow = Arc::new(shadow);
-    note(&shadow);
-    map.insert((start, len), shadow.clone());
-    crate::descriptor::stage::changed(start, start + len);
-    Some(shadow)
+    let held = if outside {
+        drop(map);
+        None
+    } else {
+        Some(map)
+    };
+    let made = make()?;
+    let mut map = held.unwrap_or_else(lock);
+    if let Some(found) = map.get(&key) {
+        hand(found);
+        let found = found.clone();
+        drop(map);
+        lost(made);
+        return Some(found);
+    }
+    won(&made);
+    hand(&made);
+    map.insert(key, made.clone());
+    Some(made)
+}
+
+#[cfg(test)]
+mod hand_out_tests {
+    use super::hand_out;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::sync::{Arc, Barrier, Mutex};
+
+    #[test]
+    fn two_threads_that_miss_one_key_at_once_get_the_same_value_and_one_creation_is_let_go() {
+        let table: Mutex<BTreeMap<u32, Arc<u32>>> = Mutex::new(BTreeMap::new());
+        let (made, won, lost, handed) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+        // Both are inside their creation, with the lock let go, before
+        // either puts its value in.
+        let both_making = Barrier::new(2);
+        let ask = |n: u32| {
+            hand_out(
+                &table,
+                7,
+                true,
+                |_| {
+                    handed.fetch_add(1, Relaxed);
+                },
+                || {
+                    made.fetch_add(1, Relaxed);
+                    both_making.wait();
+                    Some(Arc::new(n))
+                },
+                |_| {
+                    won.fetch_add(1, Relaxed);
+                },
+                |_| {
+                    lost.fetch_add(1, Relaxed);
+                },
+            )
+            .unwrap()
+        };
+        let got: Vec<Arc<u32>> = std::thread::scope(|s| {
+            let a = s.spawn(|| ask(1));
+            let b = s.spawn(|| ask(2));
+            vec![a.join().unwrap(), b.join().unwrap()]
+        });
+        assert!(Arc::ptr_eq(&got[0], &got[1]), "both hold the table's value");
+        assert!(Arc::ptr_eq(&got[0], table.lock().unwrap().get(&7).unwrap()));
+        assert_eq!((made.load(Relaxed), won.load(Relaxed), lost.load(Relaxed)), (2, 1, 1));
+        assert_eq!(handed.load(Relaxed), 2, "each hand-out noted once");
+        // The value lost was dropped: only the table and the two answers hold
+        // the one kept.
+        assert_eq!(Arc::strong_count(&got[0]), 3);
+    }
+
+    #[test]
+    fn with_the_lock_held_throughout_a_key_is_made_once() {
+        let table: Mutex<BTreeMap<u32, Arc<u32>>> = Mutex::new(BTreeMap::new());
+        let made = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for n in 0..8 {
+                let (table, made) = (&table, &made);
+                s.spawn(move || {
+                    hand_out(
+                        table,
+                        3,
+                        false,
+                        |_| {},
+                        || {
+                            made.fetch_add(1, Relaxed);
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                            Some(Arc::new(n))
+                        },
+                        |_| {},
+                        |_| panic!("nothing is lost with the lock held"),
+                    )
+                });
+            }
+        });
+        assert_eq!(made.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn a_value_found_is_handed_out_and_nothing_is_made() {
+        let table = Mutex::new(BTreeMap::from([(1u32, Arc::new(10u32))]));
+        let handed = AtomicUsize::new(0);
+        let got = hand_out(
+            &table,
+            1,
+            true,
+            |_| {
+                handed.fetch_add(1, Relaxed);
+            },
+            || panic!("found: nothing to make"),
+            |_| panic!("found: nothing put in"),
+            |_| panic!("found: nothing lost"),
+        );
+        assert_eq!(got.as_deref(), Some(&10));
+        assert_eq!(handed.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn a_value_that_cannot_be_made_leaves_the_table_as_it_was() {
+        let table: Mutex<BTreeMap<u32, Arc<u32>>> = Mutex::new(BTreeMap::new());
+        for outside in [true, false] {
+            let got = hand_out(&table, 1, outside, |_| {}, || None, |_| panic!(), |_| panic!());
+            assert!(got.is_none());
+        }
+        assert!(table.lock().unwrap().is_empty());
+    }
 }
 
 /// For device-removed reports: the copy of title memory whose host range

@@ -38,6 +38,25 @@ pub(crate) fn memory_look_aside() -> bool {
     })
 }
 
+/// Whether host objects that a table of the layer's hands out are made with
+/// that table's lock let go and put in under it afterwards
+/// (`WHISKEY_MAKE_OUTSIDE_LOCKS`, on unless `0`, `off`, `false` or blank):
+/// the windows of title memory outside buffers (`crate::shadow`, a 4 MiB
+/// buffer made and mapped by the driver). With the lock held, every
+/// recording thread that asks for a window, made or not, waits for the
+/// driver's call. What is handed out is the same either way; off holds the
+/// lock throughout, as before.
+pub(crate) fn make_outside_locks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = switch("WHISKEY_MAKE_OUTSIDE_LOCKS", true);
+        if !on {
+            tracing::info!("host objects are made with their tables locked (WHISKEY_MAKE_OUTSIDE_LOCKS)");
+        }
+        on
+    })
+}
+
 /// `WHISKEY_RECORD_PRIORITY` (opt-in): 1 (`1`, `on` or `highest`) raises
 /// the title's recording threads to `THREAD_PRIORITY_HIGHEST`
 /// (`crate::list`'s `recording_priority`); 2 (`ab`) switches that at every
