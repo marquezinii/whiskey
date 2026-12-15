@@ -485,9 +485,10 @@ fn retire_idle_on() -> bool {
     *ON.get_or_init(|| retire_idle_of(std::env::var("WHISKEY_HEAP_RETIRE_IDLE").ok().as_deref()))
 }
 
-/// What a value of `WHISKEY_HEAP_RETIRE_IDLE` (`None`: not set) says: on, but for `0`.
+/// What a value of `WHISKEY_HEAP_RETIRE_IDLE` (`None`: not set) says: on, but for `0`, `off`
+/// or `false` (`crate::perf_flags::switch_on`).
 fn retire_idle_of(value: Option<&str>) -> bool {
-    value.map(str::trim) != Some("0")
+    value.is_none_or(crate::perf_flags::switch_on)
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the

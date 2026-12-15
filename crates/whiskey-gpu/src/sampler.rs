@@ -178,7 +178,7 @@ fn level_bias(first: f32, second: f32) -> f32 {
 fn secondary_bias_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("WHISKEY_SECONDARY_BIAS").map_or(true, |v| v.trim() != "0");
+        let on = crate::perf_flags::switch("WHISKEY_SECONDARY_BIAS", true);
         if !on {
             tracing::info!("samplers: the title's secondary level bias is left out (WHISKEY_SECONDARY_BIAS=0)");
         }

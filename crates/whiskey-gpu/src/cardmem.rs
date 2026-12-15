@@ -273,10 +273,13 @@ fn reserve(placed: &AtomicU64, used: u64, bytes: u64, cap: u64) -> bool {
 /// `WHISKEY_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
     static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| match std::env::var("WHISKEY_ALIAS_SHARE").as_deref() {
-            Ok("1") => Some(true),
-            Ok("0") => Some(false),
-            _ => None,
+        std::sync::LazyLock::new(|| {
+            let value = std::env::var("WHISKEY_ALIAS_SHARE").ok()?;
+            match value.trim().to_ascii_lowercase().as_str() {
+                "1" | "on" | "true" => Some(true),
+                "0" | "off" | "false" => Some(false),
+                _ => None,
+            }
         });
     // By the first figures there are, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.

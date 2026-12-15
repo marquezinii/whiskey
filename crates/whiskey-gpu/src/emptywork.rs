@@ -44,9 +44,10 @@ const SKIPPED: usize = 3;
 /// let go of.
 static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
-/// Whether a value of `WHISKEY_SKIP_EMPTY_WORK` (`None`: not set) asks for the cut: `1` only.
+/// Whether a value of `WHISKEY_SKIP_EMPTY_WORK` (`None`: not set) asks for the cut: `1`, `on`
+/// or `true`, as the layer's other switches that are off until asked for.
 fn asked(value: Option<&str>) -> bool {
-    value.map(str::trim) == Some("1")
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
 }
 
 /// The switch (read once).

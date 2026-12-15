@@ -423,7 +423,7 @@ fn heap_retired() -> bool {
 /// `WHISKEY_HEAP_RETIRE` is `0` or `off`, which lets it go with the heap,
 /// as before.
 fn heap_retired_by(asked: Option<&str>) -> bool {
-    !matches!(asked.map(str::trim), Some("0" | "off"))
+    asked.is_none_or(crate::perf_flags::switch_on)
 }
 
 #[cfg(test)]
