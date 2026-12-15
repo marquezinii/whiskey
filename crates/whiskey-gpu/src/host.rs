@@ -1747,7 +1747,7 @@ pub(crate) fn private_resident() -> u64 {
 }
 
 /// The PC's physical memory free now, in bytes (0 when not known).
-fn pc_free_memory() -> u64 {
+pub(crate) fn pc_free_memory() -> u64 {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     // SAFETY: a sized structure the call fills.
@@ -13383,14 +13383,17 @@ impl Meter {
             // How busy the card was in the last second and its memory now: a slow stretch with the
             // card near 100% is the card's, one well under it the processor's (the title's or ours),
             // and memory past the budget is moved to the PC's by Windows.
-            let memory = host().and_then(|h| h.video_memory_groups()).map_or_else(String::new, |g| {
+            // As the memory look last saw it (`crate::hostmem::seen`): asked here, behind the
+            // present, the system took milliseconds now and then.
+            let seen = crate::hostmem::seen();
+            let memory = seen.groups.map_or_else(String::new, |g| {
                 format!("; video memory {:.2} of {:.2} GB", g[0][1] as f64 / 1e9, g[0][0] as f64 / 1e9)
             });
             // The process's private memory in the PC's, and what the PC has free: the title's
             // stalls when Windows takes pages back from it.
             // And of the RAM, the layer's objects in the PC's memory by pool (the rest is the
             // title's own memory, the shaders' and pipelines' tables, and the driver's).
-            let account = crate::hostmem::now();
+            let account = crate::hostmem::now_with(seen.streamed);
             let pools: Vec<String> = account
                 .largest(crate::hostmem::Place::Pc)
                 .iter()
@@ -13399,8 +13402,8 @@ impl Meter {
                 .collect();
             let memory = format!(
                 "{memory}; RAM {:.2} GB, the PC's free {:.2} GB; the layer's objects in the PC's memory {:.2} GB ({})",
-                private_resident() as f64 / 1e9,
-                pc_free_memory() as f64 / 1e9,
+                seen.resident as f64 / 1e9,
+                seen.pc_free as f64 / 1e9,
                 account.total(crate::hostmem::Place::Pc) as f64 / 1e9,
                 pools.join(", ")
             );

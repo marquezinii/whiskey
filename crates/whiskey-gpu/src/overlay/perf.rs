@@ -288,9 +288,12 @@ mod sampler {
             let mut minute: Vec<f32> = self.minute.iter().copied().collect();
             minute.sort_by(|a, b| b.total_cmp(a));
             let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
-            let vram = crate::host::host()
-                .and_then(|h| h.video_memory_groups())
-                .map(|g| (g, crate::cardmem::figures().map_or(g[0][0], |f| f.target())));
+            // The memories as the once-a-second look saw them, and the
+            // layer's aim as its last look had it: asked here, on the thread
+            // that presents, the system took milliseconds now and then, the
+            // very hitches the panel is there to show.
+            let seen = crate::hostmem::seen();
+            let vram = seen.groups.map(|g| (g, crate::cardmem::target_seen().unwrap_or(g[0][0])));
             Reading {
                 detailed,
                 rate: (n > 0).then(|| (n as f32 * 1000.0 / sum, sum / n as f32)),
@@ -301,7 +304,7 @@ mod sampler {
                 gpu: (!busy.is_nan()).then_some(busy),
                 cpu: self.cpu,
                 copied: (!copied.is_nan()).then_some(copied),
-                ram: (crate::host::private_resident(), physical_memory()),
+                ram: (seen.resident, physical_memory()),
                 vram,
                 pipelines: crate::pipeline::host_counts(),
                 run: if detailed { crate::session::figures_now() } else { None },
@@ -402,7 +405,9 @@ mod sampler {
     /// of its share of the same scale under it; the smaller ones, whatever
     /// they are, in one row.
     fn memory(rows: &mut Vec<Row>, budget: u64, used: u64) {
-        let a = crate::hostmem::now();
+        // The streamed textures' heaps as the memory look saw them: their
+        // allocator asks the system for the budget every 30 of its changes.
+        let a = crate::hostmem::now_with(crate::hostmem::seen().streamed);
         let mut parts: Vec<(&str, u64, [u8; 3])> =
             a.largest(Place::Card).into_iter().map(|(p, bytes)| (p.name(), bytes, colour(p))).collect();
         if a.free[Place::Card as usize] > 0 {

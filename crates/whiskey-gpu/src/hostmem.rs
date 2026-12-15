@@ -329,13 +329,19 @@ impl Account {
 /// writes only when it asks the system for the budget; no lock of the
 /// layer's).
 pub(crate) fn now() -> Account {
+    now_with(crate::texheap::bytes())
+}
+
+/// [`now`] with the streamed textures' heaps' bytes (`crate::texheap::bytes`)
+/// as given.
+pub(crate) fn now_with(streamed: Option<[u64; 2]>) -> Account {
     let mut pools = [[0u64; 2]; N];
     for (p, bytes) in pools.iter_mut().zip(&BYTES) {
         *p = [0, 1].map(|i| bytes[i].load(Ordering::Relaxed));
     }
     let free_of = |i: usize| HEAPS[i].load(Ordering::Relaxed).saturating_sub(IN_HEAPS[i].load(Ordering::Relaxed));
     let mut free = [free_of(0), free_of(1)];
-    let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
+    let [heaps, taken] = streamed.unwrap_or_default();
     let streamed_free = heaps.saturating_sub(taken);
     pools[Pool::Streamed as usize][Place::Card as usize] += taken;
     free[Place::Card as usize] += streamed_free;
@@ -404,13 +410,72 @@ pub(crate) fn second() {
     }
 }
 
+/// What the system and D3D12 Memory Allocator say of memory, asked by
+/// [`look`] and kept for the readers on the thread that presents (the log's
+/// line every five seconds, the F9 panel four times a second): the card's
+/// memory groups (`Host::video_memory_groups`), the process's resident
+/// memory and the PC's free memory, and the streamed textures' heaps'
+/// bytes. Each of these is a call into the system (the allocator's asks the
+/// system for the budget every 30 of its changes), and on the thread that
+/// presents one took 3.5 to 16.5 ms (`crate::perf_flags::memory_look_aside`):
+/// a reader there is told what the look saw, up to a second old.
+#[derive(Clone, Copy)]
+pub(crate) struct Seen {
+    pub(crate) groups: Option<[[u64; 4]; 2]>,
+    pub(crate) resident: u64,
+    pub(crate) pc_free: u64,
+    pub(crate) streamed: Option<[u64; 2]>,
+}
+
+impl Seen {
+    fn ask() -> Seen {
+        Seen {
+            groups: crate::host::host().and_then(|h| h.video_memory_groups()),
+            resident: crate::host::private_resident(),
+            pc_free: crate::host::pc_free_memory(),
+            streamed: crate::texheap::bytes(),
+        }
+    }
+}
+
+static SEEN: std::sync::Mutex<Option<(Instant, Seen)>> = std::sync::Mutex::new(None);
+
+/// The look's figures ([`Seen`]): those of the last look while it is made
+/// by its own thread and was made in the last [`SEEN_FRESH`]; else asked
+/// here, as before (`WHISKEY_MEMORY_LOOK_ASIDE=0` goes back to that).
+pub(crate) fn seen() -> Seen {
+    let kept = *SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    match kept {
+        Some((at, seen)) if kept_will_do(crate::perf_flags::memory_look_aside(), Some(at.elapsed())) => seen,
+        _ => Seen::ask(),
+    }
+}
+
+/// Whether the look's kept figures stand for the system's: while the look
+/// is made by its own thread, and they are younger than [`SEEN_FRESH`].
+fn kept_will_do(aside: bool, age: Option<Duration>) -> bool {
+    aside && age.is_some_and(|age| age < SEEN_FRESH)
+}
+
+/// How old the look's figures may be: a look waits for none and is asked
+/// once a second, so older ones mean its thread fell behind.
+const SEEN_FRESH: Duration = Duration::from_secs(3);
+
 /// Writes the account's line every [`EVERY`], and at once when the card's
 /// use first passes its budget. What it reads is shared by every thread
 /// (atomics and locks, none of them the presenting thread's own).
 fn look() {
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
-    let groups = crate::host::host().and_then(|h| h.video_memory_groups());
+    // Made by the thread that presents (the switch off), the look keeps
+    // nothing: the readers there ask for themselves, as before.
+    let groups = if crate::perf_flags::memory_look_aside() {
+        let seen = Seen::ask();
+        *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), seen));
+        seen.groups
+    } else {
+        crate::host::host().and_then(|h| h.video_memory_groups())
+    };
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
     let passed = over && !OVER.swap(true, Ordering::Relaxed);
     if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
@@ -493,4 +558,17 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, SEEN_FRESH, kept_will_do};
+
+    #[test]
+    fn the_look_s_figures_stand_only_while_its_thread_makes_it_and_they_are_fresh() {
+        assert!(kept_will_do(true, Some(Duration::from_millis(900))));
+        assert!(!kept_will_do(true, Some(SEEN_FRESH)), "its thread fell behind");
+        assert!(!kept_will_do(true, None), "no look yet");
+        assert!(!kept_will_do(false, Some(Duration::ZERO)), "WHISKEY_MEMORY_LOOK_ASIDE=0: asked as before");
+    }
 }
