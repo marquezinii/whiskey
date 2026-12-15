@@ -541,6 +541,8 @@ impl Stage {
 }
 
 pub(crate) struct HostPipeline {
+    /// Whether a thread has finished binding it yet ([`FirstBind`]).
+    pub(crate) first_bind: FirstBind,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
@@ -573,6 +575,56 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+}
+
+/// The first `SetPipelineState` of a host pipeline is not run on two
+/// threads at once. Lists are recorded on several threads, which may bind
+/// a new pipeline at the same moment; on NVIDIA drivers two such first
+/// binds have faulted together (`nvwgf2umx.dll` reading 0x444 from a null
+/// pointer, or a fast-fail 0xC0000409 a moment later, VODKA #2624 and
+/// #911). D3D12 allows the overlap: the driver presumably finishes its
+/// own work on the pipeline at its first bind without guarding it. One
+/// thread binds first while the others for that pipeline wait; every
+/// later bind costs one load and takes no lock. The locks are striped by
+/// the pipeline's address, so first binds of different pipelines mostly
+/// still run side by side.
+#[derive(Default)]
+pub(crate) struct FirstBind(std::sync::atomic::AtomicBool);
+
+/// Lock stripes for [`FirstBind`]: a power of two.
+const FIRST_BIND_STRIPES: usize = 64;
+
+static FIRST_BIND_LOCKS: [std::sync::Mutex<()>; FIRST_BIND_STRIPES] =
+    [const { std::sync::Mutex::new(()) }; FIRST_BIND_STRIPES];
+
+/// The stripe for the object at `key`: its low bits are alignment, so the
+/// address is mixed first.
+fn first_bind_stripe(key: usize) -> usize {
+    let mixed = (key as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (mixed >> 58) as usize & (FIRST_BIND_STRIPES - 1)
+}
+
+impl FirstBind {
+    /// Runs `bind` for the object at `key`: under its stripe's lock until
+    /// a first bind of it has returned, then with none.
+    pub(crate) fn run<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+        // Acquire: what the finished first bind did happens before ours.
+        if self.0.load(std::sync::atomic::Ordering::Acquire) {
+            return bind();
+        }
+        self.run_locked(key, bind)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_locked<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+        // `SetPipelineState` returns nothing and calls nothing of the
+        // layer's: a poisoned stripe guards nothing broken.
+        let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap_or_else(|e| e.into_inner());
+        let result = bind();
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+        result
+    }
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -833,6 +885,7 @@ impl HostPipeline {
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
+                first_bind: FirstBind::default(),
                 compute: true,
                 mesh: false,
                 pso,
@@ -895,6 +948,7 @@ impl HostPipeline {
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
+                first_bind: FirstBind::default(),
                 compute: false,
                 mesh: true,
                 pso,
@@ -1024,6 +1078,7 @@ impl HostPipeline {
             "host pipeline: graphics state"
         );
         Some(HostPipeline {
+            first_bind: FirstBind::default(),
             compute: false,
             mesh: false,
             pso,
@@ -1386,5 +1441,47 @@ mod depth_bias_tests {
         assert!(state.dsv_was_d16);
         assert_eq!(state.host_rasterizer().DepthBias, 0);
         assert!(!state.describe().ends_with(" d16"));
+    }
+}
+
+#[cfg(test)]
+mod first_bind_tests {
+    use super::{FIRST_BIND_LOCKS, FIRST_BIND_STRIPES, FirstBind, first_bind_stripe};
+
+    #[test]
+    fn aligned_addresses_spread_over_the_stripes() {
+        let used: std::collections::HashSet<usize> =
+            (0..256usize).map(|i| first_bind_stripe(0x1_2340_0000 + i * 0x100)).collect();
+        assert!(used.iter().all(|&s| s < FIRST_BIND_STRIPES));
+        assert!(used.len() > FIRST_BIND_STRIPES / 2, "{} stripes used", used.len());
+    }
+
+    #[test]
+    fn first_binds_of_one_pipeline_never_overlap_and_later_ones_take_no_lock() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let first = FirstBind::default();
+        let inside = AtomicUsize::new(0);
+        let most = AtomicUsize::new(0);
+        let key = 0x7ff0_1234_5670;
+        let bind = || {
+            let now = inside.fetch_add(1, SeqCst) + 1;
+            most.fetch_max(now, SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            inside.fetch_sub(1, SeqCst);
+        };
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    first.run(key, bind);
+                });
+            }
+        });
+        assert_eq!(most.load(SeqCst), 1, "first binds overlapped");
+        // Once a bind has finished, others run even while the stripe is
+        // held (here by this thread).
+        let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap();
+        assert_eq!(first.run(key, || 7), 7);
     }
 }
