@@ -183,11 +183,38 @@ pub(crate) struct Want {
 }
 
 impl Want {
+    /// The bytes of the upload buffer it asks for.
+    fn bytes(&self) -> u64 {
+        if self.own { self.len } else { ARENA }
+    }
+
+    /// [`Want::make`] for an upload that must take its bytes now, before
+    /// the caller lets them change (a write lock's close): where a whole
+    /// arena cannot be made, a buffer of its own of just this piece's bytes,
+    /// with no lock held either. An arena is 16 MiB of upload memory at once,
+    /// and where there is none to spare a few hundred bytes still fit; the
+    /// bytes would otherwise not go up at all.
+    ///
+    /// From larp-amd (iceboerg00/larp-amd, pull request 1400, a port of vodka
+    /// 0.7.1), GPL-3.0; written anew.
+    pub(crate) fn make_for_close(self) -> Option<Made> {
+        self.make_for_close_with(Want::make)
+    }
+
+    /// [`Want::make_for_close`] with `make` for the host's call.
+    fn make_for_close_with<T>(self, mut make: impl FnMut(Self) -> Option<T>) -> Option<T> {
+        if self.own {
+            return make(self);
+        }
+        let dedicated = Self { own: true, ..self };
+        make(self).or_else(|| make(dedicated))
+    }
+
     /// Makes it on the host, with no lock of the user's held (the host's
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
-        let bytes = if self.own { self.len } else { ARENA };
+        let bytes = self.bytes();
         let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
         if !self.own {
             let name = self.name;
@@ -204,4 +231,35 @@ pub(crate) struct Made {
     data: *mut u8,
     own: bool,
     len: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_close_upload_that_finds_no_arena_asks_again_for_a_buffer_of_its_own_size() {
+        const SMALL: u64 = 4099;
+        const LARGE: u64 = ARENA_PIECE_MOST + 1;
+        // What was asked, in order, as (a buffer of its own, bytes), and which ask the host answers.
+        for (len, answers_on, asked) in [
+            (SMALL, Some(1), &[(false, ARENA)][..]),
+            (SMALL, Some(2), &[(false, ARENA), (true, SMALL)][..]),
+            (SMALL, None, &[(false, ARENA), (true, SMALL)][..]),
+            (LARGE, Some(1), &[(true, LARGE)][..]),
+            (LARGE, None, &[(true, LARGE)][..]),
+        ] {
+            let mut staging = Staging::new("close test", |_, _| {});
+            let Err(want) = staging.cut(len) else {
+                panic!("a staging with no arena needs backing");
+            };
+            let mut attempts = Vec::new();
+            let made = want.make_for_close_with(|request| {
+                attempts.push((request.own, request.bytes()));
+                (Some(attempts.len()) == answers_on).then_some(request.bytes())
+            });
+            assert_eq!(attempts, asked);
+            assert_eq!(made, answers_on.map(|i| asked[i - 1].1));
+        }
+    }
 }

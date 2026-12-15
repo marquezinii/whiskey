@@ -3685,7 +3685,9 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
             Err(want) => {
                 drop(sends);
                 drop(made.take());
-                match want.make() {
+                // The close must take its bytes now: where an arena cannot be made, a buffer
+                // of its own of just this piece's.
+                match want.make_for_close() {
                     Some(m) => made = Some(m),
                     None => {
                         no_upload(shadow);
