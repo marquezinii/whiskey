@@ -167,6 +167,8 @@ pub enum Id {
     Background,
     OpenFolder,
     Logs,
+    /// The Help page's Defender row: the cache's folder (quiet), Windows Security (main).
+    Exclusions,
     Cache,
     Report,
     Discuss,
@@ -1005,6 +1007,31 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
                 tr("Support bundle", "Pacote de suporte"),
                 tr("Logs, options and this PC's parts in one zip, without your name. Nothing is sent", "Logs, opções e as peças deste PC num zip, sem o seu nome. Nada é enviado"),
                 tr("Make", "Gerar"),
+            ));
+            // The first start after a restart: what Defender scans, and the folders a player
+            // may exclude by hand. Only those two: `images` holds the program made from the
+            // game's, which is best left scanned; the launcher never adds an exclusion itself.
+            let cache = a.layout.here.join("cache");
+            all.push(Item::Heading(tr("Slow first start", "Abertura lenta")));
+            all.push(Item::Text(format!(
+                "{} {}\\shaders {} {}\\pipelines. {}",
+                tr(
+                    "The first start after the PC restarts is slower than the next: the cache's many small files are read from the drive again, and Microsoft Defender scans each of them once more. If you wish, exclude from its scan the two folders of the cache that only Whiskey writes,",
+                    "A primeira abertura depois de reiniciar o PC é mais lenta que as seguintes: os muitos arquivos pequenos do cache são lidos do disco de novo, e o Microsoft Defender verifica cada um outra vez. Se quiser, exclua da verificação as duas pastas do cache que só o Whiskey grava,",
+                ),
+                cache.display(),
+                tr("and", "e"),
+                cache.display(),
+                tr(
+                    "Not the whole cache, nor the game's folder: the images folder holds the program made from the game's own. Whiskey never adds an exclusion by itself.",
+                    "Não o cache inteiro, nem a pasta do jogo: a pasta images guarda o programa feito a partir do próprio jogo. O Whiskey nunca adiciona uma exclusão sozinho.",
+                ),
+            )));
+            all.push(row(
+                Id::Exclusions,
+                tr("Exclude from Defender (optional)", "Excluir do Defender (opcional)"),
+                tr("Virus & threat protection, then Exclusions", "Vírus e ameaças, depois Exclusões"),
+                Control::Buttons(tr("Cache folder", "Pasta do cache").to_owned(), tr("Windows Security", "Segurança do Windows").to_owned()),
             ));
             all.push(Item::Heading(tr("The project", "O projeto")));
             all.push(button(

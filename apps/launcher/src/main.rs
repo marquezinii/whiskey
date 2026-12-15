@@ -1332,6 +1332,15 @@ fn act(hwnd: HWND, id: Id, part: Part) {
                 });
             }
         }
+        Id::Exclusions => {
+            if back {
+                let cache = app(|a| a.folder("cache"));
+                let _ = std::fs::create_dir_all(&cache);
+                open(hwnd, &cache, None);
+            } else {
+                open_windows_security(hwnd);
+            }
+        }
         Id::Report => open_address(hwnd, &format!("{}/issues/new/choose", brand::WEBSITE)),
         Id::Discuss => open_address(hwnd, &format!("{}/discussions", brand::WEBSITE)),
         Id::Source => open_address(hwnd, brand::WEBSITE),
@@ -1548,6 +1557,15 @@ fn open_address(hwnd: HWND, address: &str) {
         return;
     }
     let (verb, address) = (wide("open"), wide(address));
+    // SAFETY: NUL-terminated strings that outlive the call.
+    unsafe { ShellExecuteW(hwnd, verb.as_ptr(), address.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
+}
+
+/// Opens Windows Security at its virus and threat protection settings, where the player can add
+/// an exclusion by hand. Only this one fixed address: the launcher adds none itself.
+fn open_windows_security(hwnd: HWND) {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let (verb, address) = (wide("open"), wide("windowsdefender://threatsettings"));
     // SAFETY: NUL-terminated strings that outlive the call.
     unsafe { ShellExecuteW(hwnd, verb.as_ptr(), address.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
 }

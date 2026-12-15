@@ -114,6 +114,10 @@ publishes that version's section as the release's notes. The format follows
   are deleted, all but the most recent other, and the log says how much was freed
   (`WHISKEY_CACHE_PRUNE=0` keeps them). On Windows nothing changes: a new driver already
   replaces its entries in place, and translated shaders cannot be told apart by version.
+- *Help › Slow first start* says why the first start after restarting the PC is slower, and
+  which two folders of the cache can be excluded from Microsoft Defender's scan if you wish
+  (`cache\shaders` and `cache\pipelines`, not the whole cache), with buttons that open the cache
+  folder and Windows Security. The launcher adds no exclusion itself.
 
 > Ideas from VODKA's open pull requests, written again for Whiskey. Built and unit-tested; **not
 > yet played in the game**.
