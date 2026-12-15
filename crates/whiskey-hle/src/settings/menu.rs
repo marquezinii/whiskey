@@ -8,8 +8,11 @@
 //! In English or Portuguese (Brazil), as its own Language option says, by
 //! default the launcher's (`whiskey_game::settings::Target::Language`):
 //! the options' names and what they do from the layer's table, every word
-//! of its own here. The status lines the layer's parts give (`whiskey_gpu`
-//! dlss, dlssfg, reflex, sharpen, cardmem) are in English still.
+//! of its own here, and the status lines the layer's parts give
+//! (`whiskey_gpu` dlss, dlssfg, reflex, sharpen, cardmem: written in both
+//! there, the reasons they carry put into Portuguese by `whiskey_gpu`'s
+//! `menu_words`). A reason with a driver's code, a file's name or a
+//! runtime's own words in it keeps them as they came.
 //!
 //! The Picture page ends with a row of the menu's own, not an option: Quit
 //! game, which ends the title as closing its window does
@@ -489,7 +492,7 @@ fn show(s: &State) {
                 let running = if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
                     format!("{} {}.", t("This run:", "Nesta sessão:"), o.shown(o.running, pt))
                 } else {
-                    super::ours_status(o.def.target)
+                    super::ours_status(o.def.target, pt)
                 };
                 (when_line(when), tone, running)
             }

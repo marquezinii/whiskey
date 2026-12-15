@@ -250,15 +250,15 @@ fn ours(target: Target, value: Option<f64>) {
 }
 
 /// How one of the layer's own options stands, where it can say: a line
-/// for the menu, empty with nothing to say.
-fn ours_status(target: Target) -> String {
+/// for the menu, in its language (`pt`), empty with nothing to say.
+fn ours_status(target: Target, pt: bool) -> String {
     match target {
-        Target::Reflex => whiskey_gpu::reflex::status(),
-        Target::FrameGeneration => whiskey_gpu::dlssfg::status(),
-        Target::Upscaler | Target::UpscalerScale => whiskey_gpu::dlss::status(),
-        Target::Sharpening => whiskey_gpu::sharpen::status(),
-        Target::FrameGenerator => whiskey_gpu::dlssfg::status(),
-        Target::TextureDetail => whiskey_gpu::cardmem::texture_drop_status(),
+        Target::Reflex => whiskey_gpu::reflex::status(pt),
+        Target::FrameGeneration => whiskey_gpu::dlssfg::status(pt),
+        Target::Upscaler | Target::UpscalerScale => whiskey_gpu::dlss::status(pt),
+        Target::Sharpening => whiskey_gpu::sharpen::status(pt),
+        Target::FrameGenerator => whiskey_gpu::dlssfg::status(pt),
+        Target::TextureDetail => whiskey_gpu::cardmem::texture_drop_status(pt),
         Target::Field { .. } | Target::OutputSize { .. } | Target::Language => String::new(),
     }
 }
@@ -912,5 +912,14 @@ mod tests {
         assert!(launchers_language(Some("pt-br")) && launchers_language(Some("PT")));
         assert!(!launchers_language(Some("en")) && !launchers_language(None));
         assert!(file::default_text().contains("\nlanguage = default\n"), "in the file the layer writes");
+    }
+
+    /// The lines the layer's parts give the menu follow its language.
+    #[test]
+    fn the_layers_lines_follow_the_menus_language() {
+        // No strength asked for in a test: the sharpening is off.
+        assert_eq!(ours_status(Target::Sharpening, false), "Off.");
+        assert_eq!(ours_status(Target::Sharpening, true), "Desligado.");
+        assert!(ours_status(Target::Language, true).is_empty());
     }
 }

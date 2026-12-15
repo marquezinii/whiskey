@@ -86,6 +86,7 @@ mod loopreport;
 pub mod object;
 pub mod overlay;
 mod perf_flags;
+mod menu_words;
 pub mod pipeline;
 mod primitive;
 pub mod query;
