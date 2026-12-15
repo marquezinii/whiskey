@@ -33,7 +33,12 @@ Each ported file says where it came from, at its top.
   files in turn credit VIscosity, VIctory-xmem (lobomfz), Darner and Linux's `hid-playstation`
   and `hid-sony` drivers, whose notes are kept in them.
 - **[larp](https://github.com/larpcity/larp)** by larpcity and its contributors (GPL-3.0): the
-  recording threads' priority and the per-thread cache of the tracked cells.
+  recording threads' priority and the per-thread cache of the tracked cells; the game saves'
+  recovery and checks, the async calls' race fixes, the title memory's fixes and its low 4 GiB
+  cushion, the BC7 dictionary reading of BCPack (there from cool_fox), the recording threads'
+  all-or-nothing install, the audio mix's lock, the view finish job's guard, the range
+  allocator's lock (there from Victory-xmem, by vMohammad24), the larger alias pool, the in-place
+  monitorx/mwaitx and insertq patches, and the mip reads dropped with their queue.
 
 ## What Whiskey adds
 
