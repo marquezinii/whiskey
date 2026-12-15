@@ -2504,6 +2504,11 @@ impl Drop for Resource {
                 }
             }
         }
+        // Out of the copyback buffers' map before the host copy is taken: a
+        // submission that already took a first copy holds its source until it
+        // has run (`crate::copyback::Back`), and none after this may start
+        // another copy of a texture on its way to retirement.
+        crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         let made = self
             .host
             .made
@@ -2543,7 +2548,6 @@ impl Drop for Resource {
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
                 std::ptr::from_ref::<Resource>(self) as usize,
