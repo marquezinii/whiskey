@@ -423,7 +423,8 @@ fn heap_retired() -> bool {
 /// `WHISKEY_HEAP_RETIRE` is `0` or `off`, which lets it go with the heap,
 /// as before.
 fn heap_retired_by(asked: Option<&str>) -> bool {
-    asked.is_none_or(crate::perf_flags::switch_on)
+    // A blank is taken as unset: the fix stays on.
+    asked.map(str::trim).filter(|v| !v.is_empty()).is_none_or(crate::perf_flags::switch_on)
 }
 
 #[cfg(test)]
@@ -434,6 +435,7 @@ fn a_heap_let_go_waits_for_the_card_unless_asked_not_to() {
     assert!(heap_retired_by(Some("")));
     assert!(!heap_retired_by(Some("0")));
     assert!(!heap_retired_by(Some(" off ")));
+    assert!(!heap_retired_by(Some("False")));
 }
 
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
