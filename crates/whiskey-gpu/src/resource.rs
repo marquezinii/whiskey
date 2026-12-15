@@ -1218,6 +1218,10 @@ pub(crate) struct HostTexture {
     /// in, which holds the views' reads and the copies out of it). None
     /// for a title texture's host copy.
     rest: Option<u32>,
+    /// Placed in the alias pool's heap, told only where
+    /// `WHISKEY_POOL_ZEROS=1` asks (`crate::barriers::zeros_on`): its
+    /// memory may hold what another member wrote ([`HostTexture::pooled`]).
+    pooled: bool,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -1639,6 +1643,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let mut host = HostTexture::new(texture, layout);
         host.filled = fills(&r.desc);
+        host.pooled = crate::barriers::zeros_on() && crate::poolheap::in_heap(&host.texture);
         if !casts.is_empty() {
             use crate::formatviews::{N, add};
             add(N::Made, 1);
@@ -1941,7 +1946,15 @@ impl HostTexture {
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
+            pooled: false,
         }
+    }
+
+    /// Whether it lies in the alias pool's heap, where what another member
+    /// last wrote is in its memory until it is written (told only with
+    /// `WHISKEY_POOL_ZEROS=1`: `crate::barriers::zeros_on`).
+    pub(crate) fn pooled(&self) -> bool {
+        self.pooled
     }
 
     /// A texture of the layer's own that rests in legacy state `rest`
