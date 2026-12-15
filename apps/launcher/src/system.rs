@@ -313,6 +313,35 @@ pub fn set_title_setting(data: &Path, game_dir: &Path, section: &str, key: &str,
     std::fs::write(&file, new).map_err(|e| format!("{} could not be written: {e}", file.display()))
 }
 
+/// What an `options.ini` of an earlier version carries into the game's settings file `text`, as
+/// keys of `[picture]` and their values, so a player's game stays as it was:
+///
+/// - Frame generation on at the start (`frame_generation = on`), which wrote 2x at every start:
+///   2x once, where the file has it off or at the layer's default (off). A 3x or 4x the menu in
+///   the game (F10) chose is kept.
+pub fn carried_over(o: &Options, text: &str) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    let is_off = |v: Option<String>| v.is_none_or(|v| matches!(v.to_ascii_lowercase().as_str(), "" | "off" | "default" | "0"));
+    if o.frame_generation && is_off(setting_in(text, "frame_generation")) {
+        out.push(("frame_generation", "2x".to_owned()));
+    }
+    out
+}
+
+/// Writes in the title's settings file what `o` carries over from an earlier version
+/// ([`carried_over`]), and leaves `o` with nothing more to carry. Whether `o` changed (to be
+/// saved).
+pub fn carry_over(o: &mut Options, data: &Path) -> Result<bool, String> {
+    let game_dir = Path::new(&o.game_dir).to_path_buf();
+    let text = title_settings_file(data, &game_dir).and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+    for (key, value) in carried_over(o, &text) {
+        set_title_setting(data, &game_dir, "picture", key, &value)?;
+    }
+    let changed = o.frame_generation;
+    o.frame_generation = false;
+    Ok(changed)
+}
+
 /// The value of `key` in a settings file's `text` (the last line with it; any section).
 fn setting_in(text: &str, key: &str) -> Option<String> {
     text.lines()
@@ -437,6 +466,32 @@ mod tests {
         assert_eq!(with_setting("", "picture", "frame_generation", "2x"), "[picture]\nframe_generation = 2x\n");
         assert_eq!(setting_in("[picture]\nframe_generation = 2x ; on\n", "frame_generation").as_deref(), Some("2x"));
         assert_eq!(setting_in("[picture]\n", "frame_generation"), None);
+    }
+
+    /// An earlier version's frame generation "on at the start" becomes 2x in the game's settings
+    /// once, where they have it off; a 3x the menu in the game chose is kept, and off asks
+    /// nothing.
+    #[test]
+    fn frame_generation_on_at_the_start_is_carried_over_once() {
+        let on = Options { frame_generation: true, ..Options::default() };
+        let two = vec![("frame_generation", "2x".to_owned())];
+        assert_eq!(carried_over(&on, ""), two);
+        assert_eq!(carried_over(&on, "[picture]\nframe_generation = default\n"), two);
+        assert_eq!(carried_over(&on, "[picture]\nframe_generation = off\n"), two);
+        assert!(carried_over(&on, "[picture]\nframe_generation = 3x\n").is_empty(), "the menu's 3x kept");
+        assert!(carried_over(&Options::default(), "").is_empty());
+        let dir = std::env::temp_dir().join(format!("launcher-carry-{}", std::process::id()));
+        let (game, data) = (dir.join("game"), dir.join("data"));
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("MicrosoftGame.config"), "<Game><TitleId>1234ABCD</TitleId></Game>").unwrap();
+        let mut o = Options { game_dir: game.to_string_lossy().into_owned(), ..on };
+        assert_eq!(carry_over(&mut o, &data), Ok(true));
+        assert!(!o.frame_generation, "carried over once");
+        assert_eq!(title_value(&data, 0x1234_ABCD, "frame_generation"), "2x");
+        set_title_value(&data, 0x1234_ABCD, "picture", "frame_generation", "off").unwrap();
+        assert_eq!(carry_over(&mut o, &data), Ok(false));
+        assert_eq!(title_value(&data, 0x1234_ABCD, "frame_generation"), "off", "the next start leaves F10's off");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// QUALITY needs more of both; a card sold as 8 GB or a PC sold with 16 GB gets BALANCED, less

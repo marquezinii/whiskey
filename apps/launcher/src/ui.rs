@@ -299,9 +299,21 @@ pub fn title_values(id: Id) -> Option<(&'static str, &'static str, &'static [&'s
         Id::Upscaler => ("picture", "upscaler", &["default", "dlss", "fsr", "off"]),
         Id::UpscalerMode => ("picture", "upscaler_mode", &["default", "quality", "balanced", "performance", "ultra performance"]),
         Id::Sharpening => ("picture", "upscaler_sharpening", &["default", "off", "0.2", "0.4", "0.6", "0.8", "1"]),
+        // The layer's default is off. 3x and 4x on an NVIDIA card alone ([`FRAME_GENERATION_ELSEWHERE`]):
+        // DLSS's on an RTX 50 makes them; the layer gives any other card the most it makes.
+        Id::FrameGeneration => ("picture", "frame_generation", &["off", "2x", "3x", "4x"]),
         Id::Reflex => ("picture", "reflex", &["default", "off", "on", "boost"]),
         _ => return None,
     })
+}
+
+/// How many of frame generation's values a card other than NVIDIA's goes through: off and 2x,
+/// all FSR's frame generation makes.
+pub const FRAME_GENERATION_ELSEWHERE: usize = 2;
+
+/// Whether frame generation, as `settings.ini` has it, is on.
+pub fn frame_generation_on(value: &str) -> bool {
+    !matches!(value.to_ascii_lowercase().as_str(), "" | "off" | "default" | "0")
 }
 
 /// A value of `settings.ini` as a number, where it is one: `off` is 0.
@@ -415,8 +427,12 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
             all.push(cycle(
                 Id::FrameGeneration,
                 tr("Frame generation", "Geração de quadros"),
-                tr("Best above 30 fps; F10 turns it on or off in the game", "Melhor acima de 30 fps; o F10 liga e desliga no jogo"),
-                if o.frame_generation { tr("On at start", "Ligada ao abrir") } else { tr("Off", "Desligada") },
+                if a.pc.as_ref().is_some_and(|p| p.nvidia) {
+                    tr("Best above 30 fps; 3x and 4x on RTX 50 cards; F10 changes it in the game", "Melhor acima de 30 fps; 3x e 4x nas RTX 50; o F10 muda no jogo")
+                } else {
+                    tr("Best above 30 fps; F10 changes it in the game", "Melhor acima de 30 fps; o F10 muda no jogo")
+                },
+                if frame_generation_on(title(Id::FrameGeneration)) { title(Id::FrameGeneration).to_owned() } else { tr("Off", "Desligada").to_owned() },
             ));
             all.push(cycle(
                 Id::Reflex,
@@ -441,7 +457,7 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
                 Id::TextureBudget,
                 tr("Texture budget", "Orçamento de texturas"),
                 tr("Automatic keeps an 8 GB card under its memory", "Automático mantém uma placa de 8 GB dentro da memória"),
-                match (o.stream_budget, play::stream_budget(o, vram, o.frame_generation)) {
+                match (o.stream_budget, play::stream_budget(o, vram, frame_generation_on(title(Id::FrameGeneration)))) {
                     (Some(mb), _) => format!("{mb} MB"),
                     (None, Some(mb)) => format!("{} ({mb} MB)", tr("Automatic", "Automático")),
                     (None, None) => tr("Game's own", "O do jogo").to_owned(),
@@ -2098,6 +2114,16 @@ mod tests {
             assert_eq!((section, values[0]), ("picture", "default"), "{key}");
             assert!(values.len() > 2);
         }
+        // Frame generation's default is off, its first value; every value one the layer takes.
+        let (section, key, values) = title_values(Id::FrameGeneration).unwrap();
+        assert_eq!((section, key, values[0]), ("picture", "frame_generation", "off"));
+        let layer = crate::game_settings::SETTINGS.iter().find(|s| s.key == key).unwrap();
+        assert!(values.iter().all(|v| layer.choices.iter().any(|c| c.text == *v)));
+        assert_eq!(&values[..FRAME_GENERATION_ELSEWHERE], ["off", "2x"]);
+        // From the layer's default either way, and a 3x the menu chose goes on to 4x.
+        assert_eq!(next_title_value(values, "default", false), "2x");
+        assert_eq!(next_title_value(values, "3x", false), "4x");
+        assert!(frame_generation_on("3x") && !frame_generation_on("default") && !frame_generation_on("off"));
         assert!(title_values(Id::Preset).is_none());
     }
 

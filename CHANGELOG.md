@@ -71,6 +71,11 @@ publishes that version's section as the release's notes. The format follows
   renders at for that output (as 1440p → 960p).
 - A sharpening the menu in the game (F10) set between the launcher's steps (as 0.3) goes on to
   the next step when clicked, where it went back to *Automatic*.
+- *Frame generation* is the game's own setting, as the menu in the game (F10) has it: *Off*, *2x*,
+  and on NVIDIA cards *3x* and *4x* (RTX 50; the game gives any card the most it makes). It is no
+  longer written at 2x at every start over what you chose in F10. An `options.ini` with
+  `frame_generation = on` puts 2x in the game's settings once, where they had it off, then reads
+  off.
 
 ## [0.1.0] - 2026-12-15
 

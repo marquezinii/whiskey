@@ -45,8 +45,10 @@ pub struct Options {
     /// Whether the game's intro video plays.
     pub intro: bool,
     pub mouse_keyboard: bool,
-    /// Whether frame generation is on from the start (`crate::play::stream_budget` makes room for
-    /// it on an 8 GB card).
+    /// An earlier version's frame generation "on at the start", which wrote 2x in the game's
+    /// settings at every start, over what the menu in the game (F10) had chosen. Now the game's
+    /// setting is the one choice (the Graphics page and F10 both write it); this carries an older
+    /// file's `on` over to it once, at the next start (`crate::system::carried_over`), then is off.
     pub frame_generation: bool,
     /// How far the translated shaders take the host's own arithmetic (`WHISKEY_FAST_MATH`): 0 not
     /// at all, 1 its products with zero and 16-bit conversions, 2 its plain product everywhere.
@@ -256,12 +258,12 @@ frame_rate = 60
 ; settings hold. A smaller size costs the graphics card less.
 resolution = default
 
-; The upscaler (DLSS or FSR), its mode and sharpening, frame generation and Reflex are set in the
-; game, in the menu F10 shows: a change there takes effect while the game runs and is kept in data\\.
+; The upscaler (DLSS or FSR), its mode and sharpening, frame generation and Reflex are the
+; game's settings, in data\\: the launcher's Graphics page and the menu in the game (F10) both
+; change them, and the last change is the one kept.
 
-; Frame generation at the start (one picture generated to each of the game's: DLSS's on RTX 40
-; and 50 cards, else FSR's): off or on. On writes it in the game's settings at each start; the
-; menu in the game (F10) turns it on or off while the game runs, whichever this says.
+; Kept for earlier versions, which wrote frame generation at 2x at every start: on carries that
+; over to the game's settings once, at the next start (where they have it off), then reads off.
 frame_generation = off
 
 ; The game's budget for streamed textures and geometry in MB: default, or a number lower than

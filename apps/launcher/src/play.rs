@@ -272,15 +272,10 @@ pub fn start(l: &Layout, o: &Options, vram_mb: Option<u64>, amd: bool) -> Result
     if !core.is_file() {
         return Err(format!("{} is missing: unpack the whole package again.", core.display()));
     }
-    // Frame generation on at the start: written in the game's settings as the menu would, so the
-    // menu (F10) still turns it off. On also when the menu turned it on last time.
-    if o.frame_generation {
-        // One generated to each frame of the game's: the most an RTX 40 card's DLSS, and FSR, make.
-        crate::system::set_title_setting(&l.data(), Path::new(&o.game_dir), "picture", "frame_generation", "2x")?;
-    }
-    let frame_generation = o.frame_generation
-        || crate::system::title_setting(&l.data(), Path::new(&o.game_dir), "frame_generation")
-            .is_some_and(|v| !matches!(v.to_ascii_lowercase().as_str(), "" | "off" | "default" | "0"));
+    // Frame generation is the game's setting, which the launcher's page and the menu in the game
+    // (F10) both write: on as it was left, the stream budget makes room for it.
+    let frame_generation = crate::system::title_setting(&l.data(), Path::new(&o.game_dir), "frame_generation")
+        .is_some_and(|v| !matches!(v.to_ascii_lowercase().as_str(), "" | "off" | "default" | "0"));
     if o.mouse_keyboard && !l.bindings().is_file() {
         std::fs::write(l.bindings(), DEFAULT_BINDINGS).map_err(|e| format!("{} could not be written: {e}", l.bindings().display()))?;
     }
@@ -410,8 +405,7 @@ mod tests {
         let chosen = Options { stream_budget: Some(6000), ..o.clone() };
         assert_eq!(stream_budget(&chosen, Some(8000), true), Some(6000), "a budget chosen is kept");
         // Frame generation is the game's setting, which its menu changes: never fixed by a variable.
-        let fg = Options { frame_generation: true, ..o };
-        let env: Vec<&str> = env(&layout(), &fg, false).into_iter().map(|(k, _)| k).collect();
+        let env: Vec<&str> = env(&layout(), &o, false).into_iter().map(|(k, _)| k).collect();
         assert!(!env.contains(&"WHISKEY_FRAME_GENERATION"));
     }
 

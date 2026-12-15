@@ -306,7 +306,7 @@ impl App {
     /// Reads the game's own picture settings the pages show.
     fn title_now(&mut self) {
         let (data, id) = (self.layout.data(), self.title_id());
-        self.title = [Id::Upscaler, Id::UpscalerMode, Id::Sharpening, Id::Reflex]
+        self.title = [Id::Upscaler, Id::UpscalerMode, Id::Sharpening, Id::FrameGeneration, Id::Reflex]
             .into_iter()
             .filter_map(ui::title_values)
             .map(|(_, key, _)| (key, system::title_value(&data, id, key)))
@@ -903,6 +903,18 @@ fn pick_saves(hwnd: HWND, configuration: &str) -> Option<saves::Found> {
 
 // --- Playing --------------------------------------------------------------------------------
 
+/// Before a start: what an earlier version's `options.ini` carries over to the game's settings
+/// ([`system::carried_over`]), written there once, `options.ini` saved without it. Only before a
+/// start, so that a screenshot or a look at the pages writes nothing.
+fn carry_over(a: &mut App) {
+    match system::carry_over(&mut a.options, &a.layout.data()) {
+        Ok(true) => a.save(),
+        Ok(false) => {}
+        Err(e) => a.note = e,
+    }
+    a.title_now();
+}
+
 /// Starts the game with this PC's card as the layer takes it: its video memory, and whether it is
 /// AMD's.
 fn start_game(a: &App) -> Result<std::process::Child, String> {
@@ -945,6 +957,7 @@ fn play(hwnd: HWND) {
             return Some(Err(format!("{}\n\n{}", tr("The game cannot start:", "O jogo não pode abrir:"), blocking.join("\n\n"))));
         }
         a.seed_now();
+        carry_over(a);
         Some(start_game(a).map(|child| {
             a.running = true;
             a.note = tr("The game is running. In the game: F9 performance, F10 settings.", "O jogo está rodando. No jogo: F9 desempenho, F10 ajustes.").to_owned();
@@ -1027,6 +1040,7 @@ fn quick_play(mut a: App) -> Result<(), String> {
     if !blocking.is_empty() {
         return Err(format!("{}\n\n{}", tr("The game cannot start:", "O jogo não pode abrir:"), blocking.join("\n\n")));
     }
+    carry_over(&mut a);
     let child = start_game(&a)?;
     let began = Instant::now();
     let day = saves::stamp().chars().take(10).collect::<String>();
@@ -1076,7 +1090,6 @@ fn step(o: &mut Options, id: Id, back: bool) -> bool {
         Id::Vsync => o.vsync = !o.vsync,
         Id::Vrr => o.vrr = !o.vrr,
         Id::TriggerStrength => o.trigger_strength = around(&[0, 1, 2], &o.trigger_strength.min(2), back),
-        Id::FrameGeneration => o.frame_generation = !o.frame_generation,
         Id::DlssPreset => o.dlss_preset = around(&DLSS_PRESETS, &o.dlss_preset, back),
         Id::RayTracing => o.ray_tracing = !o.ray_tracing,
         Id::TextureBudget => {
@@ -1135,6 +1148,12 @@ fn act(hwnd: HWND, id: Id, part: Part) {
     if let Some((section, key, values)) = ui::title_values(id) {
         app(|a| {
             let now = a.title.iter().find(|(k, _)| *k == key).map_or("default", |(_, v)| v.as_str());
+            // FSR's frame generation makes one picture to each frame: 3x and 4x are NVIDIA's.
+            let values = if id == Id::FrameGeneration && !a.pc.as_ref().is_some_and(|p| p.nvidia) {
+                &values[..ui::FRAME_GENERATION_ELSEWHERE]
+            } else {
+                values
+            };
             let next = ui::next_title_value(values, now, back);
             let (data, title) = (a.layout.data(), a.title_id());
             match system::set_title_value(&data, title, section, key, next) {
@@ -2175,7 +2194,6 @@ mod tests {
             Id::Vsync,
             Id::Vrr,
             Id::TriggerStrength,
-            Id::FrameGeneration,
             Id::DlssPreset,
             Id::RayTracing,
             Id::TextureBudget,
