@@ -425,10 +425,11 @@ pub fn menu_or_paused() -> Option<&'static str> {
 }
 
 /// Whether a pad's sticks are choosing something now rather than playing:
-/// the title's menus, pause, frontend or a modal, its map, or the weapon
-/// wheel ([`menu_or_paused`], [`radial_wheel_active`]), with or without
-/// mouse and keyboard. `None` for another build, whose screens cannot be
-/// told apart.
+/// the title's menus, pause, frontend or a modal, or the weapon wheel
+/// ([`menu_or_paused`], [`radial_wheel_active`]), with or without mouse and
+/// keyboard; its map too, but only with mouse and keyboard on, whose hooks
+/// see it ([`map_active`]). `None` for another build, whose screens cannot
+/// be told apart.
 pub fn pad_chooses() -> Option<bool> {
     let base = SCREENS.load(Ordering::Acquire);
     if base == 0 {

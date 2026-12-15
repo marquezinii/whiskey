@@ -6,11 +6,13 @@
 //!
 //! The curve works on how far a stick is pushed, not on each axis, so a
 //! diagonal keeps its direction. Only play is shaped: while the title shows a
-//! menu, its pause, its map or the weapon wheel (`crate::mouselook::pad_chooses`),
+//! menu, its pause, a modal or the weapon wheel (`crate::mouselook::pad_chooses`),
 //! or the menu over the game is open, the sticks go as read, so a small push
-//! still moves a selection. For a build whose screens cannot be told apart,
-//! nothing is shaped. The keyboard's and the mouse's stand-in sticks come
-//! later and are not shaped either.
+//! still moves a selection. The title's map is told apart only with mouse and
+//! keyboard on (its hooks are theirs); with them off, the map's own stick is
+//! eased as in play where the title's pause does not cover it. For a build
+//! whose screens cannot be told apart, nothing is shaped. The keyboard's and
+//! the mouse's stand-in sticks come later and are not shaped either.
 //!
 //! The idea and the shape of the curve are VODKA's open pull request #2812
 //! (skuza-oss/vodka, GPL-3.0-or-later), written again here.

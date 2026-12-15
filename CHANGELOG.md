@@ -121,8 +121,9 @@ publishes that version's section as the release's notes. The format follows
 - *Controller › Accessibility*, both off unless chosen: *Swap A/B and X/Y* (as on a Nintendo
   pad; a PlayStation pad keeps its own buttons), and *Stick response*: *Smooth* eases small moves
   of both sticks in play, *Smooth aim only* of the right stick, for fine aim or hands that shake;
-  a full push stays full, and the game's menus, map, pause and weapon wheel get the sticks as
-  read.
+  a full push stays full, and the game's menus, pause and weapon wheel get the sticks as read
+  (its map too, but only with mouse and keyboard on; with them off the map's stick may be eased
+  as in play).
 
 > Ideas from VODKA's open pull requests, written again for Whiskey. Built and unit-tested; **not
 > yet played in the game**.
