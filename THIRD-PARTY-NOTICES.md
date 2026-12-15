@@ -20,7 +20,7 @@ allow for its redistributable files. Microsoft's terms for them apply.
 
 ## SDL
 
-`bin\SDL3.dll`, SDL 3.4.20 (https://libsdl.org), under the zlib licence:
+`bin\SDL3.dll`, SDL 3.4.22 (https://libsdl.org), under the zlib licence:
 
 ```
 Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
