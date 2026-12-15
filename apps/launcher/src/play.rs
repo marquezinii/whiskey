@@ -233,12 +233,15 @@ pub fn driver_crashed(l: &Layout) -> bool {
 /// tried on and off in the same place: the work of the audio's decoders on other threads
 /// (`WHISKEY_AUDIO_ASYNC`), the XMA voices' lead, wait and refill (`WHISKEY_AUDIO_BUFFER_MS`,
 /// `WHISKEY_XMA_HOLD_MS`, `WHISKEY_XMA_REFILL`), and the card's pool of the lists' constants,
-/// heaps of the chunks and fit of the textures (`WHISKEY_CARD_CONST_POOL`,
-/// `WHISKEY_FIXED_TILE_HEAP`, `WHISKEY_TEXHEAP_FIT`), the reverb's sum with AVX
-/// (`WHISKEY_DSP_SIMD`), and the textures' BCPack decoded by fast-bcpack first
-/// (`WHISKEY_FAST_BCPACK`). And the look at the card's memory once a second by a thread of its
-/// own, not by the one that presents (`WHISKEY_MEMORY_LOOK_ASIDE`).
-const MEASURES: [&str; 14] = [
+/// heaps of the chunks, fit of the textures and copies of the alias pool sharing memory
+/// (`WHISKEY_CARD_CONST_POOL`, `WHISKEY_FIXED_TILE_HEAP`, `WHISKEY_TEXHEAP_FIT`,
+/// `WHISKEY_ALIAS_SHARE`; the last three on their own under 10 GiB, `1` or `0` for any card), the
+/// reverb's sum with AVX (`WHISKEY_DSP_SIMD`), and the textures' BCPack decoded by fast-bcpack
+/// first (`WHISKEY_FAST_BCPACK`), with the old reading of BC7's dictionary to compare against
+/// (`WHISKEY_BCPACK_OLD_BC7`, which leaves fast-bcpack out too). And the look at the card's memory
+/// once a second by a thread of its own, not by the one that presents
+/// (`WHISKEY_MEMORY_LOOK_ASIDE`).
+const MEASURES: [&str; 16] = [
     "WHISKEY_CARD_TIMES",
     "WHISKEY_LOG",
     "WHISKEY_PERF_OVERLAY",
@@ -250,8 +253,10 @@ const MEASURES: [&str; 14] = [
     "WHISKEY_CARD_CONST_POOL",
     "WHISKEY_FIXED_TILE_HEAP",
     "WHISKEY_TEXHEAP_FIT",
+    "WHISKEY_ALIAS_SHARE",
     "WHISKEY_DSP_SIMD",
     "WHISKEY_FAST_BCPACK",
+    "WHISKEY_BCPACK_OLD_BC7",
     "WHISKEY_MEMORY_LOOK_ASIDE",
 ];
 

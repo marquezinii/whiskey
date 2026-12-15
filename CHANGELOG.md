@@ -57,6 +57,8 @@ publishes that version's section as the release's notes. The format follows
 - On a first start, the preset the launcher picks for your PC no longer turns on fast shader
   math (Light did), since it can leave black pixels where the console has none. Choosing Light
   yourself turns it on as before; either way the preset shows as Light.
+- `WHISKEY_ALIAS_SHARE` and `WHISKEY_BCPACK_OLD_BC7`, set where the launcher is started, now
+  reach the game too, so each can be compared on and off from the launcher.
 
 ## [0.1.0] - 2026-12-15
 
