@@ -37,6 +37,16 @@ publishes that version's section as the release's notes. The format follows
 > Whiskey, and no frame rate, video memory or audio underrun was measured**. The switches above
 > reach the game from the launcher's own start as well.
 
+### The launcher
+
+- A look of its own. The pages are tabs along the top; the home page holds the whiskey, with
+  PLAY and the four quick options (now named) in it and this PC's state above; every other page
+  has an index of its sections that the rows glide to. Titles and values are set in Bahnschrift,
+  Windows' own. Every option and every text is where it was.
+- Things move only when you click (a page coming in, a switch going over, the rows gliding to a
+  section), for a fifth of a second, and not at all when Windows' animations are off.
+- A background picture is shaded further, so the quieter text reads on a bright one.
+
 ## [0.1.0] - 2026-12-15
 
 The first public version of Whiskey: a compatibility layer that runs an Xbox Series title on a

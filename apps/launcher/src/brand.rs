@@ -29,10 +29,11 @@ pub const FAINT: Rgb = Rgb(96, 88, 78);
 pub const AMBER: Rgb = Rgb(227, 164, 74);
 pub const AMBER_HOT: Rgb = Rgb(246, 196, 119);
 pub const COPPER: Rgb = Rgb(184, 106, 34);
-/// The whiskey on the home page, from its surface down to the foot of the glass.
-pub const LIQUID_TOP: Rgb = Rgb(150, 88, 26);
-pub const LIQUID_MID: Rgb = Rgb(106, 58, 18);
-pub const LIQUID_FOOT: Rgb = Rgb(52, 28, 10);
+/// The whiskey on the home page, from its surface down to the foot of the glass: deep enough that
+/// small cream text on it reads at 4.5:1.
+pub const LIQUID_TOP: Rgb = Rgb(118, 66, 19);
+pub const LIQUID_MID: Rgb = Rgb(88, 47, 14);
+pub const LIQUID_FOOT: Rgb = Rgb(44, 24, 8);
 /// Text on amber.
 pub const ON_AMBER: Rgb = Rgb(42, 23, 6);
 /// How a thing stands: fine, something to do, something wrong.

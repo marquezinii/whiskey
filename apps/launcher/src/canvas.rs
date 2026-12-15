@@ -454,12 +454,17 @@ impl Canvas<'_> {
         }
     }
 
-    /// Fine grain over the whole picture, so its wide gradients show no bands: each pixel a
-    /// little lighter or darker, the same at every paint.
+    /// Fine grain over the picture (within the clip), so its wide gradients show no bands: each
+    /// pixel a little lighter or darker, the same at every paint.
     pub fn grain(&mut self, strength: i32) {
         self.touch();
         let w = self.w as usize;
+        let [x0, y0, x1, y1] = self.clip.map(|v| v as usize);
         for (i, p) in self.px.iter_mut().enumerate() {
+            let (x, y) = (i % w, i / w);
+            if x < x0 || x >= x1 || y < y0 || y >= y1 {
+                continue;
+            }
             // A hash of the pixel's place.
             let mut n = ((i % w) as u32).wrapping_mul(0x9E37_79B1) ^ ((i / w) as u32).wrapping_mul(0x85EB_CA6B);
             n ^= n >> 15;

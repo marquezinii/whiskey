@@ -159,6 +159,8 @@ pub struct App {
     /// Where the rows were scrolled when a section was chosen in the index, and when: they glide
     /// from there to it.
     pub glide: Option<(i32, Instant)>,
+    /// The section chosen in the page's index, until the rows are scrolled by hand.
+    pub section: Option<usize>,
     /// Whether Windows' animations are on: off, nothing moves.
     pub motion: bool,
     /// The window's client area, at 96 dots an inch.
@@ -246,6 +248,7 @@ impl App {
             page_from: None,
             changed: None,
             glide: None,
+            section: None,
             motion: ui::motion_on(),
             size: ui::FIRST_SIZE,
             maximized: false,
@@ -1416,6 +1419,7 @@ fn click(hwnd: HWND, hit: Hit) {
         Hit::Nav(page) => app(|a| {
             if a.page != page {
                 a.page_from = Some((a.page, Instant::now()));
+                a.section = None;
             }
             a.page = page;
             a.note.clear();
@@ -1451,13 +1455,12 @@ fn click(hwnd: HWND, hit: Hit) {
             act(hwnd, id, part);
         }
         Hit::Section(i) => {
-            let to = with_canvas(|c| app(|a| ui::section_scroll(c, a, i)));
-            let room = with_canvas(|c| app(|a| ui::scroll_room(c, a)));
+            // From where the rows are on the screen, though they are still gliding.
+            let (from, to) = with_canvas(|c| app(|a| (ui::scroll_shown(c, a), ui::section_scroll(c, a, i))));
             app(|a| {
-                let at = &mut a.scroll[a.page.index()];
-                let from = (*at).clamp(0, room);
                 a.glide = Some((from, Instant::now()));
-                *at = to;
+                a.scroll[a.page.index()] = to;
+                a.section = Some(i);
             });
         }
         Hit::CloseIntro => close_intro(hwnd),
@@ -1729,17 +1732,14 @@ fn paint_into(w: i32, h: i32, a: &App, shown: impl FnOnce(&Surface)) {
             let mut c = surface.canvas(scale);
             BACKDROP.with(|cell| {
                 let mut backdrop = cell.borrow_mut();
-                // The home page's background holds its whiskey; the others' do not.
-                let home = a.page == Page::Home;
-                let key = (a.background_number, w, h, home);
+                let key = (a.background_number, w, h);
                 if backdrop.as_ref().is_none_or(|b| b.key != key) {
-                    ui::draw_backdrop(&mut c, a.size, a.background.as_deref(), home);
-                    *backdrop = Some(ui::Backdrop { key, pixels: c.pixels().to_vec() });
-                } else if let Some(b) = backdrop.as_ref() {
-                    c.copy(&b.pixels);
+                    *backdrop = Some(ui::Backdrop::draw(&mut c, key, a.size, a.background.as_deref()));
                 }
                 if let Some(b) = backdrop.as_ref() {
-                    ui::paint(&mut c, a, &b.pixels);
+                    // The home page's holds its whiskey; the others' do not.
+                    c.copy(b.of(a.page));
+                    ui::paint(&mut c, a, b.of(a.page));
                 }
             });
         }
@@ -2003,12 +2003,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             }
             WM_MOUSEWHEEL => {
                 let notches = (wparam >> 16 & 0xFFFF) as i16 as i32;
-                let room = with_canvas(|c| app(|a| ui::scroll_room(c, a)));
+                let (room, shown) = with_canvas(|c| app(|a| (ui::scroll_room(c, a), ui::scroll_shown(c, a))));
                 app(|a| {
                     if a.intro.is_none() {
                         let at = &mut a.scroll[a.page.index()];
-                        *at = (*at - notches * 58 / 120).clamp(0, room);
+                        // From where the rows are shown, should they be gliding.
+                        let shown = a.glide.map_or(*at, |_| shown);
+                        *at = (shown - notches * 58 / 120).clamp(0, room);
                         a.glide = None;
+                        a.section = None;
                         a.hover = None;
                     }
                 });

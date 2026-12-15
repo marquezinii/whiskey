@@ -888,13 +888,18 @@ const TAB_PAD: i32 = 11;
 
 /// Each page's tab along the bar, as wide as its name (and its count, where it has one).
 fn tabs(c: &Canvas, badges: &[usize; PAGES.len()]) -> Vec<(Page, [i32; 4])> {
+    tabs_named(c, badges, &PAGES.map(Page::name))
+}
+
+fn tabs_named(c: &Canvas, badges: &[usize; PAGES.len()], names: &[&str; PAGES.len()]) -> Vec<(Page, [i32; 4])> {
     let mut x = mark_place()[2] + 18;
     PAGES
         .iter()
         .zip(badges)
-        .map(|(&page, &n)| {
+        .zip(names)
+        .map(|((&page, &n), name)| {
             let count = if n > 0 { c.text_width(&n.to_string(), 11, 700).max(8) + 18 } else { 0 };
-            let w = c.text_width(page.name(), 14, 600) + 2 * TAB_PAD + count;
+            let w = c.text_width(name, 14, 600) + 2 * TAB_PAD + count;
             let at = [x, 0, x + w, BAR_H];
             x += w + 2;
             (page, at)
@@ -904,10 +909,10 @@ fn tabs(c: &Canvas, badges: &[usize; PAGES.len()]) -> Vec<(Page, [i32; 4])> {
 
 /// What the bar's right side says, and where: the version, or an offer (`true`) of the newer one,
 /// `tag`, said whole where the tabs leave room and by its name alone where they do not.
-fn version_line(c: &Canvas, w: i32, tabs_end: i32, tag: Option<&str>) -> (String, bool, [i32; 4]) {
+fn version_line(c: &Canvas, w: i32, tabs_end: i32, tag: Option<&str>, words: &str) -> (String, bool, [i32; 4]) {
     match tag {
         Some(tag) => {
-            let whole = format!("{} {tag}", tr("Update to", "Atualizar para"));
+            let whole = format!("{words} {tag}");
             let at = version_place(c, w, &whole, true);
             if at[0] >= tabs_end + 12 { (whole, true, at) } else { (tag.to_owned(), true, version_place(c, w, tag, true)) }
         }
@@ -921,7 +926,8 @@ fn version_line(c: &Canvas, w: i32, tabs_end: i32, tag: Option<&str>) -> (String
 
 /// [`version_line`] for the window as it is.
 fn version_now(c: &Canvas, a: &App, tabs: &[(Page, [i32; 4])]) -> (String, bool, [i32; 4]) {
-    version_line(c, a.size.0, tabs.last().map_or(0, |(_, at)| at[2]), a.updates.newer().map(|r| r.tag.as_str()))
+    let end = tabs.last().map_or(0, |(_, at)| at[2]);
+    version_line(c, a.size.0, end, a.updates.newer().map(|r| r.tag.as_str()), tr("Update to", "Atualizar para"))
 }
 
 /// Where that is, left of the window's buttons.
@@ -1001,7 +1007,7 @@ fn chips(a: &App) -> [(&'static str, String); 4] {
     let o = &a.options;
     [
         (tr("Resolution", "Resolução"), o.resolution.clone().unwrap_or_else(|| tr("Game's own", "A do jogo").to_owned())),
-        (tr("Frame-rate cap", "Limite de fps"), format!("{} fps", o.frame_rate)),
+        (tr("Frame-rate cap", "Limite de quadros"), format!("{} fps", o.frame_rate)),
         (tr("Display", "Exibição"), if o.fullscreen { tr("Full screen", "Tela cheia") } else { tr("Window", "Janela") }.to_owned()),
         (tr("Preset", "Predefinição"), Preset::of(o).map_or_else(|| tr("Custom", "Personalizado").to_owned(), |p| p.name().to_owned())),
     ]
@@ -1116,18 +1122,28 @@ fn sections(c: &Canvas, a: &App) -> Vec<(&'static str, i32)> {
         .collect()
 }
 
+/// How far the rows are scrolled on the screen now, gliding or not.
+pub fn scroll_shown(c: &Canvas, a: &App) -> i32 {
+    shown_scroll(a, scroll_room(c, a))
+}
+
 /// Where the rows scroll to for section `i`: its heading at the top, or as near as they go.
 pub fn section_scroll(c: &Canvas, a: &App, i: usize) -> i32 {
     sections(c, a).get(i).map_or(0, |(_, top)| *top).min(scroll_room(c, a))
 }
 
-/// The section the reader is in: the last one begun above the top of the view, or, scrolled to
-/// the end, the last one that shows.
+/// The section the reader is in: the one chosen in the index until the rows are scrolled by
+/// hand, else the last one begun above the top of the view, or, scrolled to the end, the last one
+/// that shows.
 fn section_now(c: &Canvas, a: &App) -> usize {
+    let all = sections(c, a);
+    // The one chosen in the index, though the rows end before its heading reaches the top.
+    if let Some(chosen) = a.section {
+        return chosen.min(all.len().saturating_sub(1));
+    }
     let view = column(a.size.0, a.size.1).view;
     let room = scroll_room(c, a);
     let scroll = shown_scroll(a, room);
-    let all = sections(c, a);
     let reach = if room > 0 && scroll >= room { scroll + (view[3] - view[1]) - HEADING_H } else { scroll + 24 };
     all.iter().rposition(|(_, top)| *top <= reach).unwrap_or(0)
 }
@@ -1297,22 +1313,39 @@ fn lerp(from: i32, to: i32, k: f32) -> i32 {
 
 /// The background at one size, drawn once and copied at each paint: the user's picture (or the
 /// brand's dark field with the glass held up to a warm light) under the shades that keep text
-/// legible, and on the home page the whiskey.
+/// legible, and the same with the home page's whiskey. Both are made together, so going to the
+/// home page and back is a copy, not a drawing.
 pub struct Backdrop {
-    pub key: (u64, i32, i32, bool),
+    pub key: (u64, i32, i32),
     pub pixels: Vec<u32>,
+    pub home: Vec<u32>,
 }
 
-/// Draws the background into `c` (the whole canvas) for a window of `size` units; `home`, with
-/// the home page's whiskey.
-pub fn draw_backdrop(c: &mut Canvas, size: (i32, i32), picture: Option<&crate::picture::Picture>, home_page: bool) {
+impl Backdrop {
+    /// Draws both into `c` (the whole canvas) for a window of `size` units.
+    pub fn draw(c: &mut Canvas, key: (u64, i32, i32), size: (i32, i32), picture: Option<&crate::picture::Picture>) -> Backdrop {
+        draw_backdrop(c, size, picture);
+        let pixels = c.pixels().to_vec();
+        draw_liquid(c, size, picture.is_some());
+        Backdrop { key, pixels, home: c.pixels().to_vec() }
+    }
+
+    /// The one for `page`.
+    pub fn of(&self, page: Page) -> &[u32] {
+        if page == Page::Home { &self.home } else { &self.pixels }
+    }
+}
+
+/// Draws the background into `c` (the whole canvas) for a window of `size` units.
+fn draw_backdrop(c: &mut Canvas, size: (i32, i32), picture: Option<&crate::picture::Picture>) {
     let (w, h) = size;
     match picture {
         Some(p) => {
             c.stretch(&p.bgra, p.width, p.height, crate::picture::cover(p.width, p.height, c.w as u32, c.h as u32));
-            // A picture is shaded more: any may be bright where the text stands.
-            c.fade([0, 0, w, h], BLACK, 90, 90, true);
-            c.fade([0, BAR_H, w * 3 / 5, h], BLACK, 150, 0, false);
+            // A picture is shaded well down: any may be bright where the text stands, and the
+            // quiet text (the state's names, the index) must still read on it at 4.5:1.
+            c.fade([0, 0, w, h], BLACK, 196, 196, true);
+            c.fade([0, BAR_H, w * 3 / 5, h], BLACK, 40, 0, false);
         }
         None => {
             c.fill([0, 0, w, h], 0, Paint::Down(INK_HIGH, INK), 255);
@@ -1327,23 +1360,34 @@ pub fn draw_backdrop(c: &mut Canvas, size: (i32, i32), picture: Option<&crate::p
     }
     // The bar is darker, whatever is behind it.
     c.fade([0, 0, w, BAR_H + 24], BLACK, 150, 0, true);
-    if home_page {
+    if picture.is_none() {
+        c.grain(2);
+    }
+}
+
+/// The home page's whiskey over the background already in `c`.
+fn draw_liquid(c: &mut Canvas, size: (i32, i32), picture: bool) {
+    let (w, h) = size;
+    {
         let surface = home(w, h).liquid;
-        let opaque = if picture.is_some() { 236 } else { 255 };
+        let opaque = if picture { 236 } else { 255 };
         // Lighter just under its surface, darker toward the foot of the glass.
         let bend = surface + (h - surface) * 2 / 5;
         c.fill([0, surface, w, bend], 0, Paint::Down(LIQUID_TOP, LIQUID_MID), opaque);
         c.fill([0, bend, w, h], 0, Paint::Down(LIQUID_MID, LIQUID_FOOT), opaque);
         // Light through the glass, caught where PLAY stands.
         c.clip([0, surface, w, h]);
-        c.light(w / 5, surface, w * 2 / 5, AMBER_HOT, 46);
+        c.light(w / 5, surface, w * 2 / 5, AMBER_HOT, 30);
         c.unclip();
         // The surface: a bright line with a glow above it.
         c.fade([0, surface - 18, w, surface], AMBER, 0, 46, true);
         c.fill([0, surface - 1, w, surface + 1], 0, AMBER_HOT, 235);
-    }
-    if picture.is_none() {
-        c.grain(2);
+        // Its own grain, so its long blend shows no bands.
+        if !picture {
+            c.clip([0, surface + 1, w, h]);
+            c.grain(2);
+            c.unclip();
+        }
     }
 }
 
@@ -1470,13 +1514,7 @@ fn home_rows(a: &App) -> [(&'static str, String, Rgb, bool); 5] {
                         .iter()
                         .find_map(|maker| p.card.strip_prefix(maker))
                         .unwrap_or(if p.card.is_empty() { tr("Graphics card", "Placa de vídeo") } else { &p.card });
-                    format!(
-                        "{card}, {:.0} GB {}, {:.0} GB {}",
-                        p.vram_mb as f64 / 1024.0,
-                        tr("of video memory", "de vídeo"),
-                        p.ram_mb as f64 / 1024.0,
-                        tr("of RAM", "de RAM")
-                    )
+                    format!("{card}, {:.0} GB {}, {:.0} GB RAM", p.vram_mb as f64 / 1024.0, tr("video", "de vídeo"), p.ram_mb as f64 / 1024.0)
                 },
             ),
             if pc.is_some() { GOOD } else { DIM },
@@ -1551,7 +1589,8 @@ fn paint_home(c: &mut Canvas, a: &App) {
         c.text(label, [r[0] + 22, r[1], r[0] + 118, r[3]], 12, 600, DIM, DT_LEFT | DT_END_ELLIPSIS);
         let acts = home_row_acts(a, i);
         let right = if acts { r[2] - 24 } else { r[2] };
-        let format = if i == 0 { DT_LEFT | DT_PATH_ELLIPSIS } else { DT_LEFT | DT_END_ELLIPSIS };
+        // The game's line is its folder once found, shortened in its middle as a path is.
+        let format = if i == 0 && a.game == GameState::Found { DT_LEFT | DT_PATH_ELLIPSIS } else { DT_LEFT | DT_END_ELLIPSIS };
         let colour = if *alert { AMBER_HOT.mix(CREAM, 0.15 * (1.0 - k)) } else { CREAM };
         c.text(text, [r[0] + 122, r[1], right, r[3]], 13, 400, colour, format);
         if acts {
@@ -1679,10 +1718,7 @@ fn paint_rows(c: &mut Canvas, a: &App) {
         }
     }
     c.unclip();
-    // Scrolled, the rows go under a shade below the title, and under one at the foot where more follow.
-    if scroll > 0 {
-        c.fade([view[0] - 2, view[1], view[2] + 2, view[1] + 18], INK, 150, 0, true);
-    }
+    // Where more rows follow, they go under a shade at the foot.
     if scroll < room {
         c.fade([0, view[3] - 30, w, view[3]], INK, 0, 220, true);
     }
@@ -1898,7 +1934,6 @@ fn paint_intro(c: &mut Canvas, a: &App, showing: &crate::Showing) {
 mod tests {
     use super::*;
     use crate::canvas::Surface;
-    use crate::options::Language;
 
     /// From the least size to a 4K screen's, everything of the home page is under the bar and in
     /// the window, the name's column runs into nothing of the state's, and PLAY, its options and
@@ -1938,17 +1973,19 @@ mod tests {
     fn the_bar_holds_every_page_in_both_languages() {
         let mut surface = Surface::new(1, 1).unwrap();
         let c = surface.canvas(1.0);
-        for language in [Language::English, Language::Portuguese] {
-            crate::lang::set(language);
-            let tabs = tabs(&c, &[0, 0, 0, 0, 3, 0, 12, 0]);
+        // The names as each language has them, measured without changing the one shown (other
+        // tests run beside this one).
+        let english = ["Home", "Graphics", "Game", "Controller", "Mods", "Saves", "System", "Help"];
+        let portuguese = ["Início", "Gráficos", "Jogo", "Controle", "Mods", "Saves", "Sistema", "Ajuda"];
+        for (language, names, words) in [("English", english, "Update to"), ("Portuguese", portuguese, "Atualizar para")] {
+            let tabs = tabs_named(&c, &[0, 0, 0, 0, 3, 0, 12, 0], &names);
             assert_eq!(tabs.len(), PAGES.len());
             let last = tabs.last().unwrap().1;
-            let (_, _, offer) = version_line(&c, LEAST_SIZE.0, last[2], Some("v10.10.10"));
+            let (_, _, offer) = version_line(&c, LEAST_SIZE.0, last[2], Some("v10.10.10"), words);
             assert!(last[2] + 12 <= offer[0], "{language:?}: {last:?} clear of {offer:?}");
             assert!(offer[2] <= LEAST_SIZE.0 - 3 * BUTTON_W, "{language:?}");
             assert!(tabs.windows(2).all(|t| t[0].1[2] < t[1].1[0]), "{language:?}: the tabs one after the other");
         }
-        crate::lang::set(Language::English);
         for (i, page) in PAGES.iter().enumerate() {
             assert_eq!(page.index(), i);
         }
