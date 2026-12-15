@@ -301,6 +301,38 @@ struct SetInner {
     resources: Vec<ID3D12Resource>,
     /// Its views, by their place in the set (what a record carries).
     framed: Vec<Arc<Framed>>,
+    /// The memory its views lie in ([`Bounds`]), moved with `framed` under
+    /// the same lock: a change outside it walks none of them ([`changed`]).
+    bounds: Bounds,
+}
+
+/// From the lowest start to the highest end of a set's views' ranges;
+/// empty (`from` above `to`) while it has none. Only ever grows while the
+/// set is open, as its views do; a set taken at its end leaves an empty one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Bounds {
+    from: u64,
+    to: u64,
+}
+
+impl Default for Bounds {
+    fn default() -> Self {
+        Bounds { from: u64::MAX, to: 0 }
+    }
+}
+
+impl Bounds {
+    /// It holds `range` too.
+    fn take(&mut self, (start, end): (u64, u64)) {
+        self.from = self.from.min(start);
+        self.to = self.to.max(end);
+    }
+
+    /// Whether a range within it may meet `[start, end)`: false only when
+    /// none can (every range it holds meets the change only if this does).
+    fn meets(&self, start: u64, end: u64) -> bool {
+        self.from < end && start < self.to
+    }
 }
 
 /// Sets not yet ended, now (the slots they hold are counted from
@@ -354,6 +386,7 @@ impl FrameSet {
         {
             inner.resources.push(resource);
         }
+        inner.bounds.take(framed.range);
         inner.framed.push(framed.clone());
         (framed, inner.framed.len() as u32 - 1)
     }
@@ -446,7 +479,7 @@ unsafe impl Send for Ended {}
 impl Drop for Ended {
     fn drop(&mut self) {
         let Ended::Set(inner) = self else { return };
-        let SetInner { slots, resources, framed } = std::mem::take(inner);
+        let SetInner { slots, resources, framed, .. } = std::mem::take(inner);
         SETS[2].fetch_add(1, Relaxed);
         SETS[3].fetch_add(slots.len() as u64, Relaxed);
         if let Some(heap) = heap()
@@ -645,6 +678,11 @@ pub(crate) fn changed(start: u64, end: u64) {
         OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
     for set in sets {
         let inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // (Its bounds move with its views, under this lock: outside them
+        // no view of the set meets the change.)
+        if !inner.bounds.meets(start, end) {
+            continue;
+        }
         count_n(N::LookedFramed, inner.framed.len() as u64);
         for f in inner.framed.iter().filter(|f| f.range.0 < end && start < f.range.1) {
             if heap.owner[f.slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok() {
@@ -2538,4 +2576,65 @@ pub(crate) fn line(frames: f64) {
         per(N::EndedSets.into()),
     );
     ways::line(frames);
+}
+
+#[cfg(test)]
+mod set_bounds_tests {
+    use super::{Bounds, SetInner};
+
+    #[test]
+    fn empty_bounds_meet_nothing() {
+        let bounds = Bounds::default();
+        assert!(!bounds.meets(0, u64::MAX));
+        assert!(!bounds.meets(0, 1));
+        assert!(!bounds.meets(u64::MAX - 1, u64::MAX));
+    }
+
+    #[test]
+    fn a_change_outside_a_sets_views_is_skipped() {
+        let mut bounds = Bounds::default();
+        bounds.take((0x1000, 0x1100));
+        bounds.take((0x2000, 0x2400));
+        assert_eq!(bounds, Bounds { from: 0x1000, to: 0x2400 });
+        // Below, above, and touching either end (the ranges are half-open).
+        assert!(!bounds.meets(0, 0x1000));
+        assert!(!bounds.meets(0x0800, 0x1000));
+        assert!(!bounds.meets(0x2400, 0x3000));
+        assert!(!bounds.meets(0x5000, u64::MAX));
+    }
+
+    #[test]
+    fn every_change_a_view_meets_meets_its_sets_bounds() {
+        let ranges = [(0x1000u64, 0x1100u64), (0x2000, 0x2400), (0x3000, 0x3008)];
+        let mut bounds = Bounds::default();
+        for range in ranges {
+            bounds.take(range);
+        }
+        let changes = [
+            (0x0FFF, 0x1001),
+            (0x10FF, 0x1100),
+            (0x1100, 0x2000),
+            (0x23FF, 0x2401),
+            (0x3007, 0x4000),
+            (0, u64::MAX),
+            (0x0000, 0x1000),
+            (0x3008, 0x9000),
+        ];
+        for (start, end) in changes {
+            let any = ranges.iter().any(|&(from, to)| from < end && start < to);
+            assert!(!any || bounds.meets(start, end), "skipped {start:#x}..{end:#x}");
+            assert_eq!(bounds.meets(start, end), start < 0x3008 && 0x1000 < end, "{start:#x}..{end:#x}");
+        }
+    }
+
+    #[test]
+    fn a_set_taken_at_its_end_leaves_empty_bounds() {
+        let mut inner = SetInner::default();
+        inner.bounds.take((0x4000, 0x5000));
+        assert!(inner.bounds.meets(0x4800, 0x4900));
+        let taken = std::mem::take(&mut inner);
+        assert_eq!(taken.bounds, Bounds { from: 0x4000, to: 0x5000 });
+        assert_eq!(inner.bounds, Bounds::default());
+        assert!(!inner.bounds.meets(0x4800, 0x4900));
+    }
 }
