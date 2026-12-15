@@ -36,7 +36,8 @@ Each ported file says where it came from, at its top.
   root views, the stream pager's count, the heaps' list, a pipeline's first bind, the fed heap's
   12-byte views, the shader cache on a full disk, the final gather at 4K, the pieces' free runs,
   the relay, and others); each commit names its origin. Also the design of the XMA decoder's
-  lead, hold and refill (VODKA at commit 926b76c), the heaps of 4 MiB for ray tracing's and
+  lead, hold and refill and of the Opus and convolution work on threads of their own (VODKA at
+  commit 926b76c; the latter from LarpCity #3858 and #5132), the heaps of 4 MiB for ray tracing's and
   geometry's chunks (pull request 2457 by Arkenoz, and LarpCity #5692 as VODKA carries it) and
   the DLSS feature let go before its replacement is made (pull request 1666).
 - **[Beer-by-Foxhound](https://github.com/readmet3xt-lab/Beer-by-Foxhound)** by readmet3xt-lab

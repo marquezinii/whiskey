@@ -7,6 +7,34 @@ publishes that version's section as the release's notes. The format follows
 
 ## [Unreleased]
 
+### Audio
+
+- Less crackle when the PC is busy. The game's Opus voices and its reverb are computed on threads
+  of their own instead of the one that mixes (`WHISKEY_AUDIO_ASYNC=0` goes back); the XMA voices
+  decode up to 60 ms ahead, wait 50 ms for the game's next buffer before ending, and the mixer
+  fills a ring itself when the decoder has not had its turn (`WHISKEY_AUDIO_BUFFER_MS`,
+  `WHISKEY_XMA_HOLD_MS`, `WHISKEY_XMA_REFILL`). A sound whose next buffer came late no longer
+  stays silent for good.
+- The XMA transform no longer recomputes its sines and cosines for each frame (same samples), a
+  lock the decoder took is no longer held while the audio memory is zeroed, the controller's
+  haptics never make the mixer wait, and a sample that is not a number no longer lingers in the
+  reverb.
+
+### Video memory
+
+- The card's memory holds less in big places: the buffers of constants of the lists go back to a
+  pool (`WHISKEY_CARD_CONST_POOL`), ray tracing's and geometry's chunks sit in heaps of 4 MiB
+  (`WHISKEY_FIXED_TILE_HEAP`), the streamed textures are cut from the free range nearest their
+  size (`WHISKEY_TEXHEAP_FIT`), and DLSS lets go of its old feature before it makes the new one.
+  A heap that ran out of memory is tried again a second later instead of leaving every later
+  buffer committed.
+- Fixes to the upload memory: a thread waiting for room is woken when bytes come back, and copies
+  made at the same time no longer all see the same room on the card.
+
+> These were written from the sibling projects' fixes and **not yet played in Whiskey**; each
+> switch above is read by the layer when it is started from `whiskey run`, and by the launcher's
+> own start too.
+
 ## [0.1.0] - 2026-12-15
 
 The first public version of Whiskey: a compatibility layer that runs an Xbox Series title on a
