@@ -63,7 +63,7 @@ RWStructuredBuffer<uint> budget : register(u1);
 static const uint BUDGET = 1u << 27;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
+static const uint SPLIT = 4;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -392,8 +392,12 @@ fn validate_layout(
 }
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
+/// and the bytes between them. The final gather asks 8 groups for each
+/// 16x16 tile: four parts hold the 259,200 of a native 3840x2160 (two held
+/// 131,070, and a larger record fell back to one part: the lower tiles of
+/// the screen kept the light of an earlier frame). A part with nothing to
+/// run is an empty ExecuteIndirect. The clamp's `SPLIT` is the same.
+pub(crate) const SPLIT: u32 = 4;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
@@ -728,6 +732,20 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
             l.SetComputeRootShaderResourceView(2, count_gpu);
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
             l.Dispatch(records.div_ceil(64), 1, 1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::{PART, SOURCE, SPLIT};
+
+    #[test]
+    fn the_final_gather_of_a_native_4k_picture_fits_the_parts() {
+        assert!(SOURCE.contains(&format!("static const uint SPLIT = {SPLIT};")));
+        for (width, height) in [(2560u32, 1440u32), (3840, 2160), (3840, 2176)] {
+            let groups = width.div_ceil(16) * height.div_ceil(16) * 8;
+            assert!(groups <= SPLIT * PART, "{width}x{height}: {groups} groups");
         }
     }
 }
