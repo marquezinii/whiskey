@@ -28,7 +28,9 @@
 //! and the one pieces are cut from now. An arena's place in the list stays
 //! its own while it lives (a piece names it by its index until it is taken);
 //! a place let go of is taken by the next arena made.
-//! `WHISKEY_STAGING_TRIM=0` keeps every arena, as before.
+//! Off unless `WHISKEY_STAGING_TRIM=1`: an arena made again when copies come back after a quiet
+//! spell is made on the thread that uploads, a cost in frame time for memory of the PC that only
+//! goes back to Windows when a whole upload heap empties; even frames come before that.
 //!
 //! What the users keep for it: a piece's bytes are read and its copy queued
 //! in one section of the user's lock, the cut included, so that a later
@@ -257,16 +259,16 @@ fn released(mut idle: Vec<(usize, u64)>, now: u64) -> Vec<usize> {
         .collect()
 }
 
-/// `WHISKEY_STAGING_TRIM`: whether the sweep lets unused arenas go ([`Staging::trim`]): on but
-/// for `0` (read once).
+/// `WHISKEY_STAGING_TRIM`: whether the sweep lets unused arenas go ([`Staging::trim`]): off
+/// but for `1` or `on` (read once).
 pub(crate) fn trim_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| trim_of(std::env::var("WHISKEY_STAGING_TRIM").ok().as_deref()))
 }
 
-/// What a value of `WHISKEY_STAGING_TRIM` (`None`: not set) says: on, but for `0`.
+/// What a value of `WHISKEY_STAGING_TRIM` (`None`: not set) says: off, but for `1` or `on`.
 fn trim_of(value: Option<&str>) -> bool {
-    value.map(str::trim) != Some("0")
+    matches!(value.map(str::trim), Some("1" | "on"))
 }
 
 /// Upload memory a [`Staging::cut`] wants made: an arena, or a buffer of
@@ -384,9 +386,10 @@ mod tests {
     }
 
     #[test]
-    fn arenas_go_back_unless_the_switch_says_0() {
-        assert!(trim_of(None));
+    fn arenas_go_back_only_when_the_switch_asks() {
+        assert!(!trim_of(None));
         assert!(trim_of(Some("1")));
+        assert!(trim_of(Some(" on")));
         assert!(!trim_of(Some("0")));
         assert!(!trim_of(Some(" 0")));
     }
