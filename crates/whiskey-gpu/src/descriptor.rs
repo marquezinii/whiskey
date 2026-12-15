@@ -392,6 +392,13 @@ impl Drop for Heap {
             let at = std::ptr::from_ref::<Heap>(self) as usize;
             SHADER_HEAPS.change(|heaps| heaps.retain(|&(_, _, h)| h != at));
         }
+        // What the draw pass and the copies by address keep per host heap is
+        // kept by the host heap's address, which a heap made later can be
+        // given: it goes with this one, or the new heap would start from it.
+        if let Some(Some(host)) = self.host.get() {
+            crate::draw::forget_heap(host);
+            crate::memory::forget_heap(host);
+        }
     }
 }
 

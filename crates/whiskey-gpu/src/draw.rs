@@ -1726,6 +1726,31 @@ struct Picks {
     views: u32,
 }
 
+/// The pass's [`Picks`] per host view heap, by the heap's address. An entry
+/// goes with its heap ([`forget_heap`]): a heap made later can be given the
+/// same address, and would otherwise start from the old heap's passes,
+/// slots and spans, as if its slots still showed what the old ones did.
+static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> = std::sync::Mutex::new(None);
+
+/// The title destroyed the heap whose host heap is `host`
+/// (`crate::descriptor`'s `Heap` drop): what the pass kept of its slots
+/// goes.
+pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
+    forget_heap_at(std::ptr::from_ref(host) as usize);
+}
+
+fn forget_heap_at(at: usize) {
+    // Taken out under the lock and dropped after it: a large heap's picks
+    // hold tens of thousands of entries and copies, and every recording
+    // thread passes through this lock.
+    let gone = HEAP_PICKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|kept| kept.remove(&at));
+    drop(gone);
+}
+
 /// The views of [`Picks`]' slots that read one host copy: where they begin
 /// and end in title memory, each with the number of views there. The span
 /// they cover is from the lowest beginning to the highest end.
@@ -3657,8 +3682,7 @@ impl State {
         // copies of its memory changed (`descriptor::stage::changes_in`).
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
-        static KEPT: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> = std::sync::Mutex::new(None);
-        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
         let picks = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
@@ -7382,6 +7406,29 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
+    }
+}
+
+#[cfg(test)]
+mod heap_picks_tests {
+    use super::{HEAP_PICKS, Picks, forget_heap_at};
+
+    #[test]
+    fn forgetting_a_heap_drops_its_picks_and_no_other() {
+        let (gone, kept) = (usize::MAX - 1, usize::MAX - 2);
+        {
+            let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+            let picks = guard.get_or_insert_with(Default::default);
+            picks.insert(gone, Picks::default());
+            picks.insert(kept, Picks::default());
+        }
+        forget_heap_at(gone);
+        let guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        let picks = guard.as_ref().expect("the map was made");
+        assert!(!picks.contains_key(&gone));
+        assert!(picks.contains_key(&kept));
+        drop(guard);
+        forget_heap_at(kept);
     }
 }
 
