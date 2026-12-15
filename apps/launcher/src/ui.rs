@@ -425,12 +425,13 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
                 Id::Resolution,
                 tr("Output size", "Resolução de saída"),
                 tr(
-                    "Any console at any size; the game's own is the console's, or one it saved",
+                    "Any console at any size; the game's is the console's, or one it saved",
                     "Qualquer console em qualquer tamanho; a do jogo é a do console, ou uma que ele salvou",
                 ),
                 o.resolution.clone().unwrap_or_else(|| {
                     let (w, h) = console_output(o.series_s);
-                    format!("{} ({w}\u{d7}{h})", tr("Game's own", "A do jogo"))
+                    // "Game's own" with a 4K size is wider than the value's box.
+                    format!("{} ({w}\u{d7}{h})", tr("Game's", "A do jogo"))
                 }),
             ));
             all.push(cycle(
