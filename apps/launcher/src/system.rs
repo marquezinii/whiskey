@@ -2,7 +2,7 @@
 //! pick the preset), the game's own settings a preset starts with, and NVIDIA's driver setting the
 //! layer needs (the layer's `nvprofile` command, as the package's `configure.ps1` ran it).
 
-use crate::options::Options;
+use crate::options::{Options, RayTracing};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -207,6 +207,72 @@ pub fn title_choice(key: &str, value: &str) -> Option<&'static str> {
             s.choices.iter().find(|c| (c.value - n).abs() < 1e-4)
         })
         .map(|c| c.text)
+}
+
+/// The least value of the game's setting `key`, as its settings file writes it: its first choice
+/// in the layer's table, the number 0 (low, or off for a switch).
+pub fn least(key: &str) -> Option<&'static str> {
+    crate::game_settings::SETTINGS.iter().find(|s| s.key == key)?.choices.first().map(|c| c.text)
+}
+
+/// The section of the game's settings file `key` is in, as the menu in the game (F10) writes it:
+/// a key written under another section would be a second line beside the menu's.
+fn section_of(key: &str) -> &'static str {
+    match crate::game_settings::SETTINGS.iter().find(|s| s.key == key).map(|s| s.page) {
+        Some(crate::game_settings::Page::Untested) => "untested",
+        _ => "picture",
+    }
+}
+
+/// The value `title` (key and value, as [`title_value`] reads them) holds for `key`; `default`
+/// where it holds none.
+fn held<'a>(title: &'a [(&str, String)], key: &str) -> &'a str {
+    title.iter().rev().find(|(k, _)| *k == key).map_or("default", |(_, v)| v.as_str())
+}
+
+/// Whether the game's five ray-tracing settings, as `title` holds them, are all at their least:
+/// the game's minimum, whoever set them so.
+pub fn ray_tracing_at_least(title: &[(&str, String)]) -> bool {
+    RAY_TRACING_FIELDS.iter().all(|k| least(k).is_some() && title_choice(k, held(title, k)) == least(k))
+}
+
+/// The game's settings the Ray tracing row writes as it goes from `before` to `after`, as section,
+/// key and value, and what the launcher keeps after it to put back (`Options::ray_tracing_kept`),
+/// where `title` holds the game's settings as they are and `kept` what is kept now:
+///
+/// - Into the game's minimum: the five at their least, and kept what they were (what was kept
+///   already, where they are at their least and something is: a minimum an earlier launcher left).
+/// - Out of it, or with something still kept: what was kept put back, the game's own for a key
+///   kept with none, so that on is as the player had it and off is the off of before. Only where
+///   the five are still at their least: one the menu in the game (F10) changed since is the last
+///   change, and is not written over. Nothing is kept after.
+/// - Between on and off otherwise: nothing. The card's own ray tracing is the launcher's switch
+///   (`WHISKEY_RAY_TRACING`), not the game's settings.
+pub fn ray_tracing_change(
+    before: RayTracing,
+    after: RayTracing,
+    title: &[(&str, String)],
+    kept: &[(&'static str, &'static str)],
+) -> (Vec<(&'static str, &'static str, &'static str)>, Vec<(&'static str, &'static str)>) {
+    let at_least = ray_tracing_at_least(title);
+    if after == RayTracing::GameMinimum {
+        if before == RayTracing::GameMinimum {
+            return (Vec::new(), kept.to_vec());
+        }
+        let keep = if at_least && !kept.is_empty() {
+            kept.to_vec()
+        } else {
+            // A value the layer does not take is the game's own there: kept as `default`.
+            RAY_TRACING_FIELDS.iter().map(|k| (*k, title_choice(k, held(title, k)).unwrap_or("default"))).collect()
+        };
+        let writes = RAY_TRACING_FIELDS.iter().filter_map(|k| Some((section_of(k), *k, least(k)?))).collect();
+        return (writes, keep);
+    }
+    if (before != RayTracing::GameMinimum && kept.is_empty()) || !at_least {
+        return (Vec::new(), Vec::new());
+    }
+    let back = |k: &str| kept.iter().rev().find(|(key, _)| *key == k).map_or("default", |(_, v)| *v);
+    (RAY_TRACING_FIELDS.iter().map(|k| (section_of(k), *k, back(k))).collect(), Vec::new())
 }
 
 impl Preset {
@@ -723,6 +789,106 @@ mod tests {
         assert_eq!(seed_title_settings(&data, &game, BALANCED_SETTINGS), Ok(false));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "[picture]\nresolution = 1280x720\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The game's minimum is each of the five at its first choice, the number 0 as the layer's
+    /// table has it (victory-bogdy's off sets them all to 0), in the section the menu in the game
+    /// writes them in; a value is read as the layer reads it.
+    #[test]
+    fn the_games_minimum_is_each_ray_tracing_settings_least() {
+        let least_of: Vec<&str> = RAY_TRACING_FIELDS.iter().map(|k| least(k).unwrap()).collect();
+        assert_eq!(least_of, ["low", "low", "low", "off", "off"]);
+        for key in RAY_TRACING_FIELDS {
+            let s = crate::game_settings::SETTINGS.iter().find(|s| s.key == key).unwrap();
+            assert_eq!(s.choices[0].value, 0.0, "{key}");
+            assert_eq!(section_of(key), "untested", "{key}");
+        }
+        assert_eq!(title_choice("bvh_quality", "HIGH"), Some("high"));
+        assert_eq!(title_choice("bvh_quality", "0"), Some("low"), "its number");
+        assert_eq!(title_choice("rt_dynamic_shadows", "1"), Some("on"));
+        assert_eq!(title_choice("bvh_quality", "Default"), Some("default"));
+        assert_eq!(title_choice("bvh_quality", "extreme"), None);
+        assert_eq!(title_choice("no_such_setting", "low"), None);
+    }
+
+    /// The game's settings as `title_value` reads them, for the five.
+    fn rt(values: [&str; 5]) -> Vec<(&'static str, String)> {
+        RAY_TRACING_FIELDS.iter().zip(values).map(|(k, v)| (*k, v.to_owned())).collect()
+    }
+
+    /// Into the game's minimum the five go to their least and what they were is kept; out of it,
+    /// to on or to off, it is put back. A change the menu in the game made meanwhile is the last.
+    #[test]
+    fn the_games_minimum_puts_back_what_the_player_had() {
+        use RayTracing::{GameMinimum, Off, On};
+        let mine = rt(["high", "default", "default", "default", "default"]);
+        let lows = rt(["low", "low", "low", "off", "off"]);
+        let (writes, kept) = ray_tracing_change(On, GameMinimum, &mine, &[]);
+        assert_eq!(
+            writes,
+            [
+                ("untested", "bvh_quality", "low"),
+                ("untested", "rt_directional_shadows", "low"),
+                ("untested", "rt_local_shadows", "low"),
+                ("untested", "rt_lod_light_shadows", "off"),
+                ("untested", "rt_dynamic_shadows", "off"),
+            ]
+        );
+        assert_eq!(kept[0], ("bvh_quality", "high"));
+        assert!(kept[1..].iter().all(|(_, v)| *v == "default") && kept.len() == 5);
+        for out in [On, Off] {
+            let (writes, after) = ray_tracing_change(GameMinimum, out, &lows, &kept);
+            assert_eq!(writes[0], ("untested", "bvh_quality", "high"), "{out:?}");
+            assert!(writes[1..].iter().all(|(s, _, v)| (*s, *v) == ("untested", "default")) && writes.len() == 5, "{out:?}");
+            assert!(after.is_empty(), "{out:?}: nothing kept after");
+        }
+        // The menu in the game raised one meanwhile: the last change, not written over.
+        let changed = rt(["low", "medium", "low", "off", "off"]);
+        assert_eq!(ray_tracing_change(GameMinimum, On, &changed, &kept), (Vec::new(), Vec::new()));
+        // Nothing kept (a minimum written by hand): the game's own put back.
+        let (writes, _) = ray_tracing_change(GameMinimum, On, &lows, &[]);
+        assert!(writes.iter().all(|(_, _, v)| *v == "default") && writes.len() == 5);
+        // Between on and off nothing of the game's is written.
+        assert_eq!(ray_tracing_change(On, Off, &mine, &[]), (Vec::new(), Vec::new()));
+        assert_eq!(ray_tracing_change(Off, On, &lows, &[]), (Vec::new(), Vec::new()), "the menu's own lows are the player's");
+        // A minimum an earlier launcher turned off left the five low and what was kept: put back
+        // at the next change, and chosen again it keeps what it kept.
+        let (writes, after) = ray_tracing_change(Off, On, &lows, &kept);
+        assert_eq!((writes[0].2, after.len()), ("high", 0));
+        assert_eq!(ray_tracing_change(Off, GameMinimum, &lows, &kept).1, kept);
+        // The numbers the layer takes count as their choices.
+        assert!(ray_tracing_at_least(&rt(["0", "LOW", "low", "0", "off"])));
+        assert!(!ray_tracing_at_least(&rt(["low", "low", "low", "off", "default"])));
+        assert!(!ray_tracing_at_least(&[]), "the game's own");
+    }
+
+    /// The same, through a settings file as the menu in the game writes it: the five go into its
+    /// `[untested]` lines, each one line, and the player's high comes back.
+    #[test]
+    fn the_games_minimum_writes_the_menus_own_lines() {
+        let data = std::env::temp_dir().join(format!("launcher-rt-{}", std::process::id()));
+        let file = title_file(&data, 0x1234_ABCD);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let menu = "[picture]\nframe_rate = 60\n\n[untested]\nbvh_quality = default\nrt_directional_shadows = high\n";
+        std::fs::write(&file, menu).unwrap();
+        let read = || -> Vec<(&'static str, String)> { RAY_TRACING_FIELDS.iter().map(|k| (*k, title_value(&data, 0x1234_ABCD, k))).collect() };
+        let apply = |writes: Vec<(&str, &str, &str)>| {
+            for (section, key, value) in writes {
+                set_title_value(&data, 0x1234_ABCD, section, key, value).unwrap();
+            }
+        };
+        let (writes, kept) = ray_tracing_change(RayTracing::On, RayTracing::GameMinimum, &read(), &[]);
+        apply(writes);
+        assert!(ray_tracing_at_least(&read()));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(text.matches("rt_directional_shadows").count(), 1, "{text}");
+        assert!(text.contains("[untested]\nbvh_quality = low\nrt_directional_shadows = low\n"), "{text}");
+        let (writes, _) = ray_tracing_change(RayTracing::GameMinimum, RayTracing::On, &read(), &kept);
+        apply(writes);
+        assert_eq!(title_value(&data, 0x1234_ABCD, "rt_directional_shadows"), "high");
+        assert_eq!(title_value(&data, 0x1234_ABCD, "rt_dynamic_shadows"), "default");
+        assert_eq!(title_value(&data, 0x1234_ABCD, "frame_rate"), "60", "the rest kept");
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]

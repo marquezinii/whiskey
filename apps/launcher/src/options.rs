@@ -170,6 +170,10 @@ pub enum RayTracing {
     Off,
 }
 
+/// The ray tracing the Graphics page's row goes through, in its order: from the console's
+/// picture down.
+pub const RAY_TRACING: [RayTracing; 3] = [RayTracing::On, RayTracing::GameMinimum, RayTracing::Off];
+
 /// What the game waits for at its start while its shader pipelines are made
 /// (`WHISKEY_SHADER_WAIT`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

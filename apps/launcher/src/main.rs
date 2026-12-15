@@ -53,8 +53,8 @@ use canvas::{Canvas, Surface};
 use github::Release;
 use lang::tr;
 use options::{
-    ADDONS, ANISOTROPY, AfterLaunch, DLSS_PRESETS, FRAME_RATES, Language, MipBias, Options, PadSymbols, Priority, RESOLUTIONS, RayTracing,
-    STREAM_BUDGETS, ShaderWait, StickCurve, Touchpad,
+    ADDONS, ANISOTROPY, AfterLaunch, DLSS_PRESETS, FRAME_RATES, Language, MipBias, Options, PadSymbols, Priority, RAY_TRACING, RESOLUTIONS,
+    RayTracing, STREAM_BUDGETS, ShaderWait, StickCurve, Touchpad,
 };
 use play::Layout;
 use std::path::{Path, PathBuf};
@@ -315,8 +315,9 @@ impl App {
             .filter_map(ui::title_values)
             .map(|(_, key, _)| (key, system::title_value(&data, id, key)))
             .collect();
-        // And those the presets set, which tell Balanced from Series S (`Preset::of`).
-        for key in Preset::title_keys_read() {
+        // And those the presets set, which tell Balanced from Series S (`Preset::of`), and the
+        // five ray-tracing ones the game's minimum sets.
+        for key in Preset::title_keys_read().chain(system::RAY_TRACING_FIELDS) {
             if !self.title.iter().any(|(k, _)| *k == key) {
                 self.title.push((key, system::title_value(&data, id, key)));
             }
@@ -325,6 +326,31 @@ impl App {
         // change either way is the one shown, and the one `options.ini` keeps at its next save.
         let file = system::title_value(&data, id, "frame_rate");
         self.options.frame_rate = options::frame_rate_now(self.options.frame_rate, Some(&file));
+        // The same for the game's minimum: it stands while the five are at their least. One the
+        // menu changed since is the last change: the row says On, and nothing is put back over it.
+        // Read only; the game's settings are written at a click alone.
+        if !system::ray_tracing_at_least(&self.title) {
+            if self.options.ray_tracing == RayTracing::GameMinimum {
+                self.options.ray_tracing = RayTracing::On;
+            }
+            self.options.ray_tracing_kept.clear();
+        }
+    }
+
+    /// The Ray tracing row's change from `before` to the options' value now, in the game's
+    /// settings (`system::ray_tracing_change`): the five written at their least, or put back, and
+    /// what is kept to put back. Before the options are saved, which hold what is kept.
+    fn ray_tracing_now(&mut self, before: RayTracing) {
+        let (writes, kept) =
+            system::ray_tracing_change(before, self.options.ray_tracing, &self.title, &self.options.ray_tracing_kept);
+        let (data, id) = (self.layout.data(), self.title_id());
+        for (section, key, value) in writes {
+            if let Err(e) = system::set_title_value(&data, id, section, key, value) {
+                self.note = e;
+            }
+        }
+        self.options.ray_tracing_kept = kept;
+        self.title_now();
     }
 
     /// The game's settings of the first start's preset, once the game's folder is known.
@@ -1105,7 +1131,7 @@ fn step(o: &mut Options, id: Id, back: bool) -> bool {
         Id::Vrr => o.vrr = !o.vrr,
         Id::TriggerStrength => o.trigger_strength = around(&[0, 1, 2], &o.trigger_strength.min(2), back),
         Id::DlssPreset => o.dlss_preset = around(&DLSS_PRESETS, &o.dlss_preset, back),
-        Id::RayTracing => o.ray_tracing = if o.ray_tracing == RayTracing::Off { RayTracing::On } else { RayTracing::Off },
+        Id::RayTracing => o.ray_tracing = around(&RAY_TRACING, &o.ray_tracing, back),
         Id::TextureBudget => {
             let mut budgets: Vec<Option<u64>> = vec![None];
             budgets.extend(STREAM_BUDGETS.iter().map(|&mb| Some(mb)));
@@ -1156,10 +1182,17 @@ fn act(hwnd: HWND, id: Id, part: Part) {
     }
     // An option of `options.ini`: its next value, saved at once.
     if app(|a| {
+        let before = a.options.ray_tracing;
         let stepped = step(&mut a.options, id, back);
         if stepped {
-            a.save();
+            // Cleared first, so that what the steps below and the save say stays.
             a.note.clear();
+            // The game's minimum is in the game's settings: written there, or put back, before
+            // the save, which holds what is kept to put back.
+            if id == Id::RayTracing {
+                a.ray_tracing_now(before);
+            }
+            a.save();
             lang::set(a.options.language);
             // The cap's step goes to the game's settings, where F10 changes it too.
             if id == Id::FrameRate {

@@ -17,7 +17,7 @@ use crate::brand::*;
 use crate::game_settings::{Page as MenuPage, SETTINGS, Setting, choice_portuguese, portuguese};
 use crate::canvas::{Canvas, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_PATH_ELLIPSIS, DT_RIGHT, DT_WORDBREAK, Paint, Rgb};
 use crate::lang::tr;
-use crate::options::{ADDONS, AfterLaunch, Language, MipBias, PadSymbols, Priority, ShaderWait, StickCurve, Touchpad};
+use crate::options::{ADDONS, AfterLaunch, Language, MipBias, PadSymbols, Priority, RayTracing, ShaderWait, StickCurve, Touchpad};
 use crate::system::{Driver, Preset};
 use crate::{App, GameState, intro, mods, play, update};
 use std::time::{Duration, Instant};
@@ -509,12 +509,26 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
                 o.dlss_preset.map_or_else(|| tr("Automatic", "Automático").to_owned(), |p| p.to_ascii_uppercase().to_string()),
             ));
             all.push(Item::Heading(tr("Quality", "Qualidade")));
-            all.push(switch(
-                Id::RayTracing,
-                tr("Ray tracing", "Ray tracing"),
-                tr("Off where the card stops answering in the game", "Desligue se a placa parar de responder no jogo"),
-                o.ray_tracing != crate::options::RayTracing::Off,
-            ));
+            // The value short enough for its control; what it trades in the hint. The minimum is
+            // less than the console's, and says so where the player chooses it.
+            let (traced, what) = match o.ray_tracing {
+                RayTracing::On => (
+                    tr("On", "Ligado"),
+                    tr("As on the console; off only where the card stops answering in the game", "Como no console; desligue só se a placa parar de responder no jogo"),
+                ),
+                RayTracing::GameMinimum => (
+                    tr("Game's minimum", "O mínimo do jogo"),
+                    tr(
+                        "Less detail than the console, to be lighter; the card still traces the rays",
+                        "Menos detalhe que o console, para pesar menos; o ray tracing da placa segue ligado",
+                    ),
+                ),
+                RayTracing::Off => (
+                    tr("Off", "Desligado"),
+                    tr("For a card that stops answering in the game; its ray-traced effects are not drawn", "Se a placa parar de responder no jogo; os efeitos de ray tracing não aparecem"),
+                ),
+            };
+            all.push(cycle(Id::RayTracing, tr("Ray tracing", "Ray tracing"), what, traced));
             all.push(cycle(
                 Id::TextureBudget,
                 tr("Texture budget", "Orçamento de texturas"),
@@ -1092,8 +1106,10 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
 /// Whether the row `id` writes the game's own settings file (`settings.ini`), which the F10 menu
 /// writes while the game runs.
 pub fn writes_title_settings(id: Id) -> bool {
-    // A preset sets the game's frame rate, textures, shadows, mirrors and render size.
-    id == Id::FrameRate || id == Id::Preset || title_values(id).is_some()
+    // A preset sets the game's frame rate, textures, shadows, mirrors and render size; ray
+    // tracing, its five ray-tracing settings going into the game's minimum and out of it. That row
+    // waits for the game's close whole, on and off too, rather than half of it.
+    id == Id::FrameRate || id == Id::Preset || id == Id::RayTracing || title_values(id).is_some()
 }
 
 /// What the driver row says.
@@ -2384,7 +2400,7 @@ mod tests {
     /// its frame rate, textures and render size there too.
     #[test]
     fn a_preset_writes_the_games_settings_as_its_rows_do() {
-        for id in [Id::Preset, Id::FrameRate, Id::UpscalerMode, Id::Upscaler] {
+        for id in [Id::Preset, Id::FrameRate, Id::UpscalerMode, Id::Upscaler, Id::RayTracing] {
             assert!(writes_title_settings(id), "{id:?}");
         }
         assert!(!writes_title_settings(Id::Console));
