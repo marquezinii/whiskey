@@ -249,6 +249,49 @@ fn title_word(value: &str) -> String {
     }
 }
 
+/// The output size the game takes where none is chosen: the console's own, 1920x1080 as a Series S
+/// and 3840x2160 as a Series X, the sizes the stock back-buffer budgets of the two are made for
+/// (the layer's `hooks.rs`). A size the game saved from an earlier run is taken in its place.
+pub fn console_output(series_s: bool) -> (u32, u32) {
+    if series_s { (1920, 1080) } else { (3840, 2160) }
+}
+
+/// The output size a start asks for: the one chosen, else the console's own.
+pub fn output_of(o: &crate::options::Options) -> (u32, u32) {
+    o.resolution
+        .as_deref()
+        .and_then(|s| s.split_once('x'))
+        .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+        .unwrap_or_else(|| console_output(o.series_s))
+}
+
+/// The render size DLSS or FSR takes for an `output` at `scale` of it: each side to the nearest
+/// line of the game's grid of 16 pixels that is not past the output's, as the layer works it out
+/// (`whiskey_gpu::dlss::render_size`; the scale as an `f32`, as it keeps it).
+pub fn render_size(output: (u32, u32), scale: f64) -> (u32, u32) {
+    const GRID: f64 = 16.0;
+    let scale = f64::from(scale as f32);
+    let side = |out: u32| {
+        let lines = (f64::from(out) * scale / GRID + 0.5).floor() as u32;
+        lines.min(out / 16).max(1) * 16
+    };
+    (side(output.0), side(output.1))
+}
+
+/// The render scale of an upscaler mode as `settings.ini` writes it (`default`: the layer's own,
+/// performance), from the layer's table.
+pub fn mode_scale(mode: &str) -> Option<f64> {
+    let s = crate::game_settings::SETTINGS.iter().find(|s| s.key == "upscaler_mode")?;
+    let mode = if mode == "default" { s.target.layer_default()? } else { mode };
+    s.choices.iter().find(|c| c.text == mode).map(|c| c.value)
+}
+
+/// What an upscaler mode gives an `output`, by height, for its row's hint: "1440p → 960p", the
+/// output and the size DLSS or FSR renders at. (The control's value is too narrow for it.)
+fn mode_sizes(mode: &str, output: (u32, u32)) -> Option<String> {
+    mode_scale(mode).map(|scale| format!("{}p \u{2192} {}p", output.1, render_size(output, scale).1))
+}
+
 /// The values a setting of the game's own goes through in the launcher, the layer's choice
 /// first: its section, key and values as `settings.ini` writes them.
 pub fn title_values(id: Id) -> Option<(&'static str, &'static str, &'static [&'static str])> {
@@ -288,8 +331,14 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
             all.push(cycle(
                 Id::Resolution,
                 tr("Output size", "Resolução de saída"),
-                tr("Smaller costs the card less; the wide ones are for ultrawide screens", "Menor pesa menos na placa; as largas são para telas ultrawide"),
-                o.resolution.clone().unwrap_or_else(|| tr("Game's own", "A do jogo").to_owned()),
+                tr(
+                    "Any console at any size; the game's own is the console's, or one it saved",
+                    "Qualquer console em qualquer tamanho; a do jogo é a do console, ou uma que ele salvou",
+                ),
+                o.resolution.clone().unwrap_or_else(|| {
+                    let (w, h) = console_output(o.series_s);
+                    format!("{} ({w}\u{d7}{h})", tr("Game's own", "A do jogo"))
+                }),
             ));
             all.push(cycle(
                 Id::Display,
@@ -324,7 +373,13 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
             all.push(cycle(
                 Id::UpscalerMode,
                 tr("Upscaler mode", "Modo do upscaler"),
-                tr("Quality is sharper, performance is faster", "Qualidade é mais nítido, desempenho é mais rápido"),
+                match mode_sizes(title(Id::UpscalerMode), output_of(o)) {
+                    Some(sizes) => format!(
+                        "{sizes}: {}",
+                        tr("the output, then the size DLSS or FSR renders at", "a saída, e o tamanho em que o DLSS ou FSR renderiza")
+                    ),
+                    None => tr("Quality is sharper, performance is faster", "Qualidade é mais nítido, desempenho é mais rápido").to_owned(),
+                },
                 title_word(title(Id::UpscalerMode)),
             ));
             all.push(cycle(
@@ -2020,6 +2075,32 @@ mod tests {
             assert!(values.len() > 2);
         }
         assert!(title_values(Id::Preset).is_none());
+    }
+
+    /// The size shown beside each upscaler mode is the one the layer renders at: its scale from
+    /// the layer's own table, on the game's grid of 16.
+    #[test]
+    fn each_upscaler_mode_shows_the_size_the_layer_renders() {
+        assert_eq!(mode_scale("default"), mode_scale("performance"), "the layer's own is performance");
+        assert_eq!(render_size((2560, 1440), mode_scale("quality").unwrap()), (1712, 960));
+        assert_eq!(render_size((1920, 1080), mode_scale("performance").unwrap()), (960, 544));
+        assert_eq!(render_size((3840, 2160), mode_scale("ultra performance").unwrap()), (1280, 720));
+        assert_eq!(render_size((3840, 2160), mode_scale("balanced").unwrap()), (2224, 1248));
+        assert_eq!(mode_scale("nonsense"), None);
+        assert_eq!(mode_sizes("quality", (2560, 1440)).as_deref(), Some("1440p \u{2192} 960p"));
+    }
+
+    /// The game's own output size is the console's, whichever the console; one chosen is taken
+    /// as it is, independent of the console.
+    #[test]
+    fn the_output_is_the_consoles_unless_one_is_chosen() {
+        let s = crate::options::Options { series_s: true, ..Default::default() };
+        assert_eq!(output_of(&s), (1920, 1080));
+        assert_eq!(output_of(&crate::options::Options::default()), (3840, 2160));
+        let s4k = crate::options::Options { resolution: Some("3840x2160".to_owned()), ..s };
+        assert_eq!(output_of(&s4k), (3840, 2160));
+        let x1440 = crate::options::Options { resolution: Some("2560x1440".to_owned()), ..Default::default() };
+        assert_eq!(output_of(&x1440), (2560, 1440));
     }
 
     /// The eased movements start still and arrive, and nothing is left moving once they have.

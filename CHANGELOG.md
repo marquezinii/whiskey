@@ -65,6 +65,10 @@ publishes that version's section as the release's notes. The format follows
   yourself turns it on as before; either way the preset shows as Light.
 - `WHISKEY_ALIAS_SHARE` and `WHISKEY_BCPACK_OLD_BC7`, set where the launcher is started, now
   reach the game too, so each can be compared on and off from the launcher.
+- *Output size* says which size *Game's own* is for the console chosen (1920×1080 as a Series
+  S, 3840×2160 as a Series X; one the game saved can take its place), and that any console takes
+  any size: a Series S can output 4K, a Series X 1440p. *Upscaler mode* says the size DLSS or FSR
+  renders at for that output (as 1440p → 960p).
 
 ## [0.1.0] - 2026-12-15
 

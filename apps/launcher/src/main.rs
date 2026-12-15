@@ -24,6 +24,12 @@ mod brand;
 mod canvas;
 mod check;
 mod find;
+/// The game's settings as the layer offers them: the same table its menu in the game (F10) and
+/// `settings.ini` are made from, read here as source so the launcher depends on none of the
+/// layer's crates, and its rows and the game's menu cannot drift apart.
+#[allow(dead_code)]
+#[path = "../../../crates/whiskey-game/src/settings.rs"]
+mod game_settings;
 mod github;
 mod intro;
 mod json;
