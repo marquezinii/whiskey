@@ -559,6 +559,55 @@ impl Pending {
     fn closed(&self, range: &(usize, usize)) -> bool {
         !self.closed.is_empty() && self.closed.contains(range)
     }
+
+    /// The parts of `range`, a new shader write, that no other range
+    /// declared holds, cut to the copy at `base` of `len` bytes, as offsets
+    /// in the copy, in order. (A closed range has no bytes in the snapshot.)
+    /// One pass over the ranges: those over either end move that end, many
+    /// of a heap's views run to its end; only those inside are kept, a
+    /// nearby one joined to one of the last few kept, and the gaps between
+    /// them are what is left. (Each range declared cut every part found so
+    /// far into new lists, under the copy's lock, at every new write.)
+    fn snapshot_parts(&self, range: (usize, usize), base: usize, len: usize) -> Vec<(usize, usize)> {
+        let mut from = range.0.max(base);
+        let mut to = range.1.min(base + len);
+        let mut parts: Vec<(usize, usize)> = Vec::new();
+        if from >= to {
+            return parts;
+        }
+        for &(a, b) in &self.list {
+            if b <= from || a >= to || (a, b) == range || self.closed(&(a, b)) {
+                continue;
+            }
+            if a <= from {
+                from = b;
+            } else if b >= to {
+                to = a;
+            } else if let Some(hit) = parts.iter_mut().rev().take(4).find(|r| a <= r.1 && b >= r.0) {
+                hit.0 = hit.0.min(a);
+                hit.1 = hit.1.max(b);
+            } else {
+                parts.push((a, b));
+            }
+            if from >= to {
+                return Vec::new();
+            }
+        }
+        // Each held part leaves at most one gap before it: its slot takes
+        // that gap, with the ends as they were moved by later ranges.
+        parts.sort_unstable();
+        parts.retain_mut(|part| {
+            let start = from;
+            let end = part.0.min(to);
+            from = from.max(part.1);
+            *part = (start - base, end - base);
+            start < end
+        });
+        if from < to {
+            parts.push((from - base, to - base));
+        }
+        parts
+    }
 }
 
 impl std::ops::Deref for Pending {
@@ -2125,29 +2174,8 @@ impl Shadow {
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
-        let mut parts = vec![self.inside(address, len)];
-        for &(a, e) in pending.iter() {
-            // (Most declared ranges lie elsewhere in the copy. A closed
-            // range has no bytes in the snapshot.)
-            if e <= address || a >= address + len || (a, e) == range || pending.closed(&(a, e)) {
-                continue;
-            }
-            let (a, e) = self.inside(a, e - a);
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
-                if e <= from || a >= to {
-                    rest.push((from, to));
-                    continue;
-                }
-                if from < a {
-                    rest.push((from, a));
-                }
-                if e < to {
-                    rest.push((e, to));
-                }
-            }
-            parts = rest;
-        }
+        let parts = pending.snapshot_parts(range, self.start as usize, self.len as usize);
+
         pending.push(range);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
@@ -4741,5 +4769,91 @@ mod element_grid_tests {
         assert_eq!(from + at, 2 * LINE_BYTES + 78176);
         assert_eq!(at % 12, 0);
         assert_eq!(from + bytes, 0x40_0000);
+    }
+}
+#[cfg(test)]
+mod snapshot_parts_tests {
+    use super::Pending;
+
+    /// The parts as they were found: each range declared cut every part.
+    fn cut_one_by_one(pending: &Pending, range: (usize, usize), base: usize, len: usize) -> Vec<(usize, usize)> {
+        let inside = |a: usize, n: usize| {
+            let from = a.clamp(base, base + len);
+            (from - base, (a + n).clamp(from, base + len) - base)
+        };
+        let mut parts = vec![inside(range.0, range.1 - range.0)];
+        for &(a, e) in pending.iter() {
+            if e <= range.0 || a >= range.1 || (a, e) == range || pending.closed(&(a, e)) {
+                continue;
+            }
+            let (a, e) = inside(a, e - a);
+            let mut rest = Vec::new();
+            for (from, to) in parts {
+                if e <= from || a >= to {
+                    rest.push((from, to));
+                    continue;
+                }
+                if from < a {
+                    rest.push((from, a));
+                }
+                if e < to {
+                    rest.push((e, to));
+                }
+            }
+            parts = rest;
+        }
+        parts.retain(|&(a, b)| a < b);
+        parts.sort_unstable();
+        parts
+    }
+
+    #[test]
+    fn the_parts_are_the_ones_cutting_one_range_at_a_time_found() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        for case in 0..20_000 {
+            let mut pending = Pending::default();
+            for _ in 0..next(24) {
+                let a = next(300);
+                let r = (a, a + 1 + next(80));
+                pending.push(r);
+                if next(6) == 0 {
+                    pending.closed.insert(r);
+                }
+            }
+            let a = next(300);
+            let range = (a, a + 1 + next(120));
+            let (base, len) = (next(100), 1 + next(300));
+            assert_eq!(
+                pending.snapshot_parts(range, base, len),
+                cut_one_by_one(&pending, range, base, len),
+                "case {case}: {range:?} in {base}+{len} with {:?}",
+                pending.list
+            );
+        }
+    }
+
+    #[test]
+    fn a_closed_range_promoted_to_a_write_keeps_its_bytes() {
+        let mut pending = Pending::default();
+        let range = (90, 180);
+        pending.push(range);
+        pending.push((115, 165));
+        pending.closed.insert((115, 165));
+        assert_eq!(pending.snapshot_parts(range, 100, 70), [(0, 70)]);
+        for prior in [(150, 160), (110, 115), (145, 150), (130, 135), (131, 134), (120, 125), (140, 142), (146, 151), (80, 113), (153, 190)] {
+            pending.push(prior);
+        }
+        assert_eq!(pending.snapshot_parts(range, 100, 70), [(15, 20), (25, 30), (35, 40), (42, 45)]);
+        pending.list.reverse();
+        assert_eq!(pending.snapshot_parts(range, 100, 70), [(15, 20), (25, 30), (35, 40), (42, 45)]);
+        assert!(pending.snapshot_parts((80, 100), 100, 70).is_empty());
+        pending.push((99, 171));
+        assert!(pending.snapshot_parts(range, 100, 70).is_empty());
     }
 }
