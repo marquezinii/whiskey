@@ -208,19 +208,56 @@ pub fn use_console_timers() {
     // Also never "efficiency mode" (EcoQoS): Windows may otherwise run the
     // process's threads at efficient clocks, or on efficiency cores, when it
     // judges it in the background, and the frame waits on all of them.
-    let keep = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION | PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        StateMask: 0,
+    let keep = |mask: u32| {
+        let keep = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: mask,
+            StateMask: 0,
+        };
+        // SAFETY: plain process settings; `keep` outlives the call.
+        unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw const keep).cast(),
+                size_of_val(&keep) as u32,
+            ) != 0
+        }
     };
-    // SAFETY: plain process settings; `keep` outlives the call.
-    unsafe {
-        SetProcessInformation(
-            GetCurrentProcess(),
-            ProcessPowerThrottling,
-            (&raw const keep).cast(),
-            size_of_val(&keep) as u32,
-        );
-        timeBeginPeriod(1);
+    keep_both(
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        keep,
+    );
+    // SAFETY: a plain process setting.
+    unsafe { timeBeginPeriod(1) };
+}
+
+/// Both opt-outs in one call, or, where it is refused (a Windows that
+/// does not know one of the flags refuses the whole mask), each on its
+/// own: else the millisecond timers were lost with the efficiency mode.
+fn keep_both(timer: u32, speed: u32, mut apply: impl FnMut(u32) -> bool) {
+    if !apply(timer | speed) {
+        apply(timer);
+        apply(speed);
+    }
+}
+
+#[cfg(test)]
+mod throttling_tests {
+    use super::keep_both;
+
+    #[test]
+    fn each_opt_out_is_tried_alone_when_both_together_are_refused() {
+        let masks = |accepts: bool| {
+            let mut calls = Vec::new();
+            keep_both(1, 2, |mask| {
+                calls.push(mask);
+                accepts
+            });
+            calls
+        };
+        assert_eq!(masks(true), [3]);
+        assert_eq!(masks(false), [3, 1, 2]);
     }
 }

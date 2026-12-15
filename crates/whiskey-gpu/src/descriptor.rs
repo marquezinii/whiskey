@@ -1285,6 +1285,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     let mut spins_left = READ_SPINS;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
+    let mut spins = 0u32;
     loop {
         let before = stripe.load(Ordering::Acquire);
         if before.is_multiple_of(STRIPE_DONE) {
@@ -1303,18 +1304,28 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         {
             again = true;
         }
-        // A writer preempted mid-record needs a free processor to finish,
-        // and readers of a higher priority (`WHISKEY_RECORD_PRIORITY`)
-        // spinning on every one could keep it from getting one: past the
-        // spins, they sleep between reads.
+        // A write takes a few cache misses; one that outlasts a few tries is
+        // of a writer the system took off its core, which needs a free
+        // processor to finish: a reader yields its turn now and then, and
+        // past the spins (readers of a higher priority,
+        // `WHISKEY_RECORD_PRIORITY`, could hold every processor) it sleeps
+        // between reads.
+        spins = spins.wrapping_add(1);
         if spins_left > 0 {
             spins_left -= 1;
-            std::hint::spin_loop();
+            if spins.is_multiple_of(READ_RECORD_YIELD) {
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
         } else {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 }
+
+/// Tries of [`read_record`] between two yields of its thread.
+const READ_RECORD_YIELD: u32 = 64;
 
 /// The first `N` words at `handle`: at a 16-byte boundary (a slot of the
 /// title's heaps) by 16-byte loads, each one access.
