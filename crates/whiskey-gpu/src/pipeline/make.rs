@@ -151,6 +151,32 @@ impl Pending {
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
     fn make(&self) {
+        self.catch_make(|| self.make_inner());
+    }
+
+    /// Runs `make` (this pipeline's making), and if it panics publishes the
+    /// pipeline as one that cannot be made and wakes those waiting for it.
+    /// Unwound past here, the panic ended the worker (one fewer for the rest
+    /// of the run) or the title's thread that made it, and left the pipeline
+    /// unpublished: its waiters slept until their budget ran out at every
+    /// draw, and the count of the queued ([`WAITING`]) never came down. The
+    /// caller counts the pipeline after this returns, as after a making.
+    fn catch_make(&self, make: impl FnOnce()) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).is_ok() {
+            return;
+        }
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        // (Made before the panic: what it holds stays.)
+        let unavailable = match self.made.get() {
+            Some(made) => made.is_none(),
+            None => self.made.set(None).is_ok(),
+        };
+        done.notify_all();
+        tracing::error!(pipeline = %self.key, unavailable, "pipeline: making panicked");
+    }
+
+    fn make_inner(&self) {
         if self.made.get().is_some() {
             return;
         }
@@ -1680,7 +1706,18 @@ fn say_drained() {
 
 #[cfg(test)]
 mod tests {
-    use super::{HISTORY, hold_for_needed, in_play};
+    use super::{HISTORY, Pending, hold_for_needed, in_play};
+
+    #[test]
+    fn a_making_that_panics_publishes_the_pipeline_as_not_made() {
+        let p = Pending::new(Vec::new(), None);
+        p.catch_make(|| panic!("a making that panics"));
+        assert!(matches!(p.made.get(), Some(None)));
+        // A making that went on: nothing changes.
+        let q = Pending::new(Vec::new(), None);
+        q.catch_make(|| {});
+        assert!(q.made.get().is_none());
+    }
 
     #[test]
     fn a_first_start_holds_for_every_pipeline() {

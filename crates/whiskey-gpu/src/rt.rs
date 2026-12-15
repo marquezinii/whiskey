@@ -979,6 +979,35 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) -> Option<Struct
     old
 }
 
+/// Lets go of `old`, what [`put`] gave back for a build or copy recorded on `l`, with the map's
+/// lock let go: a top level is kept, with what it holds (its bottom levels, its bytes' span, its
+/// copies' ranges), until `l`'s submission and every submission started before it have finished
+/// ([`keep_until_run`]); anything else goes now, as before.
+///
+/// A list that binds the top level after this record keeps what the new one holds; submitted
+/// before `l`, it still traces the bytes of before, whose instances name the bottom levels of
+/// before. Let go at the record, those could lose their memory under that list (a slab range
+/// another structure's, a chunk unmapped): a page fault on the card, and the device removed.
+fn let_go_after(l: &HostList, old: Option<Structure>) {
+    match old {
+        Some(old) if old.top => keep_until_run(l, old),
+        old => drop(old),
+    }
+}
+
+/// Keeps `kept` until `l`'s submission and every submission started before it have finished:
+/// taken by `l`'s host step at its submission (after the submission's number is counted as
+/// started) and retired there ([`crate::host::retire`]). A list reset without being submitted
+/// lets go of it with its steps.
+fn keep_until_run<T: Send + 'static>(l: &HostList, kept: T) {
+    let kept = Mutex::new(Some(kept));
+    l.defer_host(move || {
+        if let Some(kept) = kept.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            crate::host::retire(kept);
+        }
+    });
+}
+
 /// Takes the structure mapped at `at` out.
 fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     let old = m.remove(&at);
@@ -1007,8 +1036,42 @@ unsafe impl Sync for Live {}
 /// [`Live`]s made, for the report.
 static TABLES: AtomicU64 = AtomicU64::new(0);
 
-/// The last [`Live`] made and the count of [`BOTTOMS`] it was made at.
+/// The last [`Live`] made and the count of [`BOTTOMS`] it was made at. One of an older count
+/// is let go of when a newer one is made ([`live`]), or by the sweep ([`trim_live_tables`]).
 static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
+
+/// [`Live`]s taken out of [`LIVE`] by [`trim_live_tables`], for the report.
+static TABLES_TRIMMED: AtomicU64 = AtomicU64::new(0);
+
+/// The kept table of `cache`, if it was already out of date at the sweep before this one
+/// (`previous`, which takes `current`, the count of [`BOTTOMS`] now): taken out, for the caller
+/// to let go of with no lock held. A table made since the last change of bottom levels, or one
+/// out of date for less than a sweep, stays: a top-level build soon after uses it. A cache that
+/// is busy (a table being made) is left alone.
+fn take_stale<T>(cache: &Mutex<Option<(u64, Arc<T>)>>, current: u64, previous: &AtomicU64) -> Option<Arc<T>> {
+    let cutoff = previous.swap(current, Ordering::Relaxed).min(current);
+    let mut kept = cache.try_lock().ok()?;
+    if kept.as_ref().is_none_or(|(at, _)| *at >= cutoff) {
+        return None;
+    }
+    kept.take().map(|(_, table)| table)
+}
+
+/// Once a sweep (`crate::host`, once a second): the table of bottom levels a change of bottom
+/// levels left out of date, where no top level has been built since. It holds every bottom
+/// level's buffer, slab range, span and positions' copy that was alive when it was made, and
+/// without a top-level build nothing replaces it: a world left can keep the memory of its
+/// structures for as long as no structure is built. The top levels and lists that use it hold
+/// it themselves; it is let go of once the submissions running now have finished.
+///
+/// Ported from vodka (skuza-oss/vodka, GPL-3.0), pull request 2892.
+pub(crate) fn trim_live_tables() {
+    static PREVIOUS: AtomicU64 = AtomicU64::new(0);
+    if let Some(old) = take_stale(&LIVE, BOTTOMS.load(Ordering::Relaxed), &PREVIOUS) {
+        TABLES_TRIMMED.fetch_add(1, Ordering::Relaxed);
+        crate::host::retire(old);
+    }
+}
 
 /// The bottom levels alive now ([`Live`]): the one made last while no bottom level changed
 /// since, else made here (the map is locked for the reading of its entries only).
@@ -1749,27 +1812,31 @@ fn shown_built(
     span: &Option<Arc<Span>>,
     holds: &Option<Arc<Holds>>,
 ) {
-    {
+    let before = {
         let mut s = heap_slots();
-        if let Some(s) = s.as_mut()
-            && s.built.get(&dest).is_some_and(|b| b.gpu == gpu)
-        {
-            // Built in place: the slots show this buffer already, and keep what it holds now
-            // (the bottom levels of before go once the submissions running now have finished;
-            // a list that binds the slots keeps them too, `heap_structures`).
+        s.as_mut().filter(|s| s.built.get(&dest).is_some_and(|b| b.gpu == gpu)).map(|s| {
+            // Built in place: the slots show this buffer already, and keep what it holds now.
+            // What they held before stays until this build has run (`keep_until_run`): a list
+            // that binds the slots from now on keeps only the new bottom levels
+            // (`heap_structures`), and may run before the build.
             let shown = s.built.get_mut(&dest).into_iter().chain(
                 s.by_handle.values_mut().filter(|(t, _)| *t == dest).filter_map(|(_, now)| now.as_mut()),
             );
-            for now in shown.filter(|n| n.gpu == gpu) {
-                if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
-                    crate::host::retire(old);
-                }
-                if let Some(old) = std::mem::replace(&mut now.span, span.clone()) {
-                    crate::host::retire(old);
-                }
-            }
-            return;
+            shown
+                .filter(|n| n.gpu == gpu)
+                .map(|now| {
+                    let held = std::mem::replace(&mut now.holds, holds.clone());
+                    (held, std::mem::replace(&mut now.span, span.clone()))
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    if let Some(before) = before {
+        // (with the slots' lock let go: the list's own is taken here)
+        if !before.is_empty() {
+            keep_until_run(l, before);
         }
+        return;
     }
     let shown = Shown { resource: resource.clone(), gpu, span: span.clone(), holds: holds.clone() };
     l.defer_host(move || {
@@ -2364,7 +2431,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             },
         );
         drop(m_guard);
-        drop(old);
+        let_go_after(l, old);
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if top {
@@ -3312,7 +3379,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 },
             );
             drop(m_guard);
-            drop(old);
+            let_go_after(l, old);
             descs.push((
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: gpu,
@@ -4919,7 +4986,8 @@ pub(crate) fn report(frames: f64) {
     let lp = |k: usize| format!("{:.1} ({})", leaves[k] as f64 / frames, all[k]);
     tracing::debug!(
         "  host ray tracing (tier {}.{}), per frame: builds {:.2}, updates {:.2}, top-level builds \
-         {:.2} (the table of the bottom levels made again {:.2} times), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2}, quantised \
+         {:.2} (the table of the bottom levels made again {:.2} times; {} out of date let go of by the sweep \
+         since the last line), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2}, quantised \
          (format 16) geometries decoded {:.2} with {:.0} vertices; updates without a structure (full builds) {:.2}, \
          copies without a source {:.2}; refused: {}; instances naming no host structure {:.1}; structures alive \
          {alive} ({tops} top levels), {:.1} MB; the layer's scratch (rehydrates) at most {:.1} MB a call; frees {:.2} of a structure, {:.2} \
@@ -4933,6 +5001,7 @@ pub(crate) fn report(frames: f64) {
         per(C_UPDATES),
         per(C_TOPS),
         TABLES.swap(0, Ordering::Relaxed) as f64 / frames,
+        TABLES_TRIMMED.swap(0, Ordering::Relaxed),
         per(C_REHYDRATES),
         per(C_COPIES),
         per(C_IN_PLACE),
@@ -5198,6 +5267,52 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod live_table_tests {
+    use super::take_stale;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_table_goes_only_once_it_was_out_of_date_at_the_sweep_before() {
+        let cache = Mutex::new(None);
+        let previous = AtomicU64::new(0);
+        let table = Arc::new(7u32);
+        let held = Arc::downgrade(&table);
+        *cache.lock().unwrap() = Some((5, table));
+        // Made at the count there is: it stays, however many sweeps pass.
+        assert!(take_stale(&cache, 5, &previous).is_none());
+        assert!(take_stale(&cache, 5, &previous).is_none());
+        // The bottom levels change: at the first sweep after, it stays (a build may follow).
+        assert!(take_stale(&cache, 6, &previous).is_none());
+        // Out of date at the sweep before as well: taken out, and nothing else holds it.
+        let old = take_stale(&cache, 6, &previous).expect("stale");
+        assert!(cache.lock().unwrap().is_none());
+        drop(old);
+        assert!(held.upgrade().is_none());
+        assert!(take_stale(&cache, 7, &previous).is_none(), "nothing left to take");
+    }
+
+    #[test]
+    fn a_table_made_between_sweeps_stays_and_a_busy_cache_is_left_alone() {
+        let cache = Mutex::new(Some((5, Arc::new(50u32))));
+        let previous = AtomicU64::new(0);
+        assert!(take_stale(&cache, 6, &previous).is_none());
+        // A top-level build makes the table again at the new count.
+        *cache.lock().unwrap() = Some((6, Arc::new(60)));
+        assert!(take_stale(&cache, 6, &previous).is_none());
+        assert_eq!(cache.lock().unwrap().as_ref().map(|(at, t)| (*at, **t)), Some((6, 60)));
+        // A list that recorded with the table keeps it after the cache lets go of it.
+        let recording = cache.lock().unwrap().as_ref().map(|(_, t)| t.clone()).unwrap();
+        assert!(take_stale(&cache, 7, &previous).is_none());
+        let busy = cache.lock().unwrap();
+        assert!(take_stale(&cache, 7, &previous).is_none(), "a cache in use is skipped");
+        drop(busy);
+        assert!(take_stale(&cache, 7, &previous).is_some());
+        assert_eq!(*recording, 60);
     }
 }
 

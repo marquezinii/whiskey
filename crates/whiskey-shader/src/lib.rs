@@ -37,6 +37,46 @@ pub enum ShaderError {
     Unsupported { offset: usize, what: &'static str },
 }
 
+/// Runs `f` with this thread's `flag` at `value`, and puts back what it held after, also
+/// when `f` unwinds: the layer takes a panic in a translation as a translation that failed
+/// (`whiskey-gpu` `pipeline`), and the thread goes on to translate other programs, which must
+/// not find a switch of the one that panicked still set.
+pub(crate) fn with_flag<T: Copy + 'static, R>(
+    flag: &'static std::thread::LocalKey<std::cell::Cell<T>>,
+    value: T,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Back<T: Copy + 'static>(&'static std::thread::LocalKey<std::cell::Cell<T>>, T);
+    impl<T: Copy + 'static> Drop for Back<T> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    let _back = Back(flag, flag.replace(value));
+    f()
+}
+
+#[cfg(test)]
+mod flag_tests {
+    std::thread_local! {
+        static FLAG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn a_switch_set_for_a_translation_is_put_back_when_it_panics() {
+        let caught = std::panic::catch_unwind(|| {
+            super::with_flag(&FLAG, true, || {
+                assert!(FLAG.get());
+                panic!("a translation that panics");
+            })
+        });
+        assert!(caught.is_err());
+        assert!(!FLAG.get());
+        assert!(super::with_flag(&FLAG, true, || FLAG.get()));
+        assert!(!FLAG.get());
+    }
+}
+
 /// The translator's own sources, by which translations kept on disk tell
 /// whether this translator made them (`whiskey-gpu` `shader_cache`): a
 /// rebuild that changed no file here keeps them (the fork whiskey-amd,

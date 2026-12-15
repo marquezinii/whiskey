@@ -165,9 +165,27 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
     ASKED.store(budget.unwrap_or(0), Relaxed);
 }
 
+/// A category budget under this stays the title's own when the pool's is lowered
+/// ([`lowered_category`]).
+const SMALL_CATEGORY: u64 = 64 << 20;
+
+/// The budget of a category whose title's own is `own_category`, with the pool's lowered from
+/// `own` to `asked`: in the same ratio, a multiple of 64 KiB, but a small one (under
+/// [`SMALL_CATEGORY`]) stays the title's. The small categories are a few MB each and save
+/// little lowered; what they hold is not known, and the title may not take a refusal there: a
+/// sibling project (clancy-larp) saw the title fault in its script interpreter, reading a page
+/// of a running script that was not there, on 8 GB cards after many streamed loads were
+/// refused with every category lowered.
+fn lowered_category(own_category: u64, asked: u64, own: u64) -> u64 {
+    if own_category < SMALL_CATEGORY || own == 0 {
+        return own_category;
+    }
+    ((u128::from(own_category) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF
+}
+
 /// The budget the launch asked for (`whiskey run --stream-budget`) takes
 /// the place of the title's, with the category budgets lowered in its
-/// ratio.
+/// ratio (the small ones keep the title's, [`lowered_category`]).
 ///
 /// The title's budgets are constants its graphics init sets by the console
 /// it sees (`xmem_set_stream_budgets`: the pool's and one for each
@@ -210,7 +228,7 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+            c[1] = lowered_category(c[0], asked, own);
             at.write_volatile(c[1]);
         }
     }
@@ -1065,6 +1083,27 @@ pub(crate) fn line(frames: f64) {
         mb(crate::mips::given_up_bytes()),
         BREACHES.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod category_tests {
+    use super::{SMALL_CATEGORY, lowered_category};
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn a_small_category_keeps_the_titles_budget_and_a_large_one_follows_the_pool() {
+        // A pool of 4000 MB lowered to 2000: a large category halves, on 64 KiB.
+        assert_eq!(lowered_category(1000 * MB, 2000 * MB, 4000 * MB), 500 * MB);
+        assert_eq!(lowered_category(SMALL_CATEGORY, 2000 * MB, 4000 * MB), SMALL_CATEGORY / 2);
+        assert_eq!(lowered_category(300 * MB + 12345, 1000 * MB, 3000 * MB) & 0xFFFF, 0);
+        // The small ones stay as they are.
+        for small in [0, 1, 20 * MB, SMALL_CATEGORY - 1] {
+            assert_eq!(lowered_category(small, 2000 * MB, 4000 * MB), small);
+        }
+        // With no pool budget of the title's there is no ratio: the category stays.
+        assert_eq!(lowered_category(500 * MB, 2000 * MB, 0), 500 * MB);
+    }
 }
 
 #[cfg(test)]

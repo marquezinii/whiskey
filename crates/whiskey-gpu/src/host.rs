@@ -923,6 +923,14 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
+    crate::rt::trim_live_tables();
+    crate::heaps::retire_idle();
+    if crate::staging::trim_on() {
+        let finished = finished();
+        crate::shadow::trim_uploads(finished, now);
+        crate::heapfeed::trim_uploads(finished, now);
+    }
+    crate::emptywork::report(now);
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -2669,14 +2677,13 @@ fn record_twin_copy(
         unsafe {
             if whole {
                 list.CopyResource(to, from);
-            } else if sub[1] == 0 {
-                list.CopyTextureRegion(&subresource(to, sub[0]), 0, 0, 0, &subresource(from, sub[0]), None);
             } else {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
-                        let index = mip + slice * mips;
-                        list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &subresource(from, index), None);
-                    }
+                // The depth plane's subresources (the twin has that plane
+                // alone), none outside the texture: the host takes a copy
+                // of a subresource past it as an invalid call.
+                let plane = [sub[0], sub[1], sub[2], sub[3], 0, 1];
+                for index in crate::resource::subresources_named(plane, [mips, slices, 1]) {
+                    list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &subresource(from, index), None);
                 }
             }
         }
@@ -4632,8 +4639,9 @@ enum Late {
     /// bytes, and the value of the flight's host queue fence from which the
     /// card has run everything before the write ([`Sent`]'s `writes`).
     Write(usize, crate::queue::Written, usize, u64),
-    /// A fence (its address) signalled behind the flights before it.
-    Signal(usize, u64),
+    /// A fence signalled behind the flights before it, held by a reference
+    /// of ours until it is set: the title may release it meanwhile.
+    Signal(crate::fence::FenceRef, u64),
 }
 
 struct Line {
@@ -5703,7 +5711,7 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
-pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
+pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
     if !late() {
         return false;
     }
@@ -5711,7 +5719,7 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     if line.line.is_empty() && !line.settling {
         return false;
     }
-    line.line.push(Late::Signal(fence, value));
+    line.line.push(Late::Signal(crate::fence::FenceRef::retain(fence), value));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -8583,7 +8591,7 @@ impl Host {
                     landed.push((flight.lists, flight.order));
                 }
                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
-                Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                Late::Signal(fence, value) => crate::fence::set(fence.this(), value),
             }
         }
         if last > 0 {
@@ -13678,6 +13686,8 @@ impl Host {
                 let called = std::time::Instant::now();
                 let (interval, flags) = present_params();
                 leave_dxgi_fullscreen(&p.swap_chain);
+                // After the frame's Streamline tags (`crate::dlssfg`).
+                crate::reflex::present_start();
                 presented(p.swap_chain.Present(interval, flags));
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
@@ -13833,6 +13843,13 @@ fn title_window() -> Option<HWND> {
 
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether `hwnd` is the window the picture is shown in: a WM_CLOSE sent to
+/// it straight ends the title as a user's close does (`whiskey-hle`'s
+/// `lifecycle`); the title's other windows keep their own.
+pub fn is_presentation_window(hwnd: usize) -> bool {
+    hwnd != 0 && SHOWN_IN.load(Ordering::Acquire) == hwnd
+}
 
 /// Set by the picture's window when it is activated or sized ([`alt_enter`]):
 /// the presenter then asks whether DXGI put the swap chain in its own full

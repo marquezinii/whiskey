@@ -422,6 +422,61 @@ pub(crate) fn twin_resource<'a>(
     twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
 }
 
+/// The subresources, by index, that a barrier's range `sub` names in a
+/// texture of `shape` (mips, slices, planes), none outside it. The range is
+/// `[first mip, mips, first slice, slices, first plane, planes]`, a count of
+/// `u32::MAX` being all that remain past the first; a mip count of 0 names
+/// one subresource, `sub[0]`, by its index (`u32::MAX`: every one). The
+/// ends are summed saturating: added plainly, all that remain past a first
+/// mip or slice above 0 wrapped, and the range named nothing or the wrong
+/// subresources.
+///
+/// An iterator, not a list: barriers are recorded on the hot path, and a
+/// list made for each one was an allocation per barrier.
+pub(crate) fn subresources_named(sub: [u32; 6], shape: [u32; 3]) -> impl Iterator<Item = u32> {
+    let [mips, slices, planes] = shape;
+    let count = mips.checked_mul(slices).and_then(|n| n.checked_mul(planes));
+    let end = |first: u32, n: u32, most: u32| first.saturating_add(n).min(most);
+    // One index (or every one) by itself, or a box of mips, slices and planes.
+    let (single, boxed) = match count {
+        None => (0..0, None),
+        Some(count) if sub[1] == 0 => match sub[0] {
+            u32::MAX => (0..count, None),
+            index if index < count => (index..index + 1, None),
+            _ => (0..0, None),
+        },
+        Some(_) => (
+            0..0,
+            Some((sub[4]..end(sub[4], sub[5], planes), sub[2]..end(sub[2], sub[3], slices), sub[0]..end(sub[0], sub[1], mips))),
+        ),
+    };
+    let boxed = boxed.into_iter().flat_map(move |(planes_in, slices_in, mips_in)| {
+        planes_in.flat_map(move |plane| {
+            let mips_in = mips_in.clone();
+            slices_in.clone().flat_map(move |slice| mips_in.clone().map(move |mip| mip + slice * mips + plane * mips * slices))
+        })
+    });
+    single.chain(boxed)
+}
+
+#[cfg(test)]
+#[test]
+fn a_barrier_range_names_only_subresources_of_its_texture() {
+    // 4 mips, 3 slices, 1 plane.
+    let shape = [4, 3, 1];
+    assert_eq!(subresources_named([1, 2, 1, 2, 0, 1], shape).collect::<Vec<_>>(), [5, 6, 9, 10]);
+    // All that remain past a first mip or slice above 0.
+    assert_eq!(subresources_named([1, u32::MAX, 0, 1, 0, 1], shape).collect::<Vec<_>>(), [1, 2, 3]);
+    assert_eq!(subresources_named([0, 1, 1, u32::MAX, 0, 1], shape).collect::<Vec<_>>(), [4, 8]);
+    assert_eq!(subresources_named([3, u32::MAX, 2, u32::MAX, 0, u32::MAX], shape).collect::<Vec<_>>(), [11]);
+    // One by its index, inside the texture or not, and every one.
+    assert_eq!(subresources_named([11, 0, 0, 0, 0, 0], shape).collect::<Vec<_>>(), [11]);
+    assert!(subresources_named([12, 0, 0, 0, 0, 0], shape).collect::<Vec<_>>().is_empty());
+    assert_eq!(subresources_named([u32::MAX, 0, 0, 0, 0, 0], shape).collect::<Vec<_>>().len(), 12);
+    // A second plane's subresources follow the first's.
+    assert_eq!(subresources_named([0, 1, 0, 1, 1, 1], [2, 2, 2]).collect::<Vec<_>>(), [4]);
+}
+
 /// The texture of the twin of the depth plane of `this`, a depth texture
 /// with a stencil plane, for the unordered access views of that plane.
 pub(crate) fn twin_plane_resource<'a>(
@@ -1937,23 +1992,19 @@ impl HostTexture {
             layouts.each.clear();
             return;
         }
+        let mut named = subresources_named(sub, self.shape).peekable();
+        if named.peek().is_none() {
+            return;
+        }
         if layouts.each.is_empty() {
             if layouts.all == layout {
                 return;
             }
             layouts.each = vec![layouts.all; (mips * slices * planes) as usize];
         }
-        if sub[1] == 0 {
-            if let Some(l) = layouts.each.get_mut(sub[0] as usize) {
+        for index in named {
+            if let Some(l) = layouts.each.get_mut(index as usize) {
                 *l = layout;
-            }
-        } else {
-            for plane in sub[4]..(sub[4] + sub[5]).min(planes) {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
-                        layouts.each[(mip + slice * mips + plane * mips * slices) as usize] = layout;
-                    }
-                }
             }
         }
         if layouts.each.iter().all(|&l| l == layout) {
