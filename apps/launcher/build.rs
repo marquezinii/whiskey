@@ -12,6 +12,8 @@ const ICON: u16 = 1;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=res/whiskey.ico");
+    println!("cargo:rerun-if-changed=res/mark.a8");
+    println!("cargo:rerun-if-changed=res/wordmark.a8");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         return;
     }

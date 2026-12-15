@@ -5,7 +5,7 @@
 
 use crate::find::GAME_EXE;
 use crate::libraries::{SETS, missing};
-use crate::options::{Options, game_frame_rate};
+use crate::options::{MipBias, Options, Priority, game_frame_rate};
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::windows::process::CommandExt;
@@ -14,6 +14,8 @@ use std::process::{Child, Command, Stdio};
 
 /// No console window for the layer (`CREATE_NO_WINDOW`).
 const NO_WINDOW: u32 = 0x0800_0000;
+/// The game above this PC's other programs (`HIGH_PRIORITY_CLASS`).
+const HIGH_PRIORITY: u32 = 0x0000_0080;
 
 /// Where the launcher's files are: beside it, the layer's program and its files in `bin\` (a
 /// package), or the layer beside it (a build tree).
@@ -87,7 +89,37 @@ pub fn args(o: &Options, exe: &Path, vram_mb: Option<u64>, frame_generation: boo
         // The game's own: its intro video skipped.
         args.push("-skipToIIS".into());
     }
+    args.extend(words(&o.extra_args).into_iter().map(OsString::from));
     args
+}
+
+/// The arguments in `text`: its words, a part in double quotes one argument with its spaces.
+pub fn words(text: &str) -> Vec<String> {
+    let mut all = Vec::new();
+    let mut word = String::new();
+    let (mut quoted, mut any) = (false, false);
+    for c in text.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                any = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if any {
+                    all.push(std::mem::take(&mut word));
+                    any = false;
+                }
+            }
+            c => {
+                word.push(c);
+                any = true;
+            }
+        }
+    }
+    if any {
+        all.push(word);
+    }
+    all
 }
 
 /// The layer's switches: its folders, the frame-rate cap (the game's step, and the layer's clock's
@@ -135,6 +167,24 @@ pub fn env(l: &Layout, o: &Options, amd: bool) -> Vec<(&'static str, OsString)> 
     if o.shader_wait_needed {
         env.push(("WHISKEY_SHADER_WAIT", "needed".into()));
     }
+    if o.vsync {
+        env.push(("WHISKEY_VSYNC", "1".into()));
+    }
+    match o.mip_bias {
+        MipBias::Off => {}
+        MipBias::Soft => env.push(("WHISKEY_MIP_BIAS", "auto-soft".into())),
+        MipBias::Auto => env.push(("WHISKEY_MIP_BIAS", "auto".into())),
+    }
+    if o.anisotropy > 0 {
+        env.push(("WHISKEY_ANISO", o.anisotropy.to_string().into()));
+    }
+    if let Some(preset) = o.dlss_preset {
+        env.push(("WHISKEY_DLSS_PRESET", preset.to_ascii_uppercase().to_string().into()));
+    }
+    if o.performance_panel {
+        env.push(("WHISKEY_PERF_OVERLAY", "1".into()));
+    }
+    env.extend(crate::pad::env(o));
     env
 }
 
@@ -216,7 +266,7 @@ pub fn start(l: &Layout, o: &Options, vram_mb: Option<u64>, amd: bool) -> Result
     play.envs(env(l, o, amd))
         .current_dir(&l.here)
         .args(args(o, &exe, vram_mb, frame_generation))
-        .creation_flags(NO_WINDOW)
+        .creation_flags(NO_WINDOW | if o.priority == Priority::High { HIGH_PRIORITY } else { 0 })
         .stdin(Stdio::null())
         .stdout(log)
         .stderr(err)
@@ -339,6 +389,42 @@ mod tests {
         let env: Vec<(&str, String)> = super::env(&l, &fifty, false).into_iter().map(|(k, v)| (k, v.to_string_lossy().into_owned())).collect();
         let get = |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
         assert_eq!((get("WHISKEY_FRAME_RATE"), get("WHISKEY_FRAME_CAP")), (Some("60"), Some("50")));
+    }
+
+    #[test]
+    fn the_games_own_arguments_follow_the_launchers() {
+        assert_eq!(words("  -a  \"b c\" d\"e f\"  "), ["-a", "b c", "de f"]);
+        assert_eq!(words(""), Vec::<String>::new());
+        assert_eq!(words("\"\""), [""]);
+        let exe = PathBuf::from("D:\\title").join(GAME_EXE);
+        let o = Options { extra_args: "-benchmark \"two words\"".to_owned(), ..Options::default() };
+        let args = strings(args(&o, &exe, None, false));
+        assert_eq!(args[args.len() - 3..], ["-skipToIIS", "-benchmark", "two words"]);
+    }
+
+    #[test]
+    fn the_picture_switches_are_passed_only_when_set() {
+        let l = layout();
+        let names = |o: &Options| env(&l, o, false).into_iter().map(|(k, v)| (k, v.to_string_lossy().into_owned())).collect::<Vec<_>>();
+        let plain = names(&Options::default());
+        for off in ["WHISKEY_VSYNC", "WHISKEY_MIP_BIAS", "WHISKEY_ANISO", "WHISKEY_DLSS_PRESET", "WHISKEY_PERF_OVERLAY"] {
+            assert!(!plain.iter().any(|(k, _)| *k == off), "{off} is not set by default");
+        }
+        let o = Options {
+            vsync: true,
+            mip_bias: MipBias::Soft,
+            anisotropy: 16,
+            dlss_preset: Some('k'),
+            performance_panel: true,
+            ..Options::default()
+        };
+        let set = names(&o);
+        let get = |k: &str| set.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("WHISKEY_VSYNC"), Some("1"));
+        assert_eq!(get("WHISKEY_MIP_BIAS"), Some("auto-soft"));
+        assert_eq!(get("WHISKEY_ANISO"), Some("16"));
+        assert_eq!(get("WHISKEY_DLSS_PRESET"), Some("K"));
+        assert_eq!(get("WHISKEY_PERF_OVERLAY"), Some("1"));
     }
 
     #[test]
