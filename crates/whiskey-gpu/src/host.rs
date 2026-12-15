@@ -925,6 +925,11 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::rt::trim_live_tables();
     crate::heaps::retire_idle();
+    if crate::staging::trim_on() {
+        let finished = finished();
+        crate::shadow::trim_uploads(finished, now);
+        crate::heapfeed::trim_uploads(finished, now);
+    }
 }
 
 /// The number of the last submission finished (waited for, or landed).
