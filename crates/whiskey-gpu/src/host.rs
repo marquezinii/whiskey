@@ -924,6 +924,7 @@ fn sweep() {
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
     crate::rt::trim_live_tables();
+    crate::heaps::retire_idle();
 }
 
 /// The number of the last submission finished (waited for, or landed).
