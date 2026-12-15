@@ -12225,8 +12225,28 @@ impl<'a> Lower<'a> {
                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     self.as_int(f)
                 } else if f16 {
-                    let f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    let mut f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    // The VOP3 form's output modifiers, as every other 16-bit result takes
+                    // them (`valu16_op`): omod, then clamp, before the one rounding to 16
+                    // bits. op_sel bit 3 writes the high half and keeps the low one.
+                    let (omod, clamp, high) = match &inst.fields {
+                        Fields::Valu(v) => (v.omod, v.clamp, v.opsel >> 3 & 1 != 0),
+                        _ => (0, false, false),
+                    };
+                    if omod != 0 {
+                        let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(omod)];
+                        let k = self.s.m.f32(factor.to_bits());
+                        f = self.s.m.bin(c, Bin::Mul, f, k);
+                    }
+                    if clamp {
+                        f = self.unary(7, f);
+                    }
                     let lo = to_f16(self, f);
+                    if high {
+                        // A pixel interpolates in every lane; guards only hide inactive ones.
+                        return self.write_half(inst, lo, None);
+                    }
+                    // (the low half: written below, as it always was)
                     self.low_half(inst, reg, lo)
                 } else if matches!(eval, Eval::Mode(1)) {
                     // The whole dword of a flat input: both halves.
@@ -14850,5 +14870,256 @@ mod rcp_tests {
         let a = 1.5 * 2.0f32.powi(125);
         let r = rounded(a) + 1;
         assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}, one off");
+    }
+}
+
+/// Translations of small hand-assembled programs, read back from the emitted bitcode. The
+/// encoders and the bitcode reader follow clancy-larp's lowering tests (ka1qux/clancy-larp,
+/// 9558442, GPL-3.0); the programs are written here, none comes from a title.
+#[cfg(test)]
+mod translation_tests {
+    use crate::emit::validator::Validator;
+    use crate::native::{HwStage, NativeProgram, StageIo};
+    use crate::{io, ir, resource, structure};
+
+    pub(crate) const S_ENDPGM: u32 = 0xBF81_0000;
+
+    /// VOP1 `op` of `vdst` from `src0` (256 + n for `v<n>`).
+    pub(crate) const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    /// VOP3 `op` of `vdst` from three sources (256 + n for `v<n>`).
+    pub(crate) const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+        [
+            0x35 << 26 | (op as u32 & 0x3FF) << 16 | vdst as u32,
+            (src2 as u32 & 0x1FF) << 18 | (src1 as u32 & 0x1FF) << 9 | (src0 as u32 & 0x1FF),
+        ]
+    }
+
+    /// Calls `record` with the enclosing block's id, the code and the operands of every
+    /// record of the bitcode in a DXIL container the emitter made (unabbreviated records).
+    pub(crate) fn dxil_records(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64])) {
+        let start = dxil.windows(4).position(|w| w == b"BC\xc0\xde").expect("bitcode in the DXIL part");
+        let bc = &dxil[start + 4..];
+        struct Bits<'a> {
+            data: &'a [u8],
+            pos: usize,
+        }
+        impl Bits<'_> {
+            fn read(&mut self, n: usize) -> u64 {
+                let mut v = 0u64;
+                for i in 0..n {
+                    let bit = (self.data[self.pos / 8] >> (self.pos % 8)) & 1;
+                    v |= u64::from(bit) << i;
+                    self.pos += 1;
+                }
+                v
+            }
+            fn vbr(&mut self, width: usize) -> u64 {
+                let mask = (1u64 << (width - 1)) - 1;
+                let (mut v, mut shift) = (0u64, 0);
+                loop {
+                    let chunk = self.read(width);
+                    v |= (chunk & mask) << shift;
+                    if chunk >> (width - 1) == 0 {
+                        return v;
+                    }
+                    shift += width - 1;
+                }
+            }
+            fn align32(&mut self) {
+                self.pos = self.pos.next_multiple_of(32);
+            }
+        }
+        let mut b = Bits { data: bc, pos: 0 };
+        let mut stack: Vec<(u64, usize)> = Vec::new();
+        while b.pos + 2 <= bc.len() * 8 {
+            let width = stack.last().map_or(2, |s| s.1);
+            match b.read(width) {
+                0 => {
+                    b.align32();
+                    if stack.pop().is_none() {
+                        break;
+                    }
+                }
+                1 => {
+                    let id = b.vbr(8);
+                    let width = b.vbr(4) as usize;
+                    b.align32();
+                    let _words = b.read(32);
+                    stack.push((id, width));
+                }
+                3 => {
+                    let code = b.vbr(6);
+                    let n = b.vbr(6) as usize;
+                    let ops: Vec<u64> = (0..n).map(|_| b.vbr(6)).collect();
+                    record(stack.last().map(|s| s.0), code, &ops);
+                }
+                _ => break,
+            }
+        }
+    }
+
+    /// The names of the module's values and named types (the `dx.op` functions among them).
+    pub(crate) fn dxil_names(dxil: &[u8]) -> Vec<String> {
+        let mut names = Vec::new();
+        dxil_records(dxil, |blk, code, ops| {
+            if blk == Some(14) && code == 1 && ops.len() > 1 {
+                names.push(ops[1..].iter().map(|&c| c as u8 as char).collect());
+            } else if blk == Some(17) && code == 19 && !ops.is_empty() {
+                names.push(ops.iter().map(|&c| c as u8 as char).collect());
+            }
+        });
+        names
+    }
+
+    /// The module's integer constants (`CST_CODE_INTEGER`, signed VBR), as their low 32 bits.
+    pub(crate) fn dxil_int_constants(dxil: &[u8]) -> Vec<u32> {
+        let mut ks = Vec::new();
+        dxil_records(dxil, |blk, code, ops| {
+            if blk == Some(11) && code == 4 && !ops.is_empty() {
+                let v = ops[0] >> 1;
+                ks.push(if ops[0] & 1 != 0 { v.wrapping_neg() } else { v } as u32);
+            }
+        });
+        ks
+    }
+
+    /// The binary operations of the function with LLVM opcode `op` (2 `fmul`/`mul`, 7 `shl`).
+    pub(crate) fn dxil_binops(dxil: &[u8], op: u64) -> usize {
+        let mut n = 0;
+        dxil_records(dxil, |blk, code, ops| n += usize::from(blk == Some(12) && code == 2 && ops.get(2) == Some(&op)));
+        n
+    }
+
+    /// The calls of the function.
+    pub(crate) fn dxil_calls(dxil: &[u8]) -> usize {
+        let mut n = 0;
+        dxil_records(dxil, |blk, code, _| n += usize::from(blk == Some(12) && code == 34));
+        n
+    }
+
+    /// `dxil` checked by `dxil.dll` where it is found; whether it was.
+    pub(crate) fn validated(dxil: &[u8]) -> bool {
+        let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) else {
+            eprintln!("no dxil.dll: the module is not validated");
+            return false;
+        };
+        let mut copy = dxil.to_vec();
+        v.validate(&mut copy).expect("the validator refuses the module");
+        true
+    }
+
+    /// A pixel program that interpolates a 16-bit input (attribute 0's x at the perspective
+    /// centre, i and j in v0 and v1) into a half of v3, whose old value is v1's, and writes v3
+    /// to its target. `opsel`, `clamp` and `omod` are the `v_interp_p2_f16`'s VOP3 fields.
+    fn interp_f16_ps(opsel: u8, clamp: bool, omod: u8) -> Vec<u8> {
+        // v_mov_b32 v3, v1
+        // v_interp_p1ll_f16 v2, v0, attr0.x
+        // v_interp_p2_f16 v3, v1, attr0.x, v2
+        // exp mrt0 v3, v3, v3, v3 done vm
+        let mut words = vec![vop1(0x001, 3, 256 + 1)];
+        words.extend_from_slice(&vop3(0x342, 2, 0, 256, 0));
+        let mut p2 = vop3(0x35a, 3, 0, 256 + 1, 256 + 2);
+        p2[0] |= u32::from(clamp) << 15 | u32::from(opsel & 0xF) << 11;
+        p2[1] |= u32::from(omod & 3) << 27;
+        words.extend_from_slice(&p2);
+        words.extend_from_slice(&[0xF800_180F, 0x0303_0303, S_ENDPGM]);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: vec![crate::native::PsInput {
+                    usage: crate::native::Usage::Generic,
+                    row: 0,
+                    mask: 1,
+                    attr: 0,
+                    flat: false,
+                    fp16: true,
+                    pack2: false,
+                    row2: 0,
+                }],
+                // PERSP_CENTER_ENA: i and j in v0 and v1.
+                input_addr: 1 << 1,
+                db_shader_control: 0,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let element = |name: &str, kind, interp, usage| super::SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage,
+            half: false,
+        };
+        super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: vec![element("TEXCOORD", 0, 2, 1)],
+            outputs: vec![element("SV_Target", 16, 0, 15)],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+        .dxil
+    }
+
+    #[test]
+    fn an_f16_interpolation_with_op_sel_writes_the_high_half_and_keeps_the_low() {
+        // op_sel[3] of `v_interp_p2_f16` puts the result in the destination's high half and
+        // keeps its low half, as every other 16-bit VOP3 result does. It was ignored: the
+        // result always went to the low half, and both forms translated alike.
+        let (low, high) = (interp_f16_ps(0, false, 0), interp_f16_ps(8, false, 0));
+        assert_ne!(low, high, "op_sel[3] changes nothing");
+        let (kl, kh) = (dxil_int_constants(&low), dxil_int_constants(&high));
+        // The low half written: the old value's high half kept (`& 0xFFFF0000`).
+        assert!(kl.contains(&0xFFFF_0000), "low: {kl:x?}");
+        // The high half written: the old low half kept (`& 0xFFFF`), the result moved up 16
+        // bits, and no mask that keeps the old high half.
+        assert!(!kh.contains(&0xFFFF_0000), "high: {kh:x?}");
+        assert!(kh.contains(&0xFFFF) && kh.contains(&16), "high: {kh:x?}");
+        let shl = |d: &[u8]| dxil_binops(d, 7);
+        assert_eq!(shl(&high), shl(&low) + 1, "`shl`s: high {}, low {}", shl(&high), shl(&low));
+        validated(&low);
+        validated(&high);
+    }
+
+    #[test]
+    fn an_f16_interpolation_takes_its_clamp_and_omod_before_the_rounding() {
+        // clamp saturates the f32 sum before it is rounded to 16 bits (one saturate call
+        // more); omod scales it first (one multiply more).
+        let plain = interp_f16_ps(0, false, 0);
+        let clamped = interp_f16_ps(0, true, 0);
+        assert!(dxil_names(&clamped).iter().any(|n| n == "dx.op.unary.f32"));
+        assert_eq!(dxil_calls(&clamped), dxil_calls(&plain) + 1);
+        // (FMul is LLVM binop 2 on floats, the same code as `mul`)
+        for omod in 1..4 {
+            let scaled = interp_f16_ps(0, false, omod);
+            assert_eq!(dxil_binops(&scaled, 2), dxil_binops(&plain, 2) + 1, "omod {omod}");
+            validated(&scaled);
+        }
+        // Clamp and the high half together.
+        let both = interp_f16_ps(8, true, 0);
+        assert_eq!(dxil_calls(&both), dxil_calls(&plain) + 1);
+        assert!(!dxil_int_constants(&both).contains(&0xFFFF_0000));
+        validated(&clamped);
+        validated(&both);
     }
 }
