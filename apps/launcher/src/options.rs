@@ -65,6 +65,12 @@ pub struct Options {
     /// (`WHISKEY_SHADER_WAIT=needed`), the rest made while it plays; by default it waits for every
     /// one it creates, so that nothing is made in play.
     pub shader_wait_needed: bool,
+    /// Whether the threads the game records its drawing on run above this PC's other work
+    /// (`WHISKEY_RECORD_PRIORITY=1`): steadier frames in busy scenes on 6- and 8-core processors.
+    pub record_priority: bool,
+    /// Whether the number of those threads follows the processor (`WHISKEY_SUBRENDER_WORKERS=auto`:
+    /// 6 on up to 12 hardware threads, 7 on up to 15, 8 above), not always the most (8).
+    pub recording_threads_auto: bool,
     /// Whether each picture waits for the screen (`WHISKEY_VSYNC=1`): no tearing on a screen of
     /// a fixed rate, at the cost of a little delay.
     pub vsync: bool,
@@ -180,6 +186,8 @@ impl Default for Options {
             ray_tracing: true,
             amd_compatibility: true,
             shader_wait_needed: false,
+            record_priority: false,
+            recording_threads_auto: false,
             vsync: false,
             vrr: false,
             mip_bias: MipBias::Off,
@@ -279,6 +287,13 @@ amd_compatibility = on
 ; few thousand it draws with at first, a few minutes on a first start; the rest are prepared
 ; while you play, a late one costing a short pause).
 shader_wait = all
+
+; For busy scenes (traffic, crowds) on a 6- or 8-core processor. record_priority: on runs the
+; threads the game records its drawing on above this PC's other work (off or on).
+; recording_threads: auto sizes their number to the processor (6 on up to 12 hardware threads, 7
+; on up to 15, 8 above), default always uses 8. Try them one at a time, in the same busy place.
+record_priority = off
+recording_threads = default
 
 ; Each picture waits for the screen: off or on. On, a screen of a fixed rate shows no tearing, with
 ; a little more delay between the pad and the picture. Leave it off on a screen with G-Sync or
@@ -459,6 +474,14 @@ impl Options {
                     }
                 }
                 "vsync" => o.vsync = on_off("vsync", &value)?,
+                "record_priority" => o.record_priority = on_off("record_priority", &value)?,
+                "recording_threads" => {
+                    o.recording_threads_auto = match value.as_str() {
+                        "auto" => true,
+                        "default" => false,
+                        _ => return Err(format!("recording_threads is default or auto, not {value}")),
+                    }
+                }
                 "vrr" => o.vrr = on_off("vrr", &value)?,
                 "trigger_strength" => {
                     o.trigger_strength = match value.as_str() {
@@ -561,6 +584,8 @@ impl Options {
             ("ray_tracing", if self.ray_tracing { "on" } else { "off" }.to_owned()),
             ("amd_compatibility", if self.amd_compatibility { "on" } else { "off" }.to_owned()),
             ("shader_wait", if self.shader_wait_needed { "needed" } else { "all" }.to_owned()),
+            ("record_priority", on(self.record_priority)),
+            ("recording_threads", if self.recording_threads_auto { "auto" } else { "default" }.to_owned()),
             ("vsync", on(self.vsync)),
             ("vrr", on(self.vrr)),
             ("trigger_strength", ["strong", "medium", "weak"][usize::from(self.trigger_strength.min(2))].to_owned()),
@@ -789,6 +814,8 @@ mod tests {
             ray_tracing: false,
             amd_compatibility: false,
             shader_wait_needed: true,
+            record_priority: true,
+            recording_threads_auto: true,
             vsync: true,
             vrr: true,
             trigger_strength: 2,

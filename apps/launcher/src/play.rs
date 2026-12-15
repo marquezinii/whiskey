@@ -170,6 +170,13 @@ pub fn env(l: &Layout, o: &Options, amd: bool) -> Vec<(&'static str, OsString)> 
     if o.shader_wait_needed {
         env.push(("WHISKEY_SHADER_WAIT", "needed".into()));
     }
+    if o.record_priority {
+        env.push(("WHISKEY_RECORD_PRIORITY", "1".into()));
+    }
+    // A number of threads set where the launcher was started (a measurement) wins.
+    if o.recording_threads_auto && std::env::var_os("WHISKEY_SUBRENDER_WORKERS").is_none() {
+        env.push(("WHISKEY_SUBRENDER_WORKERS", "auto".into()));
+    }
     if o.vsync {
         env.push(("WHISKEY_VSYNC", "1".into()));
     }
@@ -416,7 +423,7 @@ mod tests {
         let l = layout();
         let names = |o: &Options| env(&l, o, false).into_iter().map(|(k, v)| (k, v.to_string_lossy().into_owned())).collect::<Vec<_>>();
         let plain = names(&Options::default());
-        for off in ["WHISKEY_VSYNC", "WHISKEY_MIP_BIAS", "WHISKEY_ANISO", "WHISKEY_DLSS_PRESET", "WHISKEY_PERF_OVERLAY"] {
+        for off in ["WHISKEY_RECORD_PRIORITY", "WHISKEY_SUBRENDER_WORKERS", "WHISKEY_VSYNC", "WHISKEY_MIP_BIAS", "WHISKEY_ANISO", "WHISKEY_DLSS_PRESET", "WHISKEY_PERF_OVERLAY"] {
             assert!(!plain.iter().any(|(k, _)| *k == off), "{off} is not set by default");
         }
         let o = Options {

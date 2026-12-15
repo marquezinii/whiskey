@@ -133,6 +133,8 @@ pub enum Id {
     MipBias,
     Anisotropy,
     FastMath,
+    RecordPriority,
+    RecordingThreads,
     ShaderWait,
     AmdCompatibility,
     Priority,
@@ -404,6 +406,18 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
                 tr("Shaders at the start", "Shaders ao abrir"),
                 tr("All: no pause in play. Needed: a shorter first start", "Todos: sem pausas no jogo. Necessários: primeira abertura mais curta"),
                 if o.shader_wait_needed { tr("Needed only", "Só os necessários") } else { tr("All", "Todos") },
+            ));
+            all.push(switch(
+                Id::RecordPriority,
+                tr("Busy scenes: drawing first", "Cenas cheias: desenho primeiro"),
+                tr("The game's drawing threads ahead of other work; for 6- and 8-core processors", "As threads de desenho do jogo na frente do resto; para processadores de 6 e 8 núcleos"),
+                o.record_priority,
+            ));
+            all.push(cycle(
+                Id::RecordingThreads,
+                tr("Busy scenes: drawing threads", "Cenas cheias: threads de desenho"),
+                tr("Automatic sizes them to your processor", "Automático ajusta ao seu processador"),
+                if o.recording_threads_auto { tr("Automatic", "Automático") } else { tr("Most (8)", "Máximo (8)") },
             ));
             if amd {
                 all.push(switch(
