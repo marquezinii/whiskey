@@ -686,7 +686,6 @@ dependencies = [
  "tracing",
  "whiskey-core",
  "whiskey-pe",
- "whiskey-tracy",
  "windows-sys 0.61.2",
 ]
 
