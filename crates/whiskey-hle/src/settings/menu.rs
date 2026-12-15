@@ -275,7 +275,7 @@ fn show(s: &State) {
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
     let mut rows = Vec::new();
-    let mut title = vec![span(1, "WHISKEY", Tone::Value), span(8, "Settings", Tone::Heading)];
+    let mut title = vec![span(overlay::BRAND_COLUMNS + 1, "Settings", Tone::Dim)];
     let mut column = 46;
     for (i, name) in ["Picture", "Untested"].iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
@@ -288,7 +288,7 @@ fn show(s: &State) {
         title.push(span(column, text, tone));
         column += width;
     }
-    rows.push(row(Band::Title, title));
+    rows.push(row(Band::Brand, title));
     let about_page = match PAGES[page] {
         Page::Picture => "Read in the title's code.",
         Page::Untested => "Read by the title; their effect on this host is not known.",

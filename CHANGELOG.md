@@ -45,6 +45,12 @@ The first version of Whiskey.
 - PlayStation symbols on the game's button prompts, following the pad last used.
 - The Controller page lists the pads connected now.
 
+### In the game
+
+- Whiskey's own look for the panels over the game, the settings menu (F10), the shaders'
+  progress and the performance panel: its warm dark ground, its white, its mark and name, and
+  text in Windows' own font (Segoe UI) in place of a hand-drawn one.
+
 ### Picture and speed
 
 - VSync, for screens of a fixed rate.

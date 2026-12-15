@@ -1268,7 +1268,7 @@ fn progress() {
             }
             if (waits || of >= SHOWN_FROM) && shown != Some((label, made, of)) {
                 shown = Some((label, made, of));
-                crate::overlay::show_at_top(progress_panel(label, made, of));
+                crate::overlay::show_at_top(progress_panel(label, made, of, waits));
             }
         }
     });
@@ -1279,24 +1279,36 @@ fn progress() {
 }
 
 /// The progress panel: what is made (`label`), the count, and a bar under it.
-fn progress_panel(label: &str, made: u64, of: u64) -> crate::overlay::Panel {
-    use crate::overlay::{Band, Panel, Row, Span, Tone};
-    const COLUMNS: u16 = 40;
-    let count = format!("{made} / {of}");
-    let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
-    Panel {
+fn progress_panel(label: &str, made: u64, of: u64, waits: bool) -> crate::overlay::Panel {
+    use crate::overlay::{BRAND_COLUMNS, Band, Panel, Row, Span, Tone};
+    const COLUMNS: u16 = 44;
+    let filled = if of == 0 { u16::MAX } else { (made.min(of) * u64::from(u16::MAX) / of) as u16 };
+    let share = format!("{}%", u64::from(filled) * 100 / u64::from(u16::MAX));
+    let count = format!("{made} of {of}");
+    let mut panel = Panel {
         columns: COLUMNS,
         rows: vec![
+            // Whiskey's mark and name, what is being done and how far it is.
             Row {
-                band: Band::Plain,
+                band: Band::Brand,
                 spans: vec![
-                    Span { column: 0, text: label.into(), tone: Tone::Text },
-                    Span { column: COLUMNS - count.len() as u16, text: count, tone: Tone::Value },
+                    Span { column: BRAND_COLUMNS + 1, text: label.into(), tone: Tone::Heading },
+                    Span { column: COLUMNS - share.len() as u16, text: share, tone: Tone::Value },
                 ],
             },
-            Row { band: Band::Meter { parts: vec![(filled, [34, 197, 94])], mark: None, thick: 4 }, spans: Vec::new() },
+            Row { band: Band::Meter { parts: vec![(filled, [246, 241, 232])], mark: None, thick: 4 }, spans: Vec::new() },
         ],
-    }
+    };
+    // While the title waits, a line on why; beside the game, the panel keeps to two rows.
+    let why = if waits { "Only the first start takes this long." } else { "" };
+    panel.rows.push(Row {
+        band: Band::Plain,
+        spans: vec![
+            Span { column: 0, text: why.into(), tone: Tone::Dim },
+            Span { column: COLUMNS - count.len() as u16, text: count, tone: Tone::Text },
+        ],
+    });
+    panel
 }
 
 /// Title pipelines created (with shaders): graphics and mesh, compute.

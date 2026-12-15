@@ -16,6 +16,7 @@
 
 mod font;
 pub mod perf;
+mod text;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -44,6 +45,9 @@ pub enum Band {
     Plain,
     /// The panel's title row.
     Title,
+    /// A title row with Whiskey's mark and name at its left: its spans start at
+    /// [`BRAND_COLUMNS`] or after.
+    Brand,
     /// The row the cursor is on.
     Selected,
     /// A thin row with a line across.
@@ -64,6 +68,9 @@ pub enum Band {
     /// not drawn.
     Meter { parts: Vec<(u16, [u8; 3])>, mark: Option<u16>, thick: u8 },
 }
+
+/// The columns Whiskey's mark and name take at the left of a [`Band::Brand`] row.
+pub const BRAND_COLUMNS: u16 = 10;
 
 /// Text at a column of the panel's grid.
 #[derive(Debug, Clone, PartialEq)]
@@ -189,7 +196,7 @@ struct Look {
     row: u32,
     /// A thin line around the panel.
     border: bool,
-    /// The width of the green stripe down the panel's left side, inside its
+    /// The width of the white stripe down the panel's left side, inside its
     /// margin (0: none).
     stripe: u32,
 }
@@ -211,33 +218,73 @@ impl Look {
     }
 }
 
-// Whiskey's look, the app's: its dark ground, a stripe of its green (PLAY's) down the left side
-// in place of a frame all round, the title row underlined in that green, the cursor's row a
-// green band with a mark at its left end, dashed rules, and values in green.
-const BACKGROUND: [u8; 3] = [13, 16, 23];
-const BORDER: [u8; 3] = [36, 44, 60];
-const ACCENT: [u8; 3] = [34, 197, 94];
-const TITLE_BAND: [u8; 3] = [18, 40, 30];
-const SELECTED_BAND: [u8; 3] = [24, 62, 44];
-const RULE: [u8; 3] = [44, 53, 72];
-const MARK: [u8; 3] = [240, 244, 250];
+// Whiskey's look, the launcher's: its warm dark ground, lighter at the top, Whiskey's white for
+// the stripe down the left side, the line under the title and the cursor's mark, the brand's mark
+// and name in the title, values in white over a softer cream text.
+const GROUND_TOP: [u8; 3] = [28, 24, 21];
+const GROUND_BOTTOM: [u8; 3] = [15, 13, 11];
+const BORDER: [u8; 3] = [58, 51, 44];
+const ACCENT: [u8; 3] = [246, 241, 232];
+const TITLE_BAND: [u8; 3] = [36, 31, 27];
+const TITLE_LINE: [u8; 3] = [112, 103, 92];
+const SELECTED_BAND: [u8; 3] = [56, 49, 42];
+const RULE: [u8; 3] = [62, 55, 48];
+const MARK: [u8; 3] = [255, 255, 255];
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
-        Tone::Heading => [240, 244, 250],
-        Tone::Text => [214, 222, 234],
-        Tone::Dim => [116, 128, 148],
-        Tone::Value => [110, 231, 160],
-        Tone::Fixed => [240, 182, 84],
-        Tone::Now => [96, 170, 245],
-        Tone::Later => [224, 168, 104],
+        Tone::Heading => [250, 247, 241],
+        Tone::Text => [212, 203, 189],
+        Tone::Dim => [140, 131, 118],
+        Tone::Value => [255, 255, 255],
+        Tone::Fixed => [232, 170, 82],
+        Tone::Now => [156, 196, 230],
+        Tone::Later => [226, 172, 112],
         Tone::Rgb(colour) => colour,
+    }
+}
+
+/// A mask of the brand's, one byte of cover a pixel, rows top to bottom: the launcher's own, so
+/// that the game's panels and the launcher show the same mark.
+struct Mask {
+    w: u32,
+    h: u32,
+    data: &'static [u8],
+}
+
+const BRAND_MARK: Mask = Mask { w: 304, h: 256, data: include_bytes!("../../../apps/launcher/res/mark.a8") };
+const BRAND_NAME: Mask = Mask { w: 842, h: 200, data: include_bytes!("../../../apps/launcher/res/wordmark.a8") };
+
+/// Lays `mask` over `pixels` (`width` wide) in `colour`, into the box at (`x`, `y`) `w` x `h`,
+/// each pixel of the box the mean of the mask's under it.
+fn lay_mask(pixels: &mut [[u8; 3]], width: u32, height: u32, mask: &Mask, (x, y, w, h): (u32, u32, u32, u32), colour: [u8; 3]) {
+    if w == 0 || h == 0 || mask.data.len() < (mask.w * mask.h) as usize {
+        return;
+    }
+    for j in 0..h.min(height.saturating_sub(y)) {
+        let (sy0, sy1) = (j * mask.h / h, ((j + 1) * mask.h).div_ceil(h).min(mask.h));
+        for i in 0..w.min(width.saturating_sub(x)) {
+            let (sx0, sx1) = (i * mask.w / w, ((i + 1) * mask.w).div_ceil(w).min(mask.w));
+            let (mut sum, mut n) = (0u32, 0u32);
+            for sy in sy0..sy1.max(sy0 + 1) {
+                for sx in sx0..sx1.max(sx0 + 1) {
+                    sum += u32::from(mask.data[(sy * mask.w + sx) as usize]);
+                    n += 1;
+                }
+            }
+            let k = sum as f32 / (255.0 * n as f32);
+            if k > 0.0 {
+                let at = ((y + j) * width + x + i) as usize;
+                let under = pixels[at];
+                pixels[at] = std::array::from_fn(|c| (f32::from(under[c]) + (f32::from(colour[c]) - f32::from(under[c])) * k).round() as u8);
+            }
+        }
     }
 }
 
 fn row_height(band: &Band, look: &Look) -> u32 {
     match band {
-        Band::Title => TITLE_H,
+        Band::Title | Band::Brand => TITLE_H,
         Band::Rule => RULE_H,
         Band::Bars(_) | Band::Head => 2 * look.row,
         Band::Meter { thick, .. } => u32::from(*thick) + 3,
@@ -248,7 +295,7 @@ fn row_height(band: &Band, look: &Look) -> u32 {
 /// Where the first row starts before scaling: a title row against the
 /// border, any other a margin below it.
 fn top(panel: &Panel, look: &Look) -> u32 {
-    if panel.rows.first().is_some_and(|r| r.band == Band::Title) { 1 } else { look.margin }
+    if panel.rows.first().is_some_and(|r| matches!(r.band, Band::Title | Band::Brand)) { 1 } else { look.margin }
 }
 
 /// The panel's size in pixels before scaling.
@@ -286,7 +333,13 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     let px = |v: u32| look.px(v);
     let (width, height) = (px(w).max(1), px(h).max(1));
     let one = px(1).max(1);
-    let mut pixels = vec![BACKGROUND; (width * height) as usize];
+    // The ground, from lighter at the top to darker at the bottom.
+    let mut pixels = Vec::with_capacity((width * height) as usize);
+    for y in 0..height {
+        let t = y as f32 / height.max(2).saturating_sub(1) as f32;
+        let ground: [u8; 3] = std::array::from_fn(|c| (f32::from(GROUND_TOP[c]) + (f32::from(GROUND_BOTTOM[c]) - f32::from(GROUND_TOP[c])) * t).round() as u8);
+        pixels.extend(std::iter::repeat_n(ground, width as usize));
+    }
     let mut fill = |x0: u32, y0: u32, x1: u32, y1: u32, colour: [u8; 3]| {
         let (x0, x1) = (x0.min(width), x1.min(width));
         for y in y0..y1.min(height) {
@@ -306,14 +359,27 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     let mut y = top(panel, &look);
     // Text, drawn once the bands are down: column, top before scaling, the
     // glyphs' size (1, or 2 for a head row's first span), text, colour.
-    let mut texts: Vec<(u32, u32, u32, &str, [u8; 3])> = Vec::new();
+    let mut texts: Vec<(u32, u32, u32, &str, Tone)> = Vec::new();
+    // The brand's masks, laid once the bands are down: mask, box, colour.
+    let mut marks: Vec<(&Mask, (u32, u32, u32, u32))> = Vec::new();
     for row in &panel.rows {
         let rh = row_height(&row.band, &look);
         let (y0, y1) = (px(y), px(y + rh));
         match &row.band {
-            Band::Title => {
+            Band::Title | Band::Brand => {
                 fill(stripe, y0, width - one, y1, TITLE_BAND);
-                fill(stripe, y1.saturating_sub(2 * one), width - one, y1, ACCENT);
+                fill(stripe, y1.saturating_sub(one), width - one, y1, TITLE_LINE);
+                if row.band == Band::Brand {
+                    // The mark, 22 high, and the name, 18, in the middle of the row (less the
+                    // line under it), before scaling.
+                    let mark_w = 22.0 * BRAND_MARK.w as f32 / BRAND_MARK.h as f32;
+                    let name_w = 18.0 * BRAND_NAME.w as f32 / BRAND_NAME.h as f32;
+                    let x = look.margin as f32 + 2.0;
+                    let at = |v: f32| (v * look.scale).round() as u32;
+                    let y = y as f32;
+                    marks.push((&BRAND_MARK, (at(x), at(y + 5.0), at(mark_w), at(22.0))));
+                    marks.push((&BRAND_NAME, (at(x + mark_w + 7.0), at(y + 7.0), at(name_w), at(18.0))));
+                }
             }
             Band::Selected => {
                 fill(stripe, y0, width - px(look.margin / 2), y1, SELECTED_BAND);
@@ -378,55 +444,84 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 (true, _) => (1, first + 14),
                 (false, _) => (1, first),
             };
-            texts.push((u32::from(span.column), at, big, span.text.as_str(), tone(span.tone)));
+            texts.push((u32::from(span.column), at, big, span.text.as_str(), span.tone));
         }
         y += rh;
     }
-    for (column, top, big, text, colour) in texts {
-        for (i, c) in text.chars().enumerate() {
-            let column = column + i as u32 * big;
-            if column + big > u32::from(panel.columns) {
-                break;
-            }
-            if c == ' ' {
-                continue;
-            }
-            let glyph = font::glyph(c);
-            let left = look.margin + column * CELL_W + big;
-            // The picture's pixels for one of the glyph's.
-            let k = look.scale * big as f32;
-            let (x0, y0) = (px(left), px(top));
-            let x1 = px(left + glyph[0].len() as u32 * big).min(width);
-            let y1 = px(top + GLYPH_H * big).min(height);
-            for y in y0..y1 {
-                let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
-                for x in x0..x1 {
-                    let (u0, u1) = ((x - x0) as f32 / k, (x + 1 - x0) as f32 / k);
-                    let mut cover = 0.0f32;
-                    for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
-                        let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
-                        for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
-                            if glyph[gy][gx] {
-                                cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
-                            }
-                        }
-                    }
-                    let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
-                    if cover > 0.0 {
-                        let at = (y * width + x) as usize;
-                        let under = pixels[at];
-                        pixels[at] = std::array::from_fn(|n| {
-                            (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
-                        });
-                    }
-                }
-            }
+    for (mask, place) in marks {
+        lay_mask(&mut pixels, width, height, mask, place, ACCENT);
+    }
+    // Windows' font where it can be had; else the hand-drawn one on the grid.
+    let right_edge = px(look.margin + u32::from(panel.columns) * CELL_W) as i32;
+    let runs: Vec<text::Run> = texts
+        .iter()
+        .map(|&(column, top, big, text, tone_of)| text::Run {
+            left: px(look.margin + column * CELL_W) as i32,
+            // A span set to end at the grid's right edge ends at it.
+            right: (column > 0 && column + text.chars().count() as u32 * big == u32::from(panel.columns)).then_some(right_edge),
+            // The hand-drawn glyphs' baseline, 14 of their 18 rows down.
+            baseline: px(top + 14 * big) as i32,
+            em: (18.0 * look.scale * big as f32).round() as i32,
+            strong: matches!(tone_of, Tone::Heading | Tone::Value),
+            text,
+            colour: tone(tone_of),
+        })
+        .collect();
+    if !text::draw(&mut pixels, width, height, right_edge, &runs) {
+        for (column, top, big, text, tone_of) in texts {
+            grid_text(&mut pixels, width, height, panel, &look, (column, top, big), text, tone(tone_of));
         }
     }
     Picture {
         width,
         height,
         pixels,
+    }
+}
+
+/// `text` in the hand-drawn font, at `column` of the grid, its glyphs' top at `top` before
+/// scaling, `big` times their size.
+#[allow(clippy::too_many_arguments)]
+fn grid_text(pixels: &mut [[u8; 3]], width: u32, height: u32, panel: &Panel, look: &Look, (column, top, big): (u32, u32, u32), text: &str, colour: [u8; 3]) {
+    let px = |v: u32| look.px(v);
+    for (i, c) in text.chars().enumerate() {
+        let column = column + i as u32 * big;
+        if column + big > u32::from(panel.columns) {
+            break;
+        }
+        if c == ' ' {
+            continue;
+        }
+        let glyph = font::glyph(c);
+        let left = look.margin + column * CELL_W + big;
+        // The picture's pixels for one of the glyph's.
+        let k = look.scale * big as f32;
+        let (x0, y0) = (px(left), px(top));
+        let x1 = px(left + glyph[0].len() as u32 * big).min(width);
+        let y1 = px(top + GLYPH_H * big).min(height);
+        for y in y0..y1 {
+            let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
+            for x in x0..x1 {
+                let (u0, u1) = ((x - x0) as f32 / k, (x + 1 - x0) as f32 / k);
+                let mut cover = 0.0f32;
+                for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
+                    let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
+                    for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
+                        if glyph[gy][gx] {
+                            cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
+                        }
+                    }
+                }
+                let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
+                if cover > 0.0 {
+                    let at = (y * width + x) as usize;
+                    let under = pixels[at];
+                    pixels[at] = std::array::from_fn(|n| {
+                        (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -676,5 +771,94 @@ mod copy {
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
         Some(buffer.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn span(column: u16, text: &str, tone: Tone) -> Span {
+        Span { column, text: text.to_owned(), tone }
+    }
+
+    /// A panel like the settings menu's.
+    fn menu_like() -> Panel {
+        let plain = |spans| Row { band: Band::Plain, spans };
+        Panel {
+            columns: 76,
+            rows: vec![
+                Row { band: Band::Brand, spans: vec![span(BRAND_COLUMNS + 1, "Settings", Tone::Dim), span(46, "PICTURE", Tone::Value), span(55, "Untested", Tone::Dim)] },
+                plain(vec![span(1, "Read in the title's code.", Tone::Dim), span(66, "2/9", Tone::Dim)]),
+                Row { band: Band::Rule, spans: Vec::new() },
+                plain(vec![span(2, "Upscaler", Tone::Text), span(34, "DLSS", Tone::Value), span(60, "now", Tone::Now)]),
+                Row { band: Band::Selected, spans: vec![span(2, "Sharpening", Tone::Heading), span(34, "< 0.35 >", Tone::Value), span(60, "next start", Tone::Later)] },
+                plain(vec![span(2, "Ray tracing", Tone::Text), span(34, "on", Tone::Fixed), span(60, "environment", Tone::Fixed)]),
+                Row { band: Band::Rule, spans: Vec::new() },
+                plain(vec![span(1, "F10 close  arrows choose  Enter change  Tab page", Tone::Dim)]),
+            ],
+        }
+    }
+
+    /// Writes `picture` as a BMP into the folder `WHISKEY_OVERLAY_PICTURES` names, if it names one:
+    /// for looking at the panels without the game.
+    fn keep(picture: &Picture, name: &str) {
+        let Some(dir) = std::env::var_os("WHISKEY_OVERLAY_PICTURES") else { return };
+        let (w, h) = (picture.width, picture.height);
+        let row = (w * 3).next_multiple_of(4);
+        let mut bmp = Vec::new();
+        bmp.extend(b"BM");
+        bmp.extend((54 + row * h).to_le_bytes());
+        bmp.extend([0u8; 4]);
+        bmp.extend(54u32.to_le_bytes());
+        bmp.extend(40u32.to_le_bytes());
+        bmp.extend((w as i32).to_le_bytes());
+        bmp.extend((-(h as i32)).to_le_bytes());
+        bmp.extend(1u16.to_le_bytes());
+        bmp.extend(24u16.to_le_bytes());
+        bmp.extend([0u8; 24]);
+        for y in 0..h {
+            let start = bmp.len();
+            for &[r, g, b] in &picture.pixels[(y * w) as usize..((y + 1) * w) as usize] {
+                bmp.extend([b, g, r]);
+            }
+            bmp.resize(start + row as usize, 0);
+        }
+        std::fs::write(std::path::Path::new(&dir).join(format!("{name}.bmp")), bmp).unwrap();
+    }
+
+    #[test]
+    fn a_panel_is_drawn_in_whiskeys_colours_with_its_mark() {
+        for (name, look) in [("menu", Look::menu(1)), ("menu-4k", Look::menu(2)), ("menu-small", Look::corner(0.75))] {
+            let panel = menu_like();
+            let picture = raster(&panel, look);
+            keep(&picture, name);
+            let at = |x: u32, y: u32| picture.pixels[(y * picture.width + x) as usize];
+            assert_eq!(at(0, picture.height / 2), ACCENT, "{name}: the stripe is Whiskey's white");
+            // The mark: near-white pixels in the title row's left part.
+            let title_h = look.px(TITLE_H);
+            let brand_w = look.px(look.margin + u32::from(BRAND_COLUMNS) * CELL_W);
+            let lit = (0..title_h).flat_map(|y| (look.px(look.stripe) + 1..brand_w).map(move |x| (x, y))).filter(|&(x, y)| at(x, y)[0] > 200).count();
+            assert!(lit > 20, "{name}: the brand is drawn ({lit} pixels)");
+            // Text in the rows below.
+            let texts = (title_h..picture.height).flat_map(|y| (brand_w..picture.width).map(move |x| (x, y))).filter(|&(x, y)| at(x, y)[0] > 150).count();
+            assert!(texts > 200, "{name}: the text is drawn ({texts} pixels)");
+        }
+    }
+
+    #[test]
+    fn the_shaders_panel_fits_the_top_of_a_small_output() {
+        let panel = Panel {
+            columns: 44,
+            rows: vec![
+                Row { band: Band::Brand, spans: vec![span(BRAND_COLUMNS + 1, "Preparing shaders", Tone::Heading), span(41, "37%", Tone::Value)] },
+                Row { band: Band::Meter { parts: vec![(24_000, ACCENT)], mark: None, thick: 4 }, spans: Vec::new() },
+                Row { band: Band::Plain, spans: vec![span(0, "Only the first start takes this long.", Tone::Dim), span(32, "1234 of 3333", Tone::Text)] },
+            ],
+        };
+        let look = Look::corner(0.75);
+        let picture = raster(&panel, look);
+        keep(&picture, "shaders");
+        assert!(picture.width < 1280 / 2, "{} wide", picture.width);
     }
 }
