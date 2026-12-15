@@ -13836,6 +13836,13 @@ fn title_window() -> Option<HWND> {
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Whether `hwnd` is the window the picture is shown in: a WM_CLOSE sent to
+/// it straight ends the title as a user's close does (`whiskey-hle`'s
+/// `lifecycle`); the title's other windows keep their own.
+pub fn is_presentation_window(hwnd: usize) -> bool {
+    hwnd != 0 && SHOWN_IN.load(Ordering::Acquire) == hwnd
+}
+
 /// Set by the picture's window when it is activated or sized ([`alt_enter`]):
 /// the presenter then asks whether DXGI put the swap chain in its own full
 /// screen after all ([`leave_dxgi_fullscreen`]). DXGI is asked on the

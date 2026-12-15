@@ -234,8 +234,8 @@ unsafe impl Send for Pool {}
 
 static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([const { Pool { heaps: Vec::new(), growth: Growth::Ready(0) } }; KINDS]);
 
-/// Buffers placed, buffers given back, pieces lost (a buffer that took no
-/// private data), heaps released.
+/// Buffers placed, buffers given back, buffers that took no private data
+/// (given back at once, a committed buffer made instead), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
@@ -507,18 +507,22 @@ pub(crate) fn buffer(
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(piece.cast()) };
+    // Counted while taken, before either way out: the piece's last release
+    // takes the count back, on both.
+    crate::hostmem::piece(pool, kind.place(), len);
+    COUNT[0].fetch_add(1, Ordering::Relaxed);
     // SAFETY: a plain call on a live buffer; the host takes a reference of
     // its own, and releases it when it destroys the buffer.
     if unsafe { buffer.SetPrivateDataInterface(&KEY, &unknown) }.is_err() {
-        // The piece is given back when `unknown` goes, right here: keep it
-        // out of the heap instead, so that nothing else is placed in it
-        // while this buffer lives.
-        std::mem::forget(unknown);
+        // Nothing else has the buffer yet: it goes first, then the piece
+        // with it (given back to its heap as `unknown` goes), and the caller
+        // makes a committed buffer. The piece was kept out of the heap for
+        // the rest of the run before, lost.
+        drop(buffer);
+        drop(unknown);
         COUNT[2].fetch_add(1, Ordering::Relaxed);
+        return None;
     }
-    // Counted while taken; a lost piece stays counted, as it stays taken.
-    crate::hostmem::piece(pool, kind.place(), len);
-    COUNT[0].fetch_add(1, Ordering::Relaxed);
     Some(buffer)
 }
 
@@ -619,7 +623,8 @@ fn fixed_tile_heaps_of(value: Option<&str>) -> Option<bool> {
 }
 
 /// For the line of `crate::made`: buffers placed and given back since the
-/// start, pieces lost, heaps held, heaps released since the start.
+/// start, buffers that took no private data, heaps held, heaps released
+/// since the start.
 pub(crate) fn counts() -> [u64; 5] {
     let heaps = pools().iter().map(|p| p.heaps.iter().flatten().count() as u64).sum();
     [
