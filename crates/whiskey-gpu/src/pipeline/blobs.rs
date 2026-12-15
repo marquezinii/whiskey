@@ -356,7 +356,53 @@ fn on_disk(name: &str) -> bool {
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
     }
-    entries().is_some_and(|dir| std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64))
+    let Ok(name) = u128::from_str_radix(name, 16) else { return false };
+    listed().lock().unwrap_or_else(|e| e.into_inner()).contains(&name)
+}
+
+/// The entries on disk at the first look ([`list_entries`]), and those the
+/// writer has written since ([`write`]).
+///
+/// A start after the first passes over every listed pipeline whose entry is
+/// there (`super::make`), some 100,000: one file system call each to see
+/// it was, on the workers, while the title is held at its menu. A folder's
+/// listing gives many entries a call, their lengths with them.
+fn listed() -> &'static Mutex<std::collections::HashSet<u128>> {
+    LISTED.get_or_init(|| {
+        let began = Instant::now();
+        let found = entries().map(|dir| list_entries(&dir)).unwrap_or_default();
+        tracing::info!(
+            entries = found.len(),
+            ms = began.elapsed().as_millis() as u64,
+            "pipeline blobs: the entries on disk are listed"
+        );
+        Mutex::new(found)
+    })
+}
+
+static LISTED: OnceLock<Mutex<std::collections::HashSet<u128>>> = OnceLock::new();
+
+/// The names of the entries under `dir` longer than a header: its folders
+/// named by a name's first two hex digits, the rest of the name a file in
+/// one (a temporary file, or anything else, is no entry).
+fn list_entries(dir: &Path) -> std::collections::HashSet<u128> {
+    let mut found = std::collections::HashSet::new();
+    let Ok(folders) = std::fs::read_dir(dir) else { return found };
+    for folder in folders.flatten() {
+        let first = folder.file_name();
+        let Some(first) = first.to_str().filter(|f| f.len() == 2) else { continue };
+        let Ok(files) = std::fs::read_dir(folder.path()) else { continue };
+        for file in files.flatten() {
+            let rest = file.file_name();
+            let Some(rest) = rest.to_str().filter(|r| r.len() == 30) else { continue };
+            let Ok(name) = u128::from_str_radix(&format!("{first}{rest}"), 16) else { continue };
+            // On Windows a listed entry's length comes with the listing.
+            if file.metadata().is_ok_and(|m| m.is_file() && m.len() > HEADER as u64) {
+                found.insert(name);
+            }
+        }
+    }
+    found
 }
 
 /// What [`read`] found for a pipeline.
@@ -868,6 +914,13 @@ fn write(name: &str, blob: &[u8], replace: bool) {
         Ok(()) => {
             COUNTS.written.fetch_add(1, Relaxed);
             COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
+            // Listed before it leaves the writer's queue, so [`on_disk`]
+            // finds it in one or the other. (One written while the listing
+            // runs can be missed by both: its pipeline is then created from
+            // it once rather than passed over.)
+            if let (Some(listed), Ok(name)) = (LISTED.get(), u128::from_str_radix(name, 16)) {
+                listed.lock().unwrap_or_else(|e| e.into_inner()).insert(name);
+            }
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
@@ -964,7 +1017,26 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_names;
+    use super::{HEADER, list_entries, parse_names, path_of};
+
+    #[test]
+    fn the_listing_finds_whole_entries_and_nothing_else() {
+        let dir = std::env::temp_dir().join(format!("whiskey-blobs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let whole = "0123456789abcdef0123456789abcdef";
+        let short = "fedcba9876543210fedcba9876543210";
+        for (name, len) in [(whole, HEADER + 1), (short, HEADER)] {
+            let path = path_of(&dir, name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, vec![0u8; len]).unwrap();
+        }
+        std::fs::write(path_of(&dir, whole).with_extension("tmp"), vec![0u8; HEADER + 1]).unwrap();
+        std::fs::create_dir_all(dir.join("not-a-prefix")).unwrap();
+        let found = list_entries(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), vec![u128::from_str_radix(whole, 16).unwrap()]);
+        assert!(list_entries(&dir).is_empty(), "no folder, no entries");
+    }
 
     #[test]
     fn the_names_of_this_build_are_read_and_another_builds_are_not() {
