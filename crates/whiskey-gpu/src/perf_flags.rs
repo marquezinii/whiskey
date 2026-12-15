@@ -60,6 +60,27 @@ pub(crate) fn make_outside_locks() -> bool {
     })
 }
 
+/// Whether the card's memory figures the layer's bounds go by
+/// (`crate::cardmem`, once a frame) are asked of the system by a thread of
+/// their own (`WHISKEY_CARD_LOOK_ASIDE`, on unless `0`, `off`, `false` or
+/// blank). The first caller of a frame, a title thread making a copy or
+/// placing a texture, asked before, with every other such thread waiting
+/// on it (larp-amd measured 3.5 to 16.5 ms for its once-a-second look, which
+/// asks the system the same and more, on its tree's presenting thread; this
+/// one's look is not measured). Aside, the callers go by the look
+/// before until the new one is in: figures up to a frame older. Off: the
+/// first caller of a frame asks, as before.
+pub(crate) fn card_look_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = switch("WHISKEY_CARD_LOOK_ASIDE", true);
+        if !on {
+            tracing::info!("card memory: the first thread of a frame that needs the figures asks for them (WHISKEY_CARD_LOOK_ASIDE)");
+        }
+        on
+    })
+}
+
 /// `WHISKEY_RECORD_PRIORITY` (opt-in): 1 (`1`, `on` or `highest`) raises
 /// the title's recording threads to `THREAD_PRIORITY_HIGHEST`
 /// (`crate::list`'s `recording_priority`); 2 (`ab`) switches that at every
