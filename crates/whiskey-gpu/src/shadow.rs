@@ -138,14 +138,26 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
 }
 
-/// The host heap a copy's buffer is placed over, whole, and the buffers
-/// placed in it from a later 64 KiB line on ([`Shadow::on_element`]).
+/// 64 KiB: the lines buffers are placed on in a heap.
+const LINE_BYTES: u64 = 1 << 16;
+
+/// The 64 KiB lines of the fed heap's host heap ahead of the copy's own
+/// buffer ([`Shadow::fed_copy`]): from one of the two, a view of 12-byte
+/// elements at any offset on 4 bytes is on an element, those in the copy's
+/// first 128 KiB too ([`Shadow::on_element`]).
+const FED_LEAD_LINES: u64 = 2;
+
+/// The host heap a copy's buffer is placed over, and the buffers placed in
+/// it from another 64 KiB line on ([`Shadow::on_element`]).
 struct Lines {
     heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
-    /// The heap's bytes: the copy's buffer's.
+    /// Where in the heap the copy's buffer begins (on a line).
+    lead: u64,
+    /// The heap's bytes: `lead` and the copy's buffer's.
     bytes: u64,
-    /// By line: the buffer from that line to the heap's end. Made at the
-    /// first view that needs the line and kept while the copy stands.
+    /// By the byte of the heap it begins at: the buffer from there to the
+    /// heap's end. Made at the first view that needs it and kept while the
+    /// copy stands.
     made: Mutex<Vec<(u64, ID3D12Resource)>>,
 }
 
@@ -1858,8 +1870,10 @@ impl Shadow {
     /// its bytes go up from title memory through the feed. Not counted with
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
-        let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+        let size = len.next_multiple_of(LINE_BYTES);
+        let lead = FED_LEAD_LINES * LINE_BYTES;
+        let bytes = lead.checked_add(size)?;
+        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, lead, size)?;
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -1867,7 +1881,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
-        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
+        shadow.lines = Some(Lines { heap, lead, bytes, made: Mutex::new(Vec::new()) });
         Some(shadow)
     }
 
@@ -1903,30 +1917,19 @@ impl Shadow {
     /// within one submission: the host is taken to read a buffer's bytes
     /// where they lie.
     ///
-    /// A view in the heap's first line (or its first two, where its bytes
-    /// lie 8 past an element) has no line below it to start from, and is
-    /// left null. Every other copy is a buffer of its own with no heap to
+    /// The copy's buffer lies two lines into its heap ([`FED_LEAD_LINES`]),
+    /// so a view in its first line or two has lines below it to start from
+    /// (it was left null when the buffer began the heap). Every other copy is a buffer of its own with no heap to
     /// place in: its views off its elements are left null. Unordered views
     /// off an element are not made here at all (`crate::descriptor::host`
     /// `buffer_uav`).
     pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(ID3D12Resource, u64, u64)> {
         let lines = self.lines.as_ref()?;
-        if element == 0 {
-            return None;
-        }
         let offset = address.checked_sub(self.start)?;
-        let line = 1u64 << 16;
-        // 65,536 mod `element` repeats within `element` lines; line 0 is the
-        // copy's own buffer.
-        let k = (1..element).find(|&k| k * line <= offset && (offset - k * line).is_multiple_of(element))?;
-        let from = k * line;
-        if from >= lines.bytes {
-            return None;
-        }
-        let bytes = lines.bytes - from;
+        let (from, at, bytes) = element_grid_line(lines.lead, lines.bytes, offset, element)?;
         let mut made = lines.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(buffer) = made.iter().find(|m| m.0 == k) {
-            return Some((buffer.1.clone(), offset - from, bytes));
+        if let Some(buffer) = made.iter().find(|m| m.0 == from) {
+            return Some((buffer.1.clone(), at, bytes));
         }
         let buffer = host()?.uav_buffer_from(&lines.heap, from, bytes)?;
         crate::host::name(&buffer, || {
@@ -1938,8 +1941,8 @@ impl Shadow {
             bytes >> 20,
             lines.bytes >> 20
         );
-        made.push((k, buffer.clone()));
-        Some((buffer, offset - from, bytes))
+        made.push((from, buffer.clone()));
+        Some((buffer, at, bytes))
     }
 
     /// Whether this is the fed heap ([`Shadow::fed_copy`]).
@@ -4671,4 +4674,72 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+/// For a view at byte `offset` of a copy whose buffer begins `lead` bytes
+/// into a heap of `heap_bytes`: the byte of the heap a buffer begins at
+/// (on a line) such that the view lies a whole number of `element`s into
+/// it, the view's offset in that buffer, and the buffer's bytes (to the
+/// heap's end). A line ahead of the copy's buffer first, the nearest; else
+/// one after its start. 65,536 mod `element` repeats within `element`
+/// lines.
+fn element_grid_line(lead: u64, heap_bytes: u64, offset: u64, element: u64) -> Option<(u64, u64, u64)> {
+    if element == 0 {
+        return None;
+    }
+    let at = lead.checked_add(offset)?;
+    if at >= heap_bytes {
+        return None;
+    }
+    let lead_lines = lead / LINE_BYTES;
+    if let Some(back) = (1..=lead_lines).find(|&b| (at - (lead - b * LINE_BYTES)).is_multiple_of(element)) {
+        let from = lead - back * LINE_BYTES;
+        return Some((from, at - from, heap_bytes - from));
+    }
+    let k = (1..element).find(|&k| {
+        k.checked_mul(LINE_BYTES)
+            .and_then(|d| lead.checked_add(d))
+            .is_some_and(|from| from <= at && from < heap_bytes && (at - from).is_multiple_of(element))
+    })?;
+    let from = lead + k * LINE_BYTES;
+    Some((from, at - from, heap_bytes - from))
+}
+
+#[cfg(test)]
+mod element_grid_tests {
+    use super::*;
+
+    #[test]
+    fn a_view_of_12_byte_elements_anywhere_in_the_first_128_kib_is_on_an_element() {
+        let lead = FED_LEAD_LINES * LINE_BYTES;
+        let copy = 0xae0_0000;
+        let heap = lead + copy;
+        for offset in [4u64, 8, 16720, 18880, 20624, 36800, 42400, 46832, 78176, 86000, 92816] {
+            let (from, at, bytes) =
+                element_grid_line(lead, heap, offset, 12).unwrap_or_else(|| panic!("none for {offset}"));
+            assert_eq!(from % LINE_BYTES, 0);
+            assert!(from < lead, "{offset}: {from:#x}");
+            assert_eq!(from + at, lead + offset);
+            assert_eq!(at % 12, 0);
+            assert_eq!(from + bytes, heap);
+            assert!(at < bytes);
+        }
+        // Not on 4 bytes, no element, past the copy.
+        assert_eq!(element_grid_line(lead, heap, 2, 12), None);
+        assert_eq!(element_grid_line(lead, heap, 16720, 0), None);
+        assert_eq!(element_grid_line(lead, heap, copy, 12), None);
+        // An element the two lines ahead do not serve: a line after.
+        let (from, at, _) = element_grid_line(lead, heap, 4 * LINE_BYTES + 8, 20).expect("a later line");
+        assert!(from > lead);
+        assert_eq!(from + at, lead + 4 * LINE_BYTES + 8);
+        assert_eq!(at % 20, 0);
+        // With no lines ahead, as before: none for a view in the first lines.
+        assert_eq!(element_grid_line(0, 0x40_0000, 4, 12), None);
+        assert_eq!(element_grid_line(0, 0x40_0000, 78176, 12), None);
+        let (from, at, bytes) = element_grid_line(0, 0x40_0000, 2 * LINE_BYTES + 78176, 12).expect("a later line");
+        assert_eq!(from, LINE_BYTES);
+        assert_eq!(from + at, 2 * LINE_BYTES + 78176);
+        assert_eq!(at % 12, 0);
+        assert_eq!(from + bytes, 0x40_0000);
+    }
 }
