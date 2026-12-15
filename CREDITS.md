@@ -31,7 +31,13 @@ Each ported file says where it came from, at its top.
   PlayStation pads read straight from HID, the adaptive triggers, haptics, touchpad and the
   PlayStation button symbols (commit 926b76c), and the texture sharpness under an upscaler. Those
   files in turn credit VIscosity, VIctory-xmem (lobomfz), Darner and Linux's `hid-playstation`
-  and `hid-sony` drivers, whose notes are kept in them.
+  and `hid-sony` drivers, whose notes are kept in them. Also fixes and speed-ups from VODKA's
+  releases and open pull requests by its contributors (the staging slots of exited threads, unset
+  root views, the stream pager's count, the heaps' list, a pipeline's first bind, the fed heap's
+  12-byte views, the shader cache on a full disk, the final gather at 4K, the pieces' free runs,
+  the relay, and others); each commit names its origin.
+- **[Beer-by-Foxhound](https://github.com/readmet3xt-lab/Beer-by-Foxhound)** by readmet3xt-lab
+  (GPL-3.0), through VODKA: DXGI's Alt+Enter turned off on every factory, and undone.
 - **[larp](https://github.com/larpcity/larp)** by larpcity and its contributors (GPL-3.0): the
   recording threads' priority and the per-thread cache of the tracked cells; the game saves'
   recovery and checks, the async calls' race fixes, the title memory's fixes and its low 4 GiB
