@@ -590,9 +590,10 @@ impl HostHeap {
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
         // used-resource entry names) read a wild address. Every slot starts
-        // null instead.
+        // null instead, but for a sampler heap's past the title's: they keep
+        // the plain samplers written above ([`null_fill_count`]).
         let started = std::time::Instant::now();
-        if let Err(e) = h.fill_null(kind, size) {
+        if let Err(e) = h.fill_null(kind, null_fill_count(sampler, count, size)) {
             tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
@@ -610,14 +611,17 @@ impl HostHeap {
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
     /// doubled by copies to a block, the block copied over the heap.
     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
-        const BLOCK: u32 = 1 << 16;
+        let block_size = null_fill_block_size(total);
+        if block_size == 0 {
+            return Ok(());
+        }
         let Some(host) = host() else { return Ok(()) };
         // SAFETY: plain heap creation and copies inside live heaps.
         unsafe {
             let block: ID3D12DescriptorHeap =
                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
-                    NumDescriptors: BLOCK,
+                    NumDescriptors: block_size,
                     ..Default::default()
                 })?;
             let start = block.GetCPUDescriptorHandleForHeapStart();
@@ -630,14 +634,14 @@ impl HostHeap {
                 null_view(start);
             }
             let mut filled = 1;
-            while filled < BLOCK {
-                let n = filled.min(BLOCK - filled);
+            while filled < block_size {
+                let n = filled.min(block_size - filled);
                 host.device.CopyDescriptorsSimple(n, at(filled), start, kind);
                 filled += n;
             }
             let mut done = 0;
             while done < total {
-                let n = BLOCK.min(total - done);
+                let n = block_size.min(total - done);
                 host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
                 done += n;
             }
@@ -650,6 +654,22 @@ impl HostHeap {
     fn null_sampler(&self, index: u32) {
         null_sampler(self.cpu(index));
     }
+}
+
+/// The slots [`HostHeap::fill_null`] makes null when a heap is made: a view
+/// heap's every one; a sampler heap's the title's only (`count`), as the
+/// slots past them up to `size` hold the plain linear sampler that a
+/// computed index clamped to 2,047 reads. Made null too, that read was a
+/// point sampler: filtered textures read as nearest texels. From larp-amd
+/// (iceboerg00/larp-amd, GPL-3.0-or-later) pull request 1365.
+fn null_fill_count(sampler: bool, count: u32, size: u32) -> u32 {
+    if sampler { count } else { size }
+}
+
+/// The CPU-side block [`HostHeap::fill_null`] copies from: 64K slots at
+/// most, and no more than it fills (a sampler heap's 2,048 at most).
+fn null_fill_block_size(total: u32) -> u32 {
+    total.min(1 << 16)
 }
 
 /// A plain point sampler at `at`.
@@ -3770,6 +3790,23 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
     crate::shows::wrote(at, None, "null");
+}
+
+#[cfg(test)]
+mod null_fill_tests {
+    use super::{SAMPLERS, null_fill_block_size, null_fill_count};
+
+    #[test]
+    fn the_null_fill_leaves_a_sampler_heaps_plain_samplers_and_fits_its_block() {
+        assert_eq!(null_fill_count(true, 128, SAMPLERS), 128);
+        assert_eq!(null_fill_count(true, 0, SAMPLERS), 0);
+        assert_eq!(null_fill_count(true, 4096, 4096), 4096);
+        assert_eq!(null_fill_count(false, 1024, 131_072), 131_072);
+        assert_eq!(null_fill_block_size(0), 0);
+        assert_eq!(null_fill_block_size(128), 128);
+        assert_eq!(null_fill_block_size(SAMPLERS), SAMPLERS);
+        assert_eq!(null_fill_block_size(1_000_000), 1 << 16);
+    }
 }
 
 #[cfg(test)]
