@@ -522,7 +522,7 @@ fn worker_priority_of(value: Option<&str>) -> Option<i32> {
 
 /// `WHISKEY_DSTORAGE_YIELD_MS=N` (read once; unset or 0: off, as before;
 /// at most 20): after each read it has finished and published, a worker
-/// that finds a title thread inside a submission or a present of ours
+/// that finds a title thread inside a submission of ours
 /// (`whiskey_gpu::queue::submitting`) waits, without the scheduler's lock,
 /// until none is or N ms have gone by, before it takes the next read. The
 /// frame waits for that thread (the copies a submission is prepared with
@@ -530,7 +530,9 @@ fn worker_priority_of(value: Option<&str>) -> Option<i32> {
 /// processor. Reads are only delayed, never dropped or reordered. The wait
 /// is in steps of the system's timer, about 1 ms under the layer's
 /// `timeBeginPeriod(1)`, so a worker may wait up to a step past the
-/// submission's end.
+/// submission's end. A submission that waits for the card (where it settles
+/// flights) is counted too, so a worker may stand aside while the processor
+/// is free: one more reason the switch is off and for an A/B.
 ///
 /// The idea is victory-bogdy's (GPL-3.0-or-later, V2.4
 /// `BOGDY_DSTORAGE_YIELD_MS`: its workers give way while a submission waits

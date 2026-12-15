@@ -941,8 +941,7 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
-/// The title's threads inside a submission or a present of ours now
-/// ([`submitting`]).
+/// The title's threads inside a submission of ours now ([`submitting`]).
 static SUBMITTING: AtomicUsize = AtomicUsize::new(0);
 
 /// The calling thread counted in [`SUBMITTING`] until this is dropped.
@@ -961,12 +960,18 @@ impl Drop for Submitting {
     }
 }
 
-/// Whether a title thread is inside `ExecuteCommandLists` or a present of
-/// ours now: what the frame waits for runs on that thread (the copies and
-/// compares a submission is prepared with, the sending), not on threads of
-/// ours. For `whiskey-hle`'s decompression workers, which may give way to
-/// it (`WHISKEY_DSTORAGE_YIELD_MS`). A hint read without a lock: a thread
-/// that comes in or goes out meanwhile is seen at the next look.
+/// Whether a title thread is inside `ExecuteCommandLists` of ours now: what
+/// the frame waits for runs on that thread (the copies and compares a
+/// submission is prepared with, the sending), not on threads of ours. For
+/// `whiskey-hle`'s decompression workers, which may give way to it
+/// (`WHISKEY_DSTORAGE_YIELD_MS`). A hint read without a lock: a thread that
+/// comes in or goes out meanwhile is seen at the next look.
+///
+/// Not the present: it ends in the swap chain's `Present`, which may block
+/// for a frame's time with the processor free. A submission may wait for
+/// the card too (where it settles flights: a synchronous one, the cap on
+/// lists in the air), and is counted all the same: telling those waits apart
+/// is `crate::host`'s submission path's to do.
 pub fn submitting() -> bool {
     SUBMITTING.load(Ordering::Relaxed) != 0
 }
@@ -999,7 +1004,6 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     whiskey_tracy::title_thread_name("title: presents");
-    let _submitting = Submitting::begin();
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     #[cfg(feature = "diagnostics")]
