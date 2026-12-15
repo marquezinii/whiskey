@@ -940,9 +940,11 @@ impl State {
             None if HOST_PAD_USED.load(Ordering::Relaxed) => PadState::default(),
             None => fallback(&keys),
         };
-        if self.kbm_held.newly_pressed(&keys, typed.pressed()) && !pad.pressed() {
+        let keyboard = self.kbm_held.newly_pressed(&keys, typed.pressed());
+        if keyboard && !pad.pressed() {
             note_input(LastInput::KeyboardMouse);
         }
+        mnk::update_pad_cursor(pad.pressed(), keyboard);
         self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events

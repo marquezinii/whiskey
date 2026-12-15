@@ -103,6 +103,9 @@ publishes that version's section as the release's notes. The format follows
   as closing its window does (suspended as on the console, the shaders made kept). It asks first:
   A or Enter once more quits, any other key keeps playing. What the game has not saved is lost,
   as with the window.
+- The mouse pointer hides over the game when a pad button or stick is pressed, as a console
+  shows none, and comes back as soon as the mouse moves or a key is pressed
+  (`WHISKEY_HIDE_PAD_CURSOR=0` keeps it shown).
 
 > Ideas from VODKA's open pull requests, written again for Whiskey. Built and unit-tested; **not
 > yet played in the game**.

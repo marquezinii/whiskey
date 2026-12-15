@@ -582,6 +582,83 @@ fn lock_sprint() -> MutexGuard<'static, Sprint> {
     SPRINT.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// From here to `update_pad_cursor`: the idea and its shape are VODKA's
+// (skuza-oss/vodka, its pad cursor and open pull request #2743, which turns
+// it on by default), GPL-3.0-or-later, written again for Whiskey.
+
+/// The cursor is hidden over the game's window because a pad was pressed;
+/// the next move of the mouse shows it.
+static PAD_CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the cursor stays hidden after a poll: `pad` pressed something
+/// anew, `keyboard` a key or a binding was pressed anew, `free` the F10 menu
+/// is open, where the cursor is left alone.
+fn pad_cursor_hidden(was_hidden: bool, pad: bool, keyboard: bool, free: bool) -> bool {
+    !free && !keyboard && (pad || was_hidden)
+}
+
+#[test]
+fn a_pad_press_hides_the_cursor_until_the_keyboard_or_the_menu() {
+    assert!(pad_cursor_hidden(false, true, false, false));
+    assert!(pad_cursor_hidden(true, false, false, false), "it stays hidden");
+    assert!(!pad_cursor_hidden(true, true, true, false), "a key shows it");
+    assert!(!pad_cursor_hidden(true, true, false, true), "F10 shows it");
+    assert!(!pad_cursor_hidden(false, false, false, false));
+}
+
+/// Hides the cursor over the game's window when a pad is pressed (`pad`, an
+/// edge: a stick held does not take the cursor back from a mouse just
+/// moved) and shows it again when a key is pressed anew (`keyboard`) or F10
+/// opens; a move of the mouse shows it too ([`window_message`]). A console
+/// shows no cursor, and a player on a pad had the system's arrow standing
+/// in the middle of the picture. On by default, for pads alone or beside
+/// mouse and keyboard; `WHISKEY_HIDE_PAD_CURSOR=0` leaves the cursor as it
+/// was. Called by the poll.
+pub(super) fn update_pad_cursor(pad: bool, keyboard: bool) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("WHISKEY_HIDE_PAD_CURSOR").map_or(true, |v| flag(&v) != Some(false))) {
+        return;
+    }
+    static PAD_HELD: AtomicBool = AtomicBool::new(false);
+    let pressed = !PAD_HELD.swap(pad, Relaxed) && pad;
+    let was = PAD_CURSOR_HIDDEN.load(Relaxed);
+    let hide = pad_cursor_hidden(was, pressed, keyboard, MENU_OPEN.load(Relaxed));
+    if hide == was {
+        return;
+    }
+    // Only for our own window in front, with the cursor over its client
+    // area: the system then asks that window for the cursor again.
+    // SAFETY: plain Win32 queries and a posted message; nothing is written
+    // but our locals.
+    unsafe {
+        let hwnd = wm::GetForegroundWindow();
+        let mut pid = 0;
+        wm::GetWindowThreadProcessId(hwnd, &mut pid);
+        let mut point = POINT { x: 0, y: 0 };
+        let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if hwnd.is_null()
+            || pid != std::process::id()
+            || wm::GetCursorPos(&mut point) == 0
+            || wm::WindowFromPoint(point) != hwnd
+            || windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point) == 0
+            || wm::GetClientRect(hwnd, &mut rect) == 0
+            || point.x < 0
+            || point.y < 0
+            || point.x >= rect.right
+            || point.y >= rect.bottom
+        {
+            PAD_CURSOR_HIDDEN.store(false, Relaxed);
+            return;
+        }
+        PAD_CURSOR_HIDDEN.store(hide, Relaxed);
+        // A WM_SETCURSOR of our own: its hit test alone in the parameter
+        // (one the mouse makes has its message in the high word).
+        if wm::PostMessageW(hwnd, wm::WM_SETCURSOR, hwnd as usize, wm::HTCLIENT as isize) == 0 {
+            PAD_CURSOR_HIDDEN.store(false, Relaxed);
+        }
+    }
+}
+
 /// The mouse was the menus' at the last poll.
 static UI_WAS_ON: AtomicBool = AtomicBool::new(false);
 /// Mouse buttons held since a menu let the mouse go: ignored until let go.
@@ -589,9 +666,25 @@ static SWALLOWED: AtomicU32 = AtomicU32::new(0);
 
 /// The windows' message handler (`whiskey_gpu::on_window_input`): mouse
 /// buttons and the wheel noted, the buttons forgotten with the focus, and
-/// the cursor hidden over the client area while the look holds it. Every
-/// message but a hidden cursor's goes on to the window as before.
+/// the cursor hidden over the client area while the look holds it, or
+/// while a pad is played ([`update_pad_cursor`]). Every message but a
+/// hidden cursor's goes on to the window as before.
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    // Before mouse and keyboard's own: a player on a pad alone has it off.
+    if message == wm::WM_KILLFOCUS {
+        PAD_CURSOR_HIDDEN.store(false, Relaxed);
+    } else if message == wm::WM_SETCURSOR && PAD_CURSOR_HIDDEN.load(Relaxed) {
+        // Ours (`update_pad_cursor`) has the hit test alone; one the mouse
+        // makes as it moves has its message in the high word, and shows the
+        // cursor again.
+        // SAFETY: a plain query.
+        if lparam == wm::HTCLIENT as isize && !MENU_OPEN.load(Relaxed) && unsafe { wm::GetForegroundWindow() } == hwnd {
+            // SAFETY: a plain Win32 call on the window's thread.
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            return Some(1);
+        }
+        PAD_CURSOR_HIDDEN.store(false, Relaxed);
+    }
     if !enabled() {
         return None;
     }
