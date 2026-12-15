@@ -6,7 +6,8 @@
 //! whole size, and card memory is mapped into it chunk by chunk, a chunk a whole number of
 //! 64 KiB tiles (`ID3D12CommandQueue::UpdateTileMappings`, whose ranges count "in tiles (not
 //! bytes)"; a reserved resource may "have tiles from multiple heaps"). The memory of a chunk is
-//! a piece of a heap of `crate::heaps` (kind `Card`, [`crate::heaps::Tiles`]), counted in the
+//! a piece of a heap of `crate::heaps` ([`crate::heaps::Tiles`], taken from heaps of 4 MiB of its own
+//! where it fits one, `crate::heaps::tiles`), counted in the
 //! memory account (`crate::hostmem`, the pool of the buffer's [`Class`]) while the chunk holds
 //! it and back in the heaps when it does not. A buffer's layout is row-major, reserved or not, so its bytes
 //! are where a whole buffer's are.
