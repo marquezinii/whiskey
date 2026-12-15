@@ -53,13 +53,19 @@
 //! so two members laid over each other on the host do not hold each
 //! other's bytes where the console's do, and a member the title reads
 //! across a discard (counting on what its pages held) reads the other's
-//! texels instead. Two kinds are kept from that:
+//! texels instead. Three kinds are kept from that:
 //! - a member of a format [`own_formats`] names (by default R11G11B10, the
 //!   copy of the scene the water reads in the next frame: shared, it drew
-//!   coloured dots along waterlines) overlaps no other, where the bytes that
-//!   costs fit the card's room ([`fits`]; else the layout is made without);
+//!   coloured dots along waterlines) overlaps no other;
+//! - so does a target of the output's size in a format [`screen_formats`]
+//!   names (by default the RGBA8 and RG8 pair the Focus view's composite
+//!   reads: shared, it drew full-screen bands);
 //! - the shoreline pair ([`kept_apart`]) overlaps only where the title has
 //!   all of one in the other's pages (in part, a blue fringe at the shore).
+//!
+//! Memory of their own is taken where the bytes it costs fit the card's room
+//! ([`fits`]; else the layout is made without, and the log says so), or
+//! whatever it costs where a variable names the formats.
 //!
 //! Lock order: [`STATE`] is taken under a texture's own lock
 //! (`crate::resource` `hosted`); a buffer's copy asks for its place with no
@@ -459,8 +465,13 @@ fn lay_out(
     // What is kept apart (module comment): members of their own, and the
     // shoreline pair where it overlaps in part.
     let guards = guards_on();
-    let policy = own_formats();
-    let isolated: Vec<bool> = ones.iter().map(|o| guards && policy.formats.contains(&o.desc.Format.0)).collect();
+    let (policy, screen, output) = (own_formats(), screen_formats(), run_output());
+    let by_format: Vec<bool> = ones.iter().map(|o| guards && policy.formats.contains(&o.desc.Format.0)).collect();
+    let by_size: Vec<bool> = ones.iter().map(|o| guards && screen_member(&o.desc, &screen.formats, output)).collect();
+    // Named by a variable, whatever they cost; else where that fits.
+    let forced: Vec<bool> =
+        (0..ones.len()).map(|i| (by_format[i] && policy.named) || (by_size[i] && screen.named)).collect();
+    let wanted: Vec<bool> = (0..ones.len()).map(|i| by_format[i] || by_size[i]).collect();
     let apart = |i: usize, j: usize| {
         guards && kept_apart((&ones[i].desc, ones[i].bytes), (&ones[j].desc, ones[j].bytes), common[i][j])
     };
@@ -469,42 +480,36 @@ fn lay_out(
     let heaps_n = if one_heap { 1 } else { 3 };
     // Largest first, each at the lowest offset (0, or the end of one
     // placed) where everything placed that it would overlap shares a page
-    // with it and may overlap it; `isolate`: members of their own overlap
-    // none.
-    let packed = |isolate: bool| {
-        pack(&slots, heaps_n, |i, j, _| {
-            shares[i][j] && !(isolate && (isolated[i] || isolated[j])) && !apart(i, j)
-        })
-    };
+    // with it and may overlap it; the members `own` overlap none.
+    let packed = |own: &[bool]| pack(&slots, heaps_n, |i, j, _| shares[i][j] && !own[i] && !own[j] && !apart(i, j));
     let total = |placed: &[Vec<(u64, u64, usize)>]| placed.iter().map(|there| heap_size(there, &slots).0).sum::<u64>();
-    let isolated_n = isolated.iter().filter(|&&b| b).count();
-    let mut isolating = isolated_n > 0;
-    let (offsets, placed) = if isolating && !policy.named {
+    let mut own: &[bool] = &wanted;
+    let (offsets, placed) = if wanted != forced {
         // Their own memory costs what the layout grows by: taken where that
         // fits the card's room, else the layout without it.
-        let with = packed(true);
-        let without = packed(false);
+        let with = packed(&wanted);
+        let without = packed(&forced);
         let more = total(&with.1).saturating_sub(total(&without.1));
         if fits(figures, more) {
             with
         } else {
-            isolating = false;
+            own = &forced;
             COUNT[ISOLATION_REFUSED].fetch_add(1, Relaxed);
             tracing::info!(
                 more_mb = more >> 20,
                 used_mb = figures.map(|f| f.used >> 20),
                 target_mb = figures.map(|f| f.target() >> 20),
                 "alias pool: its members of their own formats share as the others do, the bytes that takes not fitting \
-                 the card's room (the water's copy of the scene may show dots along waterlines)"
+                 the card's room (the water's copy of the scene may show dots along waterlines, the Focus view bands)"
             );
             without
         }
     } else {
-        packed(isolating)
+        packed(&forced)
     };
-    if isolating {
-        COUNT[ISOLATED].fetch_add(isolated_n as u64, Relaxed);
-    }
+    let of_their_own = |rule: &[bool]| (0..ones.len()).filter(|&i| own[i] && rule[i]).count();
+    let (by_format_n, by_size_n) = (of_their_own(&by_format), of_their_own(&by_size));
+    COUNT[ISOLATED].fetch_add(own.iter().filter(|&&b| b).count() as u64, Relaxed);
     let pairs_apart =
         (0..ones.len()).map(|i| (i + 1..ones.len()).filter(|&j| shares[i][j] && apart(i, j)).count()).sum::<usize>();
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
@@ -549,7 +554,10 @@ fn lay_out(
     tracing::info!(
         guards,
         own_formats = ?policy.formats,
-        members_of_their_own = if isolating { isolated_n } else { 0 },
+        members_of_their_own = by_format_n,
+        screen_formats = ?screen.formats,
+        output = ?output,
+        screen_members = by_size_n,
         shoreline_pairs_apart = pairs_apart,
         "alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB with memory of its \
          own each, {} MB in {} heap(s), members overlapping only where the title has them share a page",
@@ -696,6 +704,59 @@ fn own_formats() -> &'static OwnFormats {
     &OWN
 }
 
+/// The formats whose targets of the output's size overlap no other
+/// ([`screen_member`]): those `WHISKEY_ALIAS_OWN_SCREEN` names (as
+/// [`formats_named`] reads them; empty: none), else R8G8B8A8 (28) and R8G8
+/// (49).
+///
+/// With the title's own upscaler at the full size, the composite of the
+/// Focus view samples two targets of the output's size, of these formats,
+/// across a discard: while they shared host memory with other members it
+/// was drawn with full-screen bands, and clean once they did not (zeroed on
+/// the discard instead, still banded). That the title counts on their bytes
+/// across the discard is inferred from that, not seen. They cost their
+/// memory: about 13 MB at 1080p, four times that at 4K. From VODKA
+/// (skuza-oss/vodka, GPL-3.0-or-later) pull request 2434.
+fn screen_formats() -> &'static OwnFormats {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM};
+    static SCREEN: std::sync::LazyLock<OwnFormats> = std::sync::LazyLock::new(|| {
+        let named = std::env::var("WHISKEY_ALIAS_OWN_SCREEN").ok();
+        let default = [DXGI_FORMAT_R8G8B8A8_UNORM.0, DXGI_FORMAT_R8G8_UNORM.0];
+        OwnFormats { formats: formats_named(named.as_deref(), &default), named: named.is_some() }
+    });
+    &SCREEN
+}
+
+/// Whether a member of `desc` is a target of the output's size (`output`,
+/// once known) in one of `formats`: one 2D slice, one level.
+fn screen_member(desc: &D3D12_RESOURCE_DESC, formats: &[i32], output: Option<(u32, u32)>) -> bool {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.DepthOrArraySize == 1
+        && desc.MipLevels == 1
+        && formats.contains(&desc.Format.0)
+        && output.is_some_and(|(w, h)| (desc.Width, desc.Height) == (u64::from(w), h))
+}
+
+/// The run's output size ([`output_is`]).
+static OUTPUT: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
+/// The run's output size, once the title's first settings apply has made it
+/// current (`whiskey_hle` settings): the size the title makes its
+/// screen-sized targets at, for the run (it makes its back buffers once).
+/// The first size given stays; a size of 0 is none.
+pub fn output_is(width: u32, height: u32) {
+    if width > 0 && height > 0 && OUTPUT.set((width, height)).is_ok() {
+        tracing::debug!(width, height, "alias pool: the run's output size");
+    }
+}
+
+/// The run's output size, if [`output_is`] has given it: until then the
+/// rule of [`screen_formats`] is off.
+fn run_output() -> Option<(u32, u32)> {
+    OUTPUT.get().copied()
+}
+
 /// DXGI format numbers by commas or spaces (empty, or no number: none);
 /// `default` where the variable is not set.
 fn formats_named(var: Option<&str>, default: &[i32]) -> Vec<i32> {
@@ -832,6 +893,36 @@ mod kept_apart_tests {
         for other in [mask, drawn, sampled] {
             assert!(!kept_apart((&storage, full), (&other, part), part));
         }
+    }
+
+    #[test]
+    fn output_sized_targets_of_the_screen_formats_are_told_and_no_others() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D};
+        let formats = formats_named(None, &[28, 49]);
+        let output = Some((1920, 1080));
+        let target = |format: i32, width: u64, height: u32| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format),
+            Width: width,
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            ..Default::default()
+        };
+        assert!(screen_member(&target(28, 1920, 1080), &formats, output));
+        assert!(screen_member(&target(49, 1920, 1080), &formats, output));
+        // Another size, another format, or the output not known yet.
+        assert!(!screen_member(&target(28, 2048, 2048), &formats, output));
+        assert!(!screen_member(&target(28, 1080, 1920), &formats, output));
+        assert!(!screen_member(&target(10, 1920, 1080), &formats, output));
+        assert!(!screen_member(&target(28, 1920, 1080), &formats, None));
+        // Slices, levels or depth make it another kind of member.
+        let one = target(28, 1920, 1080);
+        assert!(!screen_member(&D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..one }, &formats, output));
+        assert!(!screen_member(&D3D12_RESOURCE_DESC { MipLevels: 11, ..one }, &formats, output));
+        assert!(!screen_member(&D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..one }, &formats, output));
+        // Named empty: none.
+        assert!(!screen_member(&one, &formats_named(Some(""), &[28, 49]), output));
     }
 
     #[test]
