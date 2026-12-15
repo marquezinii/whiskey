@@ -51,6 +51,11 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// The language of the menu over the game (`whiskey_hle::settings`):
+    /// 0 English, 1 Portuguese. Its default is the launcher's, which it
+    /// passes as `WHISKEY_LANGUAGE` (not a variable that wins over the
+    /// file: the menu changes it while the game runs).
+    Language,
 }
 
 impl Target {
@@ -67,6 +72,21 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::Language => Some("launcher's"),
+        }
+    }
+
+    /// [`Target::layer_default`] in Portuguese.
+    pub const fn layer_default_portuguese(self) -> Option<&'static str> {
+        match self {
+            Target::Field { .. } | Target::OutputSize { .. } => None,
+            Target::Upscaler | Target::FrameGenerator => Some("DLSS ou FSR"),
+            Target::UpscalerScale => Some("desempenho"),
+            Target::Sharpening => Some("desligado"),
+            Target::Reflex => Some("ligado"),
+            Target::FrameGeneration => Some("desligado"),
+            Target::TextureDetail => Some("completo"),
+            Target::Language => Some("do launcher"),
         }
     }
 
@@ -81,7 +101,8 @@ impl Target {
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => false,
+            | Target::TextureDetail
+            | Target::Language => false,
         }
     }
 }
@@ -241,6 +262,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
         env: Some("WHISKEY_RESOLUTION"),
+    },
+    Setting {
+        key: "language",
+        page: Page::Picture,
+        label: "Language / Idioma",
+        about: "The language of this menu: English or Portuguese (Brazil). Its default is the launcher's.",
+        target: Target::Language,
+        choices: &[c("en", 0.0), c("pt-br", 1.0)],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "frame_rate",
@@ -542,6 +573,7 @@ const fn w(key: &'static str, label: &'static str, about: &'static str) -> Words
 /// Every option of [`SETTINGS`] in Portuguese, by its key (a test holds them to the same keys).
 pub const PORTUGUESE: &[Words] = &[
     w("resolution", "Resolução de saída", "Tamanho de saída em que o jogo renderiza: a janela, os back buffers e os alvos medidos pela saída (o tamanho de render é uma parte dele)."),
+    w("language", "Language / Idioma", "O idioma deste menu: inglês ou português (Brasil). O padrão é o do launcher."),
     w("frame_rate", "Limite de quadros", "Quadros por segundo que o jogo busca: o intervalo de quadro que ele pede e o menor passo do relógio do jogo."),
     w("upscaler", "Upscaler", "O que amplia a imagem: NVIDIA DLSS, ou AMD FSR (FSR 4 nas placas AMD que o têm, senão FSR 3.1), no lugar do upscaler do próprio jogo, que renderiza a dois terços da saída (desligado)."),
     w("upscaler_mode", "Modo do upscaler", "Tamanho de render com DLSS ou FSR, cada lado como parte da saída: nativo 1 (DLAA com DLSS, o anti-aliasing nativo do FSR), qualidade 0,667, equilibrado 0,58, desempenho 0,5, ultra desempenho 0,333, no múltiplo de 16 pixels mais próximo. O nativo é o que mais pesa na placa, e ocupa memória com alvos do tamanho da saída."),
@@ -573,43 +605,43 @@ pub const PORTUGUESE: &[Words] = &[
     w("water_quality", "Qualidade da água", "Qualidade da água."),
     w("async_compute_enabled", "Computação assíncrona", "Deixa o jogo rodar trabalho na fila de computação assíncrona."),
     w("alpha_transmission", "Luz por superfícies finas", "Qualidade da luz que atravessa superfícies finas (folhas, tecido)."),
-    w("bvh_quality", "Qualidade da estrutura de ray tracing", "Qualidade das estruturas de ray tracing."),
+    w("bvh_quality", "Estrutura de ray tracing", "Qualidade das estruturas de ray tracing."),
     w("damage_models_enabled", "Modelos de dano", "Modelos de dano de veículos e objetos."),
     w("decal_quality", "Qualidade dos decalques", "Qualidade dos decalques."),
-    w("decoration_resolution_shift", "Redução das texturas de decoração", "Resolução das texturas de decoração, como uma redução em potência de dois."),
-    w("deepsurface_quality", "Qualidade das superfícies fundas", "Qualidade das superfícies fundas (neve, lama, areia que se deformam)."),
+    w("decoration_resolution_shift", "Texturas de decoração, redução", "Resolução das texturas de decoração, como uma redução em potência de dois."),
+    w("deepsurface_quality", "Superfícies que se deformam", "Qualidade das superfícies fundas (neve, lama, areia que se deformam)."),
     w("directional_screen_space_shadow_quality", "Sombras de tela do sol", "Qualidade das sombras em espaço de tela do sol."),
     w("fur_display_quality", "Qualidade do pelo", "Qualidade do pelo."),
-    w("grass_lod", "Distância de detalhe da grama", "Escala da distância de detalhe da grama."),
+    w("grass_lod", "Dist. de detalhe da grama", "Escala da distância de detalhe da grama."),
     w("hair_gpu_memory_budget", "Memória do cabelo", "Orçamento de memória do cabelo na placa."),
     w("hair_simulation_quality", "Simulação do cabelo", "Qualidade da simulação do cabelo."),
-    w("lod_scale", "Distância de detalhe dos objetos", "Escala da distância de detalhe dos objetos."),
-    w("tex_lod_scale_global", "Distância das texturas, todas", "Escala da distância de detalhe das texturas, todas as texturas."),
-    w("tex_lod_scale_mat_high", "Distância das texturas, mat. alto", "Escala da distância de detalhe das texturas, materiais de alto detalhe."),
-    w("tex_lod_scale_mat_med", "Distância das texturas, mat. médio", "Escala da distância de detalhe das texturas, materiais de detalhe médio."),
-    w("tex_lod_scale_mat_low", "Distância das texturas, mat. baixo", "Escala da distância de detalhe das texturas, materiais de baixo detalhe."),
-    w("tex_lod_scale_buildings", "Distância das texturas, prédios", "Escala da distância de detalhe das texturas, prédios."),
-    w("tex_lod_scale_objects", "Distância das texturas, objetos", "Escala da distância de detalhe das texturas, objetos."),
-    w("tex_lod_scale_hd", "Distância das texturas, modelos HD", "Escala da distância de detalhe das texturas, modelos de alto detalhe."),
-    w("tex_lod_scale_orphan_hd", "Distância das texturas, HD avulsos", "Escala da distância de detalhe das texturas, modelos de alto detalhe sem modelo pai."),
-    w("tex_lod_scale_lod", "Distância das texturas, distantes", "Escala da distância de detalhe das texturas, modelos distantes."),
-    w("tex_lod_scale_slod1", "Distância das texturas, longe 1", "Escala da distância de detalhe das texturas, modelos longe, nível 1."),
-    w("tex_lod_scale_slod2", "Distância das texturas, longe 2", "Escala da distância de detalhe das texturas, modelos longe, nível 2."),
-    w("tex_lod_scale_slod3", "Distância das texturas, longe 3", "Escala da distância de detalhe das texturas, modelos longe, nível 3."),
-    w("tex_lod_scale_slod4", "Distância das texturas, longe 4", "Escala da distância de detalhe das texturas, modelos longe, nível 4."),
+    w("lod_scale", "Dist. de detalhe dos objetos", "Escala da distância de detalhe dos objetos."),
+    w("tex_lod_scale_global", "Dist. de texturas, todas", "Escala da distância de detalhe das texturas, todas as texturas."),
+    w("tex_lod_scale_mat_high", "Dist. de texturas, mat. alto", "Escala da distância de detalhe das texturas, materiais de alto detalhe."),
+    w("tex_lod_scale_mat_med", "Dist. de texturas, mat. médio", "Escala da distância de detalhe das texturas, materiais de detalhe médio."),
+    w("tex_lod_scale_mat_low", "Dist. de texturas, mat. baixo", "Escala da distância de detalhe das texturas, materiais de baixo detalhe."),
+    w("tex_lod_scale_buildings", "Dist. de texturas, prédios", "Escala da distância de detalhe das texturas, prédios."),
+    w("tex_lod_scale_objects", "Dist. de texturas, objetos", "Escala da distância de detalhe das texturas, objetos."),
+    w("tex_lod_scale_hd", "Dist. de texturas, modelos HD", "Escala da distância de detalhe das texturas, modelos de alto detalhe."),
+    w("tex_lod_scale_orphan_hd", "Dist. de texturas, HD avulsos", "Escala da distância de detalhe das texturas, modelos de alto detalhe sem modelo pai."),
+    w("tex_lod_scale_lod", "Dist. de texturas, distantes", "Escala da distância de detalhe das texturas, modelos distantes."),
+    w("tex_lod_scale_slod1", "Dist. de texturas, longe 1", "Escala da distância de detalhe das texturas, modelos longe, nível 1."),
+    w("tex_lod_scale_slod2", "Dist. de texturas, longe 2", "Escala da distância de detalhe das texturas, modelos longe, nível 2."),
+    w("tex_lod_scale_slod3", "Dist. de texturas, longe 3", "Escala da distância de detalhe das texturas, modelos longe, nível 3."),
+    w("tex_lod_scale_slod4", "Dist. de texturas, longe 4", "Escala da distância de detalhe das texturas, modelos longe, nível 4."),
     w("small_cull_threshold", "Corte de objetos pequenos", "Tamanho abaixo do qual objetos pequenos não são desenhados."),
     w("max_tex_upgrades_per_frame", "Melhorias de textura por quadro", "Melhorias de detalhe de textura que o streaming faz por quadro, no máximo."),
-    w("texture_streaming_quality", "Qualidade do streaming de texturas", "Qualidade do streaming de texturas."),
+    w("texture_streaming_quality", "Streaming de texturas", "Qualidade do streaming de texturas."),
     w("lens_flares_screen_res_div_exponent", "Redução dos reflexos de lente", "Resolução dos reflexos de lente, como uma divisão da tela em potência de dois."),
     w("ped_max_texture_quality", "Limite de textura das pessoas", "Qualidade de textura mais alta das pessoas."),
-    w("ped_prop_max_texture_quality", "Limite de textura dos acessórios", "Qualidade de textura mais alta dos acessórios das pessoas."),
-    w("pom_quality", "Qualidade da oclusão por paralaxe", "Qualidade do mapeamento de oclusão por paralaxe."),
+    w("ped_prop_max_texture_quality", "Textura máx. dos acessórios", "Qualidade de textura mais alta dos acessórios das pessoas."),
+    w("pom_quality", "Oclusão por paralaxe", "Qualidade do mapeamento de oclusão por paralaxe."),
     w("rt_directional_shadows", "Sombras do sol com ray tracing", "Sombras do sol com ray tracing."),
     w("rt_local_shadows", "Sombras locais com ray tracing", "Sombras das luzes locais com ray tracing."),
     w("rt_lod_light_shadows", "Luzes distantes com ray tracing", "Sombras das luzes distantes com ray tracing."),
     w("rt_dynamic_shadows", "Sombras móveis com ray tracing", "Sombras de objetos em movimento com ray tracing."),
     w("shadow_alpha_shadow_quality", "Sombras de transparentes", "Qualidade das sombras de superfícies transparentes."),
-    w("shadow_alpha_tinted_shadows", "Sombras coloridas de transparentes", "Sombras coloridas de superfícies transparentes."),
+    w("shadow_alpha_tinted_shadows", "Sombras coloridas transparentes", "Sombras coloridas de superfícies transparentes."),
     w("shadow_grass_shadows", "Sombras da grama", "Qualidade das sombras da grama."),
     w("shadow_long_shadows", "Sombras longas", "Sombras longas."),
     w("shadow_particle_shadows", "Sombras de partículas", "Sombras das partículas."),
@@ -645,6 +677,17 @@ pub fn portuguese(key: &str) -> Option<&'static Words> {
     PORTUGUESE.iter().find(|w| w.key == key)
 }
 
+/// A choice's text as the menu and the launcher show it, in Portuguese where `portuguese`: a
+/// language by its own name, else [`choice_portuguese`] or the text as it is.
+pub fn choice_shown(text: &str, portuguese: bool) -> &str {
+    match text {
+        "en" => "English",
+        "pt-br" => "Português",
+        t if portuguese => choice_portuguese(t),
+        t => t,
+    }
+}
+
 /// A choice's text ([`Choice::text`], as the file writes it) in Portuguese: a word of the
 /// choices translated, a number or a name (`2x`, `DLSS`, `1/2`) as it is.
 pub fn choice_portuguese(text: &str) -> &str {
@@ -675,16 +718,30 @@ mod tests {
     /// Every option has its name and what it does in both languages, none empty, and every word
     /// of its choices has a Portuguese one (numbers and names are the same in both).
     #[test]
+    fn the_layers_defaults_are_in_both_languages() {
+        for s in SETTINGS {
+            assert_eq!(s.target.layer_default().is_some(), s.target.layer_default_portuguese().is_some(), "{}", s.key);
+        }
+        let language = SETTINGS.iter().find(|s| s.key == "language").unwrap();
+        assert_eq!((language.page, language.env, language.at_launch()), (Page::Picture, None, false), "changed in the menu");
+        assert_eq!(language.choices.iter().map(|c| choice_shown(c.text, false)).collect::<Vec<_>>(), ["English", "Português"]);
+    }
+
+    #[test]
     fn every_option_is_in_both_languages() {
         assert_eq!(PORTUGUESE.len(), SETTINGS.len(), "one entry each");
         for s in SETTINGS {
             let pt = portuguese(s.key).unwrap_or_else(|| panic!("{} has no Portuguese", s.key));
             assert!(!s.label.is_empty() && !s.about.is_empty(), "{}", s.key);
             assert!(!pt.label.is_empty() && !pt.about.is_empty(), "{}", s.key);
+            // The menu over the game has 31 columns for a name (`whiskey_hle` menu).
+            for label in [s.label, pt.label] {
+                assert!(label.chars().count() <= 31, "{}: {label}", s.key);
+            }
             for c in s.choices {
                 let same_in_both = c.text.chars().all(|ch| !ch.is_ascii_lowercase() || "x".contains(ch))
                     || ["dlss", "fsr", "ultra"].contains(&c.text);
-                assert!(same_in_both || choice_portuguese(c.text) != c.text, "{}: {}", s.key, c.text);
+                assert!(same_in_both || choice_shown(c.text, true) != c.text, "{}: {}", s.key, c.text);
             }
         }
     }

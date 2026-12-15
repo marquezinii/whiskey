@@ -4,10 +4,16 @@
 //! gives the buttons held at each of its polls). While it is open, and
 //! until everything is let go after it closes, the title is given no pad
 //! or keyboard input. Drawn by `whiskey_gpu::overlay`.
+//!
+//! In English or Portuguese (Brazil), as its own Language option says, by
+//! default the launcher's (`whiskey_game::settings::Target::Language`):
+//! the options' names and what they do from the layer's table, every word
+//! of its own here. The status lines the layer's parts give (`whiskey_gpu`
+//! dlss, dlssfg, reflex, sharpen, cardmem) are in English still.
 
 use std::time::{Duration, Instant};
 
-use whiskey_game::settings::{Page, When};
+use whiskey_game::settings::{Page, When, portuguese};
 use whiskey_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use super::{Pick, QUEUED, State, file, save, state};
@@ -76,6 +82,11 @@ fn index(pick: Pick) -> usize {
 
 fn pick(index: usize) -> Pick {
     index.checked_sub(1)
+}
+
+/// `en` or `pt`, as the menu's language is.
+fn t<'a>(en: &'a str, pt: &'a str) -> &'a str {
+    if super::portuguese() { pt } else { en }
 }
 
 /// The menu's share of a poll of the input: `held`, the actions held now,
@@ -168,9 +179,11 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & CONFIRM != 0 {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
-                s.menu.note = Some(format!(
-                    "Fixed by {var} in the environment: not changed here."
-                ))
+                s.menu.note = Some(if super::portuguese() {
+                    format!("Definida por {var} pelo ambiente: não muda aqui.")
+                } else {
+                    format!("Fixed by {var} in the environment: not changed here.")
+                })
             }
             None => s.menu.edit = Some(index(s.opts[o].wanted)),
         }
@@ -232,7 +245,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = vec![String::new()];
     for word in text.split_whitespace() {
         let line = lines.last_mut().expect("one line at least");
-        if !line.is_empty() && line.len() + 1 + word.len() > width {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
             lines.push(word.to_owned());
         } else {
             if !line.is_empty() {
@@ -262,9 +275,39 @@ fn rule() -> Row {
 
 fn when_text(when: When) -> (&'static str, Tone) {
     match when {
-        When::Now => ("now", Tone::Now),
-        When::Reset => ("now, resets", Tone::Now),
-        When::Start(_) => ("next start", Tone::Later),
+        When::Now => (t("now", "agora"), Tone::Now),
+        When::Reset => (t("now, resets", "agora, refaz"), Tone::Now),
+        When::Start(_) => (t("next start", "próximo início"), Tone::Later),
+    }
+}
+
+/// Why a change waits for the next start, in Portuguese: the reasons the
+/// table and the layer give (`Opt::when`).
+fn why_portuguese(why: &str) -> &str {
+    match why {
+        "no hook of the condition of the settings manager's update" => {
+            "sem o gancho da condição de atualização do gerenciador de ajustes"
+        }
+        "neither DLSS nor FSR is there, or no hook of the title's frame reset" => {
+            "nem DLSS nem FSR estão presentes, ou sem o gancho do reset de quadro do jogo"
+        }
+        "the title makes its window and back buffers at this size once, at start" => {
+            "o jogo cria a janela e os back buffers nesse tamanho uma vez, ao abrir"
+        }
+        other => other,
+    }
+}
+
+/// When a change takes effect, in the menu's language (the file's
+/// comments say it in English, `file::when`).
+fn when_line(when: When) -> String {
+    if !super::portuguese() {
+        return file::when(when);
+    }
+    match when {
+        When::Now => "Vale na hora.".into(),
+        When::Reset => "Vale na hora: o jogo refaz os recursos do renderizador.".into(),
+        When::Start(why) => format!("Vale no próximo início ({}).", why_portuguese(why)),
     }
 }
 
@@ -275,23 +318,27 @@ fn show(s: &State) {
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
     let mut rows = Vec::new();
-    let mut title = vec![span(overlay::BRAND_COLUMNS + 1, "Settings", Tone::Dim)];
+    let pt = super::portuguese();
+    let mut title = vec![span(overlay::BRAND_COLUMNS + 1, t("Settings", "Ajustes"), Tone::Dim)];
     let mut column = 46;
-    for (i, name) in ["Picture", "Untested"].iter().enumerate() {
+    for (i, name) in [t("Picture", "Imagem"), t("Untested", "Não testadas")].iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let text = if i == page {
-            name.to_ascii_uppercase()
+            name.to_uppercase()
         } else {
             (*name).to_owned()
         };
-        let width = text.len() as u16 + 2;
+        let width = text.chars().count() as u16 + 2;
         title.push(span(column, text, tone));
         column += width;
     }
     rows.push(row(Band::Brand, title));
     let about_page = match PAGES[page] {
-        Page::Picture => "Read in the title's code.",
-        Page::Untested => "Read by the title; their effect on this host is not known.",
+        Page::Picture => t("Read in the title's code.", "Lidas no código do jogo."),
+        Page::Untested => t(
+            "Read by the title; their effect on this host is not known.",
+            "Lidas pelo jogo; o efeito delas neste PC não é conhecido.",
+        ),
     };
     rows.push(row(
         Band::Plain,
@@ -309,23 +356,27 @@ fn show(s: &State) {
         let opt = &s.opts[o];
         let selected = top + slot == at;
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
-        let mut spans = vec![span(LABEL_AT, opt.def.label, label_tone)];
+        let label = match portuguese(opt.def.key) {
+            Some(w) if pt => w.label,
+            _ => opt.def.label,
+        };
+        let mut spans = vec![span(LABEL_AT, label, label_tone)];
         match (&opt.env, s.menu.edit.filter(|_| selected)) {
             (Some((text, _)), _) => {
                 spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
-                spans.push(span(WHEN_AT, "environment", Tone::Fixed));
+                spans.push(span(WHEN_AT, t("environment", "pelo ambiente"), Tone::Fixed));
             }
             (None, Some(e)) => {
                 spans.push(span(
                     VALUE_AT,
-                    format!("< {} >", opt.text(pick(e))),
+                    format!("< {} >", opt.shown(pick(e), pt)),
                     Tone::Value,
                 ));
                 let (w, t) = when_text(opt.when(s.live));
                 spans.push(span(WHEN_AT, w, t));
             }
             (None, None) => {
-                spans.push(span(VALUE_AT, opt.text(opt.wanted), Tone::Value));
+                spans.push(span(VALUE_AT, opt.shown(opt.wanted, pt), Tone::Value));
                 let (w, t) = when_text(opt.when(s.live));
                 spans.push(span(WHEN_AT, w, t));
             }
@@ -341,7 +392,11 @@ fn show(s: &State) {
     }
     rows.push(rule());
     let selected = list.get(at).map(|&o| &s.opts[o]);
-    let mut about = selected.map_or_else(Vec::new, |o| wrap(o.def.about, (COLUMNS - 2) as usize));
+    let about_of = |o: &super::Opt| match portuguese(o.def.key) {
+        Some(w) if pt => w.about,
+        _ => o.def.about,
+    };
+    let mut about = selected.map_or_else(Vec::new, |o| wrap(about_of(o), (COLUMNS - 2) as usize));
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
@@ -349,7 +404,11 @@ fn show(s: &State) {
     let (effect, effect_tone, state_line) = match selected {
         Some(o) => match (&o.env, o.def.env) {
             (Some((text, _)), Some(var)) => (
-                format!("Fixed by {var}={text} in the environment; the file's value is not used."),
+                if pt {
+                    format!("Definida por {var}={text} pelo ambiente; o valor do arquivo não é usado.")
+                } else {
+                    format!("Fixed by {var}={text} in the environment; the file's value is not used.")
+                },
                 Tone::Fixed,
                 String::new(),
             ),
@@ -361,11 +420,11 @@ fn show(s: &State) {
                     Tone::Later
                 };
                 let running = if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
-                    format!("This run: {}.", o.text(o.running))
+                    format!("{} {}.", t("This run:", "Nesta sessão:"), o.shown(o.running, pt))
                 } else {
                     super::ours_status(o.def.target)
                 };
-                (file::when(when), tone, running)
+                (when_line(when), tone, running)
             }
         },
         None => (String::new(), Tone::Dim, String::new()),
@@ -383,20 +442,90 @@ fn show(s: &State) {
             Band::Plain,
             vec![span(
                 1,
-                "No hooks for this build: the title's settings are not changed.",
+                t(
+                    "No hooks for this build: the title's settings are not changed.",
+                    "Sem ganchos para este build: os ajustes do jogo não mudam.",
+                ),
                 Tone::Fixed,
             )],
         );
     }
     rows.push(rule());
     let hints = if s.menu.edit.is_some() {
-        "Left/Right choose   A/Enter set   B/Esc cancel"
+        t("Left/Right choose   A/Enter set   B/Esc cancel", "Esq./Dir. escolhe   A/Enter aplica   B/Esc cancela")
     } else {
-        "Up/Down move   Left/Right page   A/Enter change   B/Esc close   F10 hide"
+        t(
+            "Up/Down move   Left/Right page   A/Enter change   B/Esc close   F10 hide",
+            "Cima/Baixo move   Esq./Dir. página   A/Enter muda   B/Esc fecha   F10 some",
+        )
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
     overlay::show(Panel {
         columns: COLUMNS,
         rows,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use whiskey_game::settings::{SETTINGS, choice_shown};
+
+    /// Every word of the menu's own is in both languages, and each fits where it is drawn: the
+    /// hints across the panel, when a change takes effect in its column, a value (with the
+    /// arrows of its choosing) before that column.
+    #[test]
+    fn the_menus_words_fit_in_both_languages() {
+        let pairs = [
+            ("Left/Right choose   A/Enter set   B/Esc cancel", "Esq./Dir. escolhe   A/Enter aplica   B/Esc cancela"),
+            (
+                "Up/Down move   Left/Right page   A/Enter change   B/Esc close   F10 hide",
+                "Cima/Baixo move   Esq./Dir. página   A/Enter muda   B/Esc fecha   F10 some",
+            ),
+        ];
+        for (en, pt) in pairs {
+            for text in [en, pt] {
+                assert!(!text.is_empty() && text.chars().count() <= (COLUMNS - 2) as usize, "{text}");
+            }
+        }
+        for text in ["now", "agora", "now, resets", "agora, refaz", "next start", "próximo início", "environment", "pelo ambiente"] {
+            assert!(text.chars().count() < (COLUMNS - WHEN_AT) as usize, "{text}");
+        }
+        let room = (WHEN_AT - VALUE_AT) as usize - 1 - 4;
+        for s in SETTINGS {
+            for c in s.choices {
+                for shown in [choice_shown(c.text, false), choice_shown(c.text, true)] {
+                    assert!(!shown.is_empty() && shown.chars().count() <= room, "{}: {shown}", s.key);
+                }
+            }
+            if let Some(ours) = s.target.layer_default_portuguese() {
+                assert!(format!("padrão ({ours})").chars().count() <= room, "{}", s.key);
+            }
+        }
+        // The pages' names on the title row, the selected one in capitals.
+        let names = ["NÃO TESTADAS", "Imagem"];
+        assert!(46 + names.iter().map(|n| n.chars().count() as u16 + 2).sum::<u16>() <= COLUMNS);
+    }
+
+    /// Why a change waits is said in Portuguese for every reason the layer gives.
+    #[test]
+    fn every_reason_to_wait_is_in_portuguese() {
+        for why in [
+            "no hook of the condition of the settings manager's update",
+            "neither DLSS nor FSR is there, or no hook of the title's frame reset",
+        ]
+        .into_iter()
+        .chain(SETTINGS.iter().filter_map(|s| match s.when {
+            When::Start(why) => Some(why),
+            _ => None,
+        })) {
+            assert_ne!(why_portuguese(why), why);
+        }
+    }
+
+    /// A long Portuguese description is wrapped by letters, not bytes.
+    #[test]
+    fn a_line_is_wrapped_by_its_letters() {
+        assert_eq!(wrap("ação ação ação", 9), ["ação ação", "ação"]);
+    }
 }

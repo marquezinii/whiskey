@@ -140,6 +140,10 @@ pub fn env(l: &Layout, o: &Options, amd: bool) -> Vec<(&'static str, OsString)> 
     if let Some(size) = &o.resolution {
         env.push(("WHISKEY_RESOLUTION", size.into()));
     }
+    // The menu in the game (F10) in the launcher's language, unless chosen in it (its own
+    // Language option, which this does not fix).
+    let language = if crate::lang::now() == crate::lang::Lang::Portuguese { "pt-br" } else { "en" };
+    env.push(("WHISKEY_LANGUAGE", language.into()));
     env.push(("WHISKEY_DLSS_PATH", l.bin.join("dlss").into()));
     env.push(("WHISKEY_FSR_PATH", l.bin.join("fsr").into()));
     let owned = o.owned_ids();
@@ -533,6 +537,15 @@ mod tests {
         }
         let chosen = Options { resolution: Some("2560x1440".to_owned()), ..Options::default() };
         assert!(reaching(&l, &chosen, false).iter().any(|n| n == "WHISKEY_RESOLUTION"));
+    }
+
+    /// The menu in the game follows the launcher's language, without fixing its own choice.
+    #[test]
+    fn the_games_menu_gets_the_launchers_language() {
+        let language = env(&layout(), &Options::default(), false).into_iter().find(|(k, _)| *k == "WHISKEY_LANGUAGE").map(|(_, v)| v);
+        assert!(language.is_some_and(|v| v == "en" || v == "pt-br"));
+        let menu = crate::game_settings::SETTINGS.iter().find(|s| s.key == "language").unwrap();
+        assert_eq!(menu.env, None, "a default, not a variable that wins over the menu");
     }
 
     #[test]

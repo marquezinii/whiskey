@@ -90,6 +90,15 @@ publishes that version's section as the release's notes. The format follows
   own size, for the sharpest picture at the highest cost to the card (and memory for targets of
   the output's size). Off unless chosen; not yet played, and not tried on a Series S at 4K.
 
+### The menu in the game (F10)
+
+- In Portuguese as well as English: its pages, every option's name and what it does (the
+  untested ones too), the values, when a change takes effect and its messages, in the launcher's
+  own words for the options both have. It follows the launcher's language, and its new first
+  option, *Language / Idioma*, changes it at once and keeps it in the game's settings. The
+  status lines of DLSS, frame generation, Reflex, sharpening and texture detail are still in
+  English. Not yet seen in the game.
+
 ## [0.1.0] - 2026-12-15
 
 The first public version of Whiskey: a compatibility layer that runs an Xbox Series title on a

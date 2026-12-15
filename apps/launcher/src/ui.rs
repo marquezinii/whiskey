@@ -314,8 +314,9 @@ pub fn title_values(id: Id) -> Option<(&'static str, &'static str, &'static [&'s
 }
 
 /// The keys of the game's menu's options the launcher has rows of its own for, by another name
-/// or with more said (the output size is given at the start, not in the menu).
-const OWN_ROWS: [&str; 6] = ["frame_rate", "upscaler", "upscaler_mode", "upscaler_sharpening", "frame_generation", "reflex"];
+/// or with more said (the output size is given at the start, not in the menu); the menu's
+/// language follows the launcher's own (System › Language).
+const OWN_ROWS: [&str; 7] = ["frame_rate", "upscaler", "upscaler_mode", "upscaler_sharpening", "frame_generation", "reflex", "language"];
 
 /// The rows of the section "In the game (F10)": every option of the Picture page of the game's
 /// own menu the launcher has no row of its own for, in the menu's order, made from the layer's
