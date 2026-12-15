@@ -44,9 +44,9 @@ pub(crate) fn check() -> bool {
         && *CHECK.get_or_init(|| std::env::var_os("WHISKEY_DSTORAGE_CACHE_CHECK").is_some_and(|v| v == "1"))
 }
 
-/// The decoded-data cache's magic, as the layer Whiskey started from wrote it: kept, so a cache
-/// moved from an earlier install (the launcher's transfer) is read, not made again.
-const MAGIC: &[u8; 16] = b"yotikz dstorage\0";
+/// The decoded-data cache's magic. A cache from another layer or an earlier format has another
+/// header and is made again (the identity after it changes with fast-bcpack's version anyway).
+const MAGIC: &[u8; 16] = b"whiskey dstore\0\0";
 /// The layout of the two files.
 const FORMAT: u32 = 1;
 /// Magic and identity.
@@ -54,7 +54,7 @@ const HEADER: u64 = 48;
 const KEY: usize = 48;
 /// Key, data offset, path length, decoded length, decoded CRC, own CRC.
 const INDEX_RECORD: usize = KEY + 8 + 4 + 4 + 4 + 4;
-const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"LDSR");
+const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"WDSR");
 /// Magic, path length, key.
 const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Decoded bytes waiting for the writer.
