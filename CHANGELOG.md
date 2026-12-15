@@ -99,6 +99,10 @@ publishes that version's section as the release's notes. The format follows
   for up to two minutes instead of ending the game after 30 seconds. A game that has really
   stopped still ends with its crash screen, half a minute after those two minutes
   (`WHISKEY_STALL_FEED_S`, in seconds; `0` goes back).
+- The menu in the game (F10) has *Quit game* at the end of its Picture page: it closes the game
+  as closing its window does (suspended as on the console, the shaders made kept). It asks first:
+  A or Enter once more quits, any other key keeps playing. What the game has not saved is lost,
+  as with the window.
 
 > Ideas from VODKA's open pull requests, written again for Whiskey. Built and unit-tested; **not
 > yet played in the game**.
