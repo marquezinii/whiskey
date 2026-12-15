@@ -570,7 +570,9 @@ fn clamps_tmin(tmin: Tmin) -> bool {
 /// and t min, clamped to zero with `clamp_tmin`, at most t max. Also the t min to trace: the
 /// clamped one, never below zero, so `0 <= TMin <= TMax` holds as D3D12 requires. The clamp is
 /// `tmin > +0 ? tmin : +0`, not a maximum: a maximum of zero and a negative zero may be a
-/// negative zero on some drivers, and a NaN must not become a valid zero.
+/// negative zero on some drivers, and a NaN must not become a valid zero. Less than the
+/// console's: its traversal takes hits between a negative t min and zero, which are never
+/// found here (before the clamp the driver decided, D3D12 leaving a negative t min undefined).
 fn emit_ray_valid(
     s: &mut Shader,
     c: usize,

@@ -2431,7 +2431,8 @@ unsafe extern "C" fn weather_update(_regs: *mut whiskey_loader::callhook::Regs) 
 pub fn weather(blake3_hex: &str, base: usize, size: usize) {
     let asked = std::env::var("WHISKEY_WEATHER_FIX").ok();
     if !whiskey_hle::weather::wanted(asked.as_deref()) {
-        tracing::info!("weather fix: off (WHISKEY_WEATHER_FIX=0), nothing placed: the game's weather as this build has it");
+        let why = if asked.is_some() { "WHISKEY_WEATHER_FIX=0" } else { "off until tried in the game; WHISKEY_WEATHER_FIX=1 tries it" };
+        tracing::info!("weather fix: off ({why}), nothing placed: the game's weather as this build has it");
         return;
     }
     let Some(w) = whiskey_game::hooks::hooks(blake3_hex).and_then(|h| h.weather.as_ref()) else {

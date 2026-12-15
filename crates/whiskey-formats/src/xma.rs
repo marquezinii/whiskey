@@ -1243,7 +1243,7 @@ mod frame_tests {
         let mut out = Vec::new();
         let mut read = 0;
         for seed in 1..=6u64 {
-            let data = noise_packets(seed * 0x9e37_79b9_7f4a_7c15, 5);
+            let data = noise_packets(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), 5);
             // Every 37th bit of the first packets' payload: every shift, and
             // the lengths the noise holds, frames crossing into the next
             // packet and over other streams' packets among them.
