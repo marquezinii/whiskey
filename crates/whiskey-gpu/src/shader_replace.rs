@@ -786,7 +786,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
     for &(words, compare) in &f.samplers {
         let mut s = StaticSampler::from_words(words);
         if compare {
-            s.filter |= 0x80;
+            s.compare();
         }
         host.samplers.push(words);
         host.static_samplers.push(s);

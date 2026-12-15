@@ -71,4 +71,28 @@ impl StaticSampler {
             max_lod,
         }
     }
+
+    /// Makes it a comparison sampler, for a program that samples through it
+    /// with a comparison. Comparison takes the place of the reduction: a
+    /// minimum sampler (`0x100`) must not become a maximum one (`0x180`).
+    pub fn compare(&mut self) {
+        self.filter = (self.filter & !0x180) | 0x80;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StaticSampler;
+
+    #[test]
+    fn comparison_takes_the_place_of_the_reduction() {
+        // Linear everywhere (0x15), with each of the console's reductions.
+        let linear = 1 << 20 | 1 << 22 | 2 << 26;
+        for (reduction, plain) in [(0, 0x15), (1, 0x115), (2, 0x195)] {
+            let mut s = StaticSampler::from_words([reduction << 29, 0, linear, 0]);
+            assert_eq!(s.filter, plain);
+            s.compare();
+            assert_eq!(s.filter, 0x95, "reduction {reduction}");
+        }
+    }
 }
