@@ -135,6 +135,10 @@ pub fn run(
         }
     }
     let _pad_release = PadReleaseGuard;
+    // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
+    // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
+    // heap reservation always fits.
+    whiskey_hle::modules::xmem::reserve_low4g_cushion();
     // Which processors title threads run on, before anything starts one.
     whiskey_hle::modules::placement::start();
     // `WHISKEY_SAMPLE`: where the threads spend their time.
