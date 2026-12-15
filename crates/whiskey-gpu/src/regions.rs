@@ -1057,17 +1057,12 @@ pub(crate) fn asked(from: usize, us: u64) {
 }
 
 /// Reservations told since the start ([`reserved`]): what a list taken
-/// from [`with_flags`] is as old as.
+/// from [`graphics_heap`] is as old as.
 static RESERVED: AtomicU64 = AtomicU64::new(0);
 
 /// The count of reservations told so far.
 pub(crate) fn told() -> u64 {
     RESERVED.load(Relaxed)
-}
-
-/// The reservations made with these XMem flags, as (base, bytes).
-pub(crate) fn with_flags(flags: u64) -> Vec<(usize, usize)> {
-    REGIONS.read().unwrap_or_else(|e| e.into_inner()).with_flags(flags)
 }
 
 /// The flags of the title's reservations that make up its graphics heap.
