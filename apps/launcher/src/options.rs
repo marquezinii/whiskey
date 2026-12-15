@@ -93,6 +93,10 @@ pub struct Options {
     pub haptics: bool,
     /// What a PlayStation pad's touchpad does.
     pub touchpad: Touchpad,
+    /// Whether the game's Opus voices and its reverb are computed on threads of their own, not the
+    /// game's mixer's (`WHISKEY_AUDIO_ASYNC=1`). Experimental and off: whether the game reads their
+    /// late results as the layer expects has not been played.
+    pub audio_threads: bool,
     /// Whether the mods in the `mods` folder are loaded with the game (`WHISKEY_NO_MODS=1` when
     /// off).
     pub mods: bool,
@@ -216,6 +220,7 @@ impl Default for Options {
             trigger_strength: 0,
             haptics: true,
             touchpad: Touchpad::On,
+            audio_threads: false,
             mods: true,
             performance_panel: false,
             priority: Priority::Normal,
@@ -359,6 +364,12 @@ haptics = on
 ; (the map only), split (as on, and a click on its right half is Menu) or off. Its click is View
 ; in every case.
 touchpad = on
+
+; Experimental: the game's audio decoding (its Opus voices) and its reverb on threads of their
+; own, not the game's mixer's: off or on. It can help where the radio or the sound stutters in
+; heavy scenes; whether the game takes their results as well as before has not been checked in
+; the game.
+audio_threads = off
 
 ; The mods in the mods folder (beside this file), loaded with the game: on or off. Off plays the
 ; game as it is without removing them.
@@ -570,6 +581,7 @@ impl Options {
                         _ => return Err(format!("touchpad is on, map, split or off, not {value}")),
                     }
                 }
+                "audio_threads" => o.audio_threads = on_off("audio_threads", &value)?,
                 "mods" => o.mods = on_off("mods", &value)?,
                 "performance_panel" => o.performance_panel = on_off("performance_panel", &value)?,
                 "priority" => {
@@ -666,6 +678,7 @@ impl Options {
                 }
                 .to_owned(),
             ),
+            ("audio_threads", on(self.audio_threads)),
             ("mods", on(self.mods)),
             ("performance_panel", on(self.performance_panel)),
             (
@@ -822,6 +835,7 @@ mod tests {
             "anisotropy = 3",
             "dlss_preset = z",
             "shader_wait = some",
+            "audio_threads = 1",
             "language = klingon",
             "frame_rate",
         ] {
@@ -887,6 +901,7 @@ mod tests {
             adaptive_triggers: false,
             haptics: false,
             touchpad: Touchpad::Split,
+            audio_threads: true,
             mods: false,
             performance_panel: true,
             priority: Priority::High,

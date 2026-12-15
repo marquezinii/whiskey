@@ -197,6 +197,11 @@ pub fn env(l: &Layout, o: &Options, amd: bool) -> Vec<(&'static str, OsString)> 
     if o.performance_panel {
         env.push(("WHISKEY_PERF_OVERLAY", "1".into()));
     }
+    // Off, nothing is passed, so a value set where the launcher was started ([`MEASURES`]) still
+    // reaches the layer for a measurement.
+    if o.audio_threads {
+        env.push(("WHISKEY_AUDIO_ASYNC", "1".into()));
+    }
     env.extend(crate::pad::env(o));
     // The mods folder beside the launcher, where there is one; none loaded when turned off.
     if !o.mods {
@@ -474,6 +479,16 @@ mod tests {
         assert_eq!(get("WHISKEY_ANISO"), Some("16"));
         assert_eq!(get("WHISKEY_DLSS_PRESET"), Some("K"));
         assert_eq!(get("WHISKEY_PERF_OVERLAY"), Some("1"));
+    }
+
+    #[test]
+    fn the_audios_own_threads_are_passed_only_when_asked_for() {
+        let l = layout();
+        let async_audio = |o: &Options| {
+            env(&l, o, false).into_iter().find(|(k, _)| *k == "WHISKEY_AUDIO_ASYNC").map(|(_, v)| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(async_audio(&Options::default()), None, "experimental: off unless asked for");
+        assert_eq!(async_audio(&Options { audio_threads: true, ..Options::default() }).as_deref(), Some("1"));
     }
 
     #[test]

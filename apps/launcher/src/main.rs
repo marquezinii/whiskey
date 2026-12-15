@@ -1095,6 +1095,7 @@ fn step(o: &mut Options, id: Id, back: bool) -> bool {
             o.licenses = around(&sets, &o.licenses, back);
         }
         Id::MouseKeyboard => o.mouse_keyboard = !o.mouse_keyboard,
+        Id::AudioThreads => o.audio_threads = !o.audio_threads,
         Id::ModsOn => o.mods = !o.mods,
         Id::ModsUpdate => o.update_mods = !o.update_mods,
         Id::PadSymbols => o.pad_symbols = around(&[PadSymbols::Auto, PadSymbols::Xbox, PadSymbols::PlayStation], &o.pad_symbols, back),
@@ -2185,6 +2186,7 @@ mod tests {
             Id::AfterLaunch,
             Id::Addons,
             Id::MouseKeyboard,
+            Id::AudioThreads,
             Id::ModsOn,
             Id::ModsUpdate,
             Id::PadSymbols,

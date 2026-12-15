@@ -83,7 +83,7 @@ impl Page {
                 "The picture, its quality and what it costs. Saved at once; the game's own menu is F10.",
                 "A imagem, a qualidade e o custo. Salvo na hora; o menu do próprio jogo é o F10.",
             ),
-            Page::Game => tr("How the game starts, and where it is.", "Como o jogo abre, e onde ele está."),
+            Page::Game => tr("How the game starts, where it is, and its sound.", "Como o jogo abre, onde ele está, e o som."),
             Page::Controller => tr(
                 "Pads are found by themselves. These choose how they look and feel.",
                 "Os controles são reconhecidos sozinhos. Aqui você escolhe a aparência e a resposta.",
@@ -134,6 +134,7 @@ pub enum Id {
     Addons,
     MouseKeyboard,
     Bindings,
+    AudioThreads,
     PadSymbols,
     AdaptiveTriggers,
     TriggerStrength,
@@ -498,6 +499,16 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
                 tr("Key bindings", "Teclas"),
                 tr("bindings.ini, in Notepad", "bindings.ini, no Bloco de Notas"),
                 tr("Edit", "Editar"),
+            ));
+            all.push(Item::Heading(tr("Audio", "Áudio")));
+            all.push(switch(
+                Id::AudioThreads,
+                tr("Audio decoding on threads (experimental)", "Decodificação de áudio em threads (experimental)"),
+                tr(
+                    "Can help if the radio or the sound stutters in heavy scenes; not verified in the game",
+                    "Pode ajudar se o rádio ou o som engasgar em cenas pesadas; não verificado no jogo",
+                ),
+                o.audio_threads,
             ));
         }
         Page::Controller => {

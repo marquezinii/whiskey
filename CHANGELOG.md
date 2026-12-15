@@ -50,6 +50,10 @@ publishes that version's section as the release's notes. The format follows
   did all along: every shader at the first start, then only those needed. *All, every start*
   (`shader_wait = every`) is new and really waits for all of them at each start; *Needed only*
   is as before. An `options.ini` that says `all` reads as *Automatic*, so no one's starts change.
+- *Game › Audio › Audio decoding on threads (experimental)*, off by default (`audio_threads`):
+  the game's Opus voices and its reverb on threads of their own (`WHISKEY_AUDIO_ASYNC=1`). It
+  may help where the radio or the sound stutters in heavy scenes; it has not been checked in the
+  game.
 
 ## [0.1.0] - 2026-12-15
 
