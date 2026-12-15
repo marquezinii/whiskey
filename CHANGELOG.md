@@ -124,6 +124,11 @@ publishes that version's section as the release's notes. The format follows
   preset already set stays. Expected to fit from the console's own memory, not run in the game.
 - The preset row is greyed out while the game runs, as the rows that write the game's settings
   are: F10 owns them then.
+- Ray tracing has a third choice, **The game's minimum**, between On and Off: the card's ray
+  tracing stays on and the game's five ray-tracing settings go to their lowest, where Off drops
+  the passes without the game knowing. Less than the console's, so a choice and never the
+  default; the player's own values come back when leaving it. The idea is victory-bogdy's (V2.3),
+  written here anew. Untested in the game, as the row says.
 - A look of its own. The pages are tabs along the top; the home page holds the whiskey, with
   PLAY and the four quick options (now named) in it and this PC's state above; every other page
   has an index of its sections that the rows glide to. Titles and values are set in Bahnschrift,

@@ -100,7 +100,8 @@ Each ported file says where it came from, at its top.
   arenas trimmed (e159429), and the descriptor joined after a per-lane branch (0d2f75b, 214411c).
 - **[VIctory Bogdy](https://github.com/ByBogdy/victory-bogdy)** by ByBogdy (GPL-3.0-or-later):
   the audio buffer kept until the decoder's copy ends (V2.4, from VODKA #416 and #2034), draws
-  with no work let go of (pull request 215), and DLSS's reactive mask (pull request 152).
+  with no work let go of (pull request 215), DLSS's reactive mask (pull request 152), and the
+  idea of ray tracing at the game's lowest with the card's kept on (V2.3).
 - **[yotikz](https://github.com/Kosko4578/yotikz)** by Kosko4578, after the import
   (GPL-3.0-or-later): ray tracing's decode passes waiting for the title's writes (0846d64).
 - **VODKA**, this round's too: the alias pool's overlap limit and the shore's pair (pull
