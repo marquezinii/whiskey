@@ -979,6 +979,35 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) -> Option<Struct
     old
 }
 
+/// Lets go of `old`, what [`put`] gave back for a build or copy recorded on `l`, with the map's
+/// lock let go: a top level is kept, with what it holds (its bottom levels, its bytes' span, its
+/// copies' ranges), until `l`'s submission and every submission started before it have finished
+/// ([`keep_until_run`]); anything else goes now, as before.
+///
+/// A list that binds the top level after this record keeps what the new one holds; submitted
+/// before `l`, it still traces the bytes of before, whose instances name the bottom levels of
+/// before. Let go at the record, those could lose their memory under that list (a slab range
+/// another structure's, a chunk unmapped): a page fault on the card, and the device removed.
+fn let_go_after(l: &HostList, old: Option<Structure>) {
+    match old {
+        Some(old) if old.top => keep_until_run(l, old),
+        old => drop(old),
+    }
+}
+
+/// Keeps `kept` until `l`'s submission and every submission started before it have finished:
+/// taken by `l`'s host step at its submission (after the submission's number is counted as
+/// started) and retired there ([`crate::host::retire`]). A list reset without being submitted
+/// lets go of it with its steps.
+fn keep_until_run<T: Send + 'static>(l: &HostList, kept: T) {
+    let kept = Mutex::new(Some(kept));
+    l.defer_host(move || {
+        if let Some(kept) = kept.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            crate::host::retire(kept);
+        }
+    });
+}
+
 /// Takes the structure mapped at `at` out.
 fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     let old = m.remove(&at);
@@ -1749,27 +1778,31 @@ fn shown_built(
     span: &Option<Arc<Span>>,
     holds: &Option<Arc<Holds>>,
 ) {
-    {
+    let before = {
         let mut s = heap_slots();
-        if let Some(s) = s.as_mut()
-            && s.built.get(&dest).is_some_and(|b| b.gpu == gpu)
-        {
-            // Built in place: the slots show this buffer already, and keep what it holds now
-            // (the bottom levels of before go once the submissions running now have finished;
-            // a list that binds the slots keeps them too, `heap_structures`).
+        s.as_mut().filter(|s| s.built.get(&dest).is_some_and(|b| b.gpu == gpu)).map(|s| {
+            // Built in place: the slots show this buffer already, and keep what it holds now.
+            // What they held before stays until this build has run (`keep_until_run`): a list
+            // that binds the slots from now on keeps only the new bottom levels
+            // (`heap_structures`), and may run before the build.
             let shown = s.built.get_mut(&dest).into_iter().chain(
                 s.by_handle.values_mut().filter(|(t, _)| *t == dest).filter_map(|(_, now)| now.as_mut()),
             );
-            for now in shown.filter(|n| n.gpu == gpu) {
-                if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
-                    crate::host::retire(old);
-                }
-                if let Some(old) = std::mem::replace(&mut now.span, span.clone()) {
-                    crate::host::retire(old);
-                }
-            }
-            return;
+            shown
+                .filter(|n| n.gpu == gpu)
+                .map(|now| {
+                    let held = std::mem::replace(&mut now.holds, holds.clone());
+                    (held, std::mem::replace(&mut now.span, span.clone()))
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    if let Some(before) = before {
+        // (with the slots' lock let go: the list's own is taken here)
+        if !before.is_empty() {
+            keep_until_run(l, before);
         }
+        return;
     }
     let shown = Shown { resource: resource.clone(), gpu, span: span.clone(), holds: holds.clone() };
     l.defer_host(move || {
@@ -2364,7 +2397,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             },
         );
         drop(m_guard);
-        drop(old);
+        let_go_after(l, old);
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if top {
@@ -3312,7 +3345,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 },
             );
             drop(m_guard);
-            drop(old);
+            let_go_after(l, old);
             descs.push((
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: gpu,
