@@ -1899,7 +1899,7 @@ fn create() -> windows::core::Result<Host> {
     unsafe {
         // The debug layer under its switch, in every build: a fault that
         // shows only at a release build's frame times is looked for there.
-        let debug = std::env::var_os("WHISKEY_D3D12_DEBUG").is_some();
+        let debug = d3d12_debug_on();
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
@@ -1910,7 +1910,7 @@ fn create() -> windows::core::Result<Host> {
             // descriptor heap indices and the like become messages naming
             // the command instead of page faults. Without state tracking
             // (directly indexed textures are not transitioned).
-            if std::env::var_os("WHISKEY_D3D12_GBV").is_some()
+            if d3d12_gbv_on()
                 && let Some(l) = &layer
             {
                 if let Ok(d1) = l.cast::<ID3D12Debug1>() {
@@ -2746,6 +2746,23 @@ fn record_twin_copy(
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("WHISKEY_D3D12_DRED").is_some())
+}
+
+/// The D3D12 debug layer (`WHISKEY_D3D12_DEBUG`): on with a value that is
+/// not `0`, `off` or `false` (`crate::perf_flags::switch_on`). Any value
+/// turned it on before, `0` too.
+///
+/// From larp-amd pull request 1420 (iceboerg00/larp-amd, GPL-3.0).
+pub(crate) fn d3d12_debug_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::perf_flags::switch("WHISKEY_D3D12_DEBUG", false))
+}
+
+/// GPU-based validation (`WHISKEY_D3D12_GBV`, read as
+/// [`d3d12_debug_on`]), only with the debug layer on.
+pub(crate) fn d3d12_gbv_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| d3d12_debug_on() && crate::perf_flags::switch("WHISKEY_D3D12_GBV", false))
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group

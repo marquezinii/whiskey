@@ -536,10 +536,7 @@ pub(crate) fn feed_watchdog_at(at: usize) {
 /// says nothing the watchdog should judge.
 fn feeds_always() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("WHISKEY_D3D12_DEBUG").is_some()
-            && std::env::var_os("WHISKEY_D3D12_GBV").is_some()
-    })
+    *ON.get_or_init(crate::host::d3d12_gbv_on)
 }
 
 /// Title threads waiting in [`wait_for`] now.
