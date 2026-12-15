@@ -95,6 +95,9 @@ pub struct Options {
     pub haptics: bool,
     /// What a PlayStation pad's touchpad does.
     pub touchpad: Touchpad,
+    /// Whether the mods in the `mods` folder are loaded with the game (`WHISKEY_NO_MODS=1` when
+    /// off).
+    pub mods: bool,
     /// The layer's performance panel shown from the start (`WHISKEY_PERF_OVERLAY`); F9 shows and
     /// hides it in the game either way.
     pub performance_panel: bool,
@@ -107,6 +110,9 @@ pub struct Options {
     /// Whether the launcher looks for a new version of itself, and of the mods it installed, when
     /// it starts.
     pub check_updates: bool,
+    /// Whether a mod the launcher installed is updated by itself when a new version of it is
+    /// found.
+    pub update_mods: bool,
     /// More arguments for the game itself, as written, after the launcher's own.
     pub extra_args: String,
 }
@@ -198,11 +204,13 @@ impl Default for Options {
             trigger_strength: 0,
             haptics: true,
             touchpad: Touchpad::On,
+            mods: true,
             performance_panel: false,
             priority: Priority::Normal,
             after_launch: AfterLaunch::Minimize,
             language: Language::Auto,
             check_updates: true,
+            update_mods: true,
             extra_args: String::new(),
         }
     }
@@ -337,6 +345,10 @@ haptics = on
 ; in every case.
 touchpad = on
 
+; The mods in the mods folder (beside this file), loaded with the game: on or off. Off plays the
+; game as it is without removing them.
+mods = on
+
 ; The layer's performance panel shown from the start: off or on. F9 shows and hides it in the game.
 performance_panel = off
 
@@ -352,6 +364,10 @@ language = auto
 ; Whether the launcher looks for a new version of itself and of the mods it installed when it
 ; starts (it asks GitHub, and sends nothing of yours): on or off.
 check_updates = on
+
+; Whether a mod the launcher installed is updated by itself when its author publishes a new
+; version (found when the launcher looks for updates): on or off.
+update_mods = on
 
 ; More arguments for the game itself, as written, after the launcher's own. Empty by default.
 extra_args =
@@ -535,6 +551,7 @@ impl Options {
                         _ => return Err(format!("touchpad is on, map, split or off, not {value}")),
                     }
                 }
+                "mods" => o.mods = on_off("mods", &value)?,
                 "performance_panel" => o.performance_panel = on_off("performance_panel", &value)?,
                 "priority" => {
                     o.priority = match value.as_str() {
@@ -560,6 +577,7 @@ impl Options {
                     }
                 }
                 "check_updates" => o.check_updates = on_off("check_updates", &value)?,
+                "update_mods" => o.update_mods = on_off("update_mods", &value)?,
                 // A key of another version of the launcher: its line is kept as it is.
                 _ => {}
             }
@@ -621,6 +639,7 @@ impl Options {
                 }
                 .to_owned(),
             ),
+            ("mods", on(self.mods)),
             ("performance_panel", on(self.performance_panel)),
             (
                 "priority",
@@ -649,6 +668,7 @@ impl Options {
                 .to_owned(),
             ),
             ("check_updates", on(self.check_updates)),
+            ("update_mods", on(self.update_mods)),
             ("extra_args", self.extra_args.clone()),
         ]
     }
@@ -826,11 +846,13 @@ mod tests {
             adaptive_triggers: false,
             haptics: false,
             touchpad: Touchpad::Split,
+            mods: false,
             performance_panel: true,
             priority: Priority::High,
             after_launch: AfterLaunch::Close,
             language: Language::Portuguese,
             check_updates: false,
+            update_mods: false,
             extra_args: "-benchmark".to_owned(),
         };
         let text = o.write_into("");

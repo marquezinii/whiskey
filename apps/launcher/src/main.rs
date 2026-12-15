@@ -474,6 +474,7 @@ fn ask_github(forced: bool) {
             a.updates.checked = fresh;
         });
         repaint();
+        update_mods();
         return;
     }
     if !forced && !allowed {
@@ -517,6 +518,23 @@ fn ask_github(forced: bool) {
         }
     });
     repaint();
+    update_mods();
+}
+
+/// Installs the new version of each mod installed here that has one, where `options.ini` says
+/// so and nothing else is under way.
+fn update_mods() {
+    let due: Vec<&'static mods::Entry> = app(|a| {
+        if !a.options.update_mods || a.running || a.mods.busy.is_some() {
+            return Vec::new();
+        }
+        mods::CATALOG.iter().filter(|e| e.installs() && a.mods.state(e).update_ready()).collect()
+    });
+    if let Some(first) = due.first() {
+        app(|a| a.mods.busy = Some((first.id, tr("updating", "atualizando").to_owned())));
+        repaint();
+        install_mods(due);
+    }
 }
 
 /// Asks GitHub for the last versions, for the list on the System page.
@@ -1058,6 +1076,8 @@ fn step(o: &mut Options, id: Id, back: bool) -> bool {
             o.licenses = around(&sets, &o.licenses, back);
         }
         Id::MouseKeyboard => o.mouse_keyboard = !o.mouse_keyboard,
+        Id::ModsOn => o.mods = !o.mods,
+        Id::ModsUpdate => o.update_mods = !o.update_mods,
         Id::PadSymbols => o.pad_symbols = around(&[PadSymbols::Auto, PadSymbols::Xbox, PadSymbols::PlayStation], &o.pad_symbols, back),
         Id::AdaptiveTriggers => o.adaptive_triggers = !o.adaptive_triggers,
         Id::Haptics => o.haptics = !o.haptics,
@@ -1278,11 +1298,100 @@ fn act(hwnd: HWND, id: Id, part: Part) {
     }
 }
 
-/// Installs, updates or removes the mod `i` of the catalogue.
+/// Installs, updates or removes the mod `i` of the catalogue: the mods it needs first. One the
+/// launcher does not install itself is opened on its page.
 fn mod_action(hwnd: HWND, i: usize, part: Part) {
     let Some(entry) = mods::CATALOG.get(i) else { return };
-    let _ = (hwnd, part);
-    app(|a| a.note = format!("{}: {}", entry.name, tr("not available in this version yet.", "ainda não disponível nesta versão.")));
+    if app(|a| a.running || a.mods.busy.is_some()) {
+        return;
+    }
+    let installed = app(|a| a.mods.state(entry).is_installed());
+    if !entry.installs() && !installed {
+        open_address(hwnd, &entry.page());
+        return;
+    }
+    if installed && part == Part::Back {
+        let ask = format!("{} {}?", tr("Remove", "Remover"), entry.name);
+        if message(hwnd, &ask, MB_ICONQUESTION) == IDYES {
+            app(|a| {
+                mods::remove(&a.mods, entry.id, &a.layout.here);
+                a.mods.installed.remove(entry.id);
+                a.note = match a.mods.write(&a.layout.here) {
+                    Ok(()) => format!("{} {}.", entry.name, tr("removed", "removido")),
+                    Err(e) => e,
+                };
+            });
+        }
+        return;
+    }
+    if !installed {
+        let ask = format!(
+            "{} {}?\n\n{}\n\nhttps://github.com/{}",
+            tr("Install", "Instalar"),
+            entry.name,
+            tr(
+                "It is another author's program, downloaded from that author's own releases on GitHub. Whiskey does not make or check it: install it only if you trust it.",
+                "É um programa de outro autor, baixado dos lançamentos desse autor no GitHub. O Whiskey não faz nem confere esse programa: instale só se você confia.",
+            ),
+            entry.repository,
+        );
+        if message(hwnd, &ask, MB_ICONQUESTION) != IDYES {
+            return;
+        }
+    }
+    app(|a| a.mods.busy = Some((entry.id, tr("starting", "iniciando").to_owned())));
+    repaint();
+    // What it needs and is not installed comes first.
+    let mut queue: Vec<&'static mods::Entry> = Vec::new();
+    for need in entry.needs {
+        if let Some(needed) = mods::CATALOG.iter().find(|e| e.id == *need)
+            && !app(|a| a.mods.installed.contains_key(needed.id))
+        {
+            queue.push(needed);
+        }
+    }
+    queue.push(entry);
+    std::thread::spawn(move || install_mods(queue));
+}
+
+/// Installs the newest release of each mod of `queue`, in turn, stopping at the first that
+/// fails; `mods.busy` is set by the caller and cleared here.
+fn install_mods(queue: Vec<&'static mods::Entry>) {
+    let mut note = String::new();
+    for each in queue {
+        let progress = |text: String| {
+            app(|a| a.mods.busy = Some((each.id, format!("{}: {text}", each.name))));
+            repaint();
+        };
+        progress(tr("asking GitHub", "consultando o GitHub").to_owned());
+        let here = app(|a| a.layout.here.clone());
+        let done = github::latest(each.repository).and_then(|release| {
+            // Read under the lock, installed outside it: a download takes a while.
+            let mods = app(|a| mods::Mods { installed: a.mods.installed.clone(), ..Default::default() });
+            mods::install(&mods, each, &release, &here, &progress).map(|installed| (release, installed))
+        });
+        match done {
+            Ok((release, installed)) => {
+                note = app(|a| {
+                    a.mods.installed.insert(each.id.to_owned(), installed);
+                    a.mods.latest.insert(each.id.to_owned(), release.clone());
+                    match a.mods.write(&a.layout.here) {
+                        Ok(()) => format!("{} {} {}.", each.name, release.tag, tr("installed", "instalado")),
+                        Err(e) => e,
+                    }
+                });
+            }
+            Err(e) => {
+                note = format!("{}: {e}", each.name);
+                break;
+            }
+        }
+    }
+    app(|a| {
+        a.mods.busy = None;
+        a.note = note;
+    });
+    repaint();
 }
 
 fn click(hwnd: HWND, hit: Hit) {
@@ -2021,6 +2130,8 @@ mod tests {
             Id::AfterLaunch,
             Id::Addons,
             Id::MouseKeyboard,
+            Id::ModsOn,
+            Id::ModsUpdate,
             Id::PadSymbols,
             Id::AdaptiveTriggers,
             Id::Haptics,

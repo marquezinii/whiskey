@@ -27,6 +27,16 @@ The first version of Whiskey.
 - The time you played, a support bundle without your name, and the driver's version with
   where to get the newest.
 
+### Mods
+
+- Mods loaded with the game from the `mods` folder beside the launcher (`.dll`, and `.asi`
+  through ViceHook), with one switch to play without them.
+- Installed with one click from their authors' own releases, and kept up to date by
+  themselves: Kerosene, Menyoo DX12 (its trainer), Leonida Undead, Spotify Radio (Kerosene is
+  installed with it) and SumoNoir Achievements. A setting you changed stays at an update.
+- AmericasM, Leonida Patrol and BBC Mods bring installers of their own: the launcher opens
+  their pages.
+
 ### Pads
 
 - DualSense, DualSense Edge and DualShock 4 read directly, by cable or Bluetooth: the game's

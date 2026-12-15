@@ -195,6 +195,12 @@ pub fn env(l: &Layout, o: &Options, amd: bool) -> Vec<(&'static str, OsString)> 
         env.push(("WHISKEY_PERF_OVERLAY", "1".into()));
     }
     env.extend(crate::pad::env(o));
+    // The mods folder beside the launcher, where there is one; none loaded when turned off.
+    if !o.mods {
+        env.push(("WHISKEY_NO_MODS", "1".into()));
+    } else if l.here.join("mods").is_dir() {
+        env.push(("WHISKEY_MODS_DIR", l.here.join("mods").into()));
+    }
     env
 }
 

@@ -153,6 +153,8 @@ pub enum Id {
     Haptics,
     Touchpad,
     Pads,
+    ModsOn,
+    ModsUpdate,
     Mod(usize),
     ModsFolder,
     ImportSaves,
@@ -564,6 +566,19 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
             ));
         }
         Page::Mods => {
+            all.push(switch(
+                Id::ModsOn,
+                tr("Load mods with the game", "Carregar mods com o jogo"),
+                tr("Off plays the game as it is, without removing anything", "Desligado joga o jogo como ele é, sem remover nada"),
+                o.mods,
+            ));
+            all.push(switch(
+                Id::ModsUpdate,
+                tr("Update mods by themselves", "Atualizar os mods sozinho"),
+                tr("A new version of a mod installed here is installed when it is found", "A versão nova de um mod instalado aqui é instalada quando aparece"),
+                o.update_mods,
+            ));
+            all.push(Item::Heading(tr("From their authors", "Dos autores")));
             for (i, entry) in mods::CATALOG.iter().enumerate() {
                 let state = a.mods.state(entry);
                 let mut item = Row {
