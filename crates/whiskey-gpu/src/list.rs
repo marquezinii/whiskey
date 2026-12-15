@@ -1116,19 +1116,37 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        // The host barriers: on the stack for the common few, on the heap
+        // only past `INLINE` (no allocation for most of the title's calls).
+        const INLINE: usize = 8;
+        let mut inline = [UAV_BARRIER; INLINE];
+        let mut len = 0;
+        let mut spill: Vec<Barrier> = Vec::new();
+        let mut push = |b: Barrier| {
+            if spill.is_empty() && len < INLINE {
+                inline[len] = b;
+                len += 1;
+            } else {
+                if spill.is_empty() {
+                    spill.reserve(len + 1);
+                    spill.extend_from_slice(&inline[..len]);
+                }
+                spill.push(b);
+            }
+        };
+        for b in barriers.iter().filter_map(|b| host_barrier(list, b)) {
+            push(b);
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
-            host.push(UAV_BARRIER);
+            push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
+        let host: &[Barrier] = if spill.is_empty() { &inline[..len] } else { &spill };
         if !host.is_empty() {
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);
