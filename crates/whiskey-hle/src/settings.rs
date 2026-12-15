@@ -761,6 +761,9 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
             if let Some(f) = ON_OUTPUT.get() {
                 f(run.0, run.1);
             }
+            // The alias pool keeps the title's targets of this size apart
+            // (`whiskey_gpu::poolheap::output_is`).
+            whiskey_gpu::poolheap::output_is(run.0, run.1);
             if let Some((w, h)) = ui_plane_size(*run) {
                 println!("ui layout      the UI plane this run: {w}x{h} (the display's as reported to the title)");
             }

@@ -33,7 +33,7 @@ mod heaps;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
-mod poolheap;
+pub mod poolheap;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
