@@ -2873,8 +2873,8 @@ impl State {
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
         use whiskey_shader::emit::{
-            USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-            USER_ZERO,
+            USER_GROUP_BASE, USER_HALF_TARGETS, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS,
+            USER_VIEW_BIAS, USER_ZERO,
         };
         // Set between the parts of a large dispatch (`group_base`).
         if kind == USER_GROUP_BASE {
@@ -2887,6 +2887,12 @@ impl State {
         // The pixels of the quad the draw enables ([`State::quad_pipeline`]).
         if kind == USER_QUAD_MASK {
             return self.quad_bits;
+        }
+        // The colour targets of a float narrower than 32 bits, which `WHISKEY_CLAMP_HDR=1`
+        // clamps to its range (`crate::pipeline::host::half_float_targets`; a quad mask
+        // variant has the same targets).
+        if kind == USER_HALF_TARGETS {
+            return crate::pipeline::host_pipeline(self.pipeline as This).map_or(0, |p| p.half_targets);
         }
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);

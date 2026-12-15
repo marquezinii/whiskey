@@ -2093,9 +2093,10 @@ fn fast_mul_plain() -> bool {
 }
 
 /// `WHISKEY_CLAMP_HDR=1`, off unless asked for: a pixel program's colour exports and the float
-/// image stores lose their NaNs (made 0), and the colour exports and the 16-bit float image
-/// stores are clamped to -60000..60000, inside a 16-bit float's range
-/// ([`Lower::sanitize_hdr`]). Not what the console does: it writes the values the program
+/// image stores lose their NaNs (made 0), and the colour exports to targets of a float format
+/// narrower than 32 bits ([`Lower::sanitize_colour`]) and the 16-bit float image stores are
+/// clamped to -60000..60000, inside a 16-bit float's range ([`Lower::sanitize_hdr`]); a
+/// 32-bit float target keeps its range. Not what the console does: it writes the values the program
 /// computed, NaNs and infinities too, and a later pass may count on them; the switch is for a
 /// run that shows specks or blocks that such values spread into. Off, nothing is emitted for
 /// it. Part of a kept translation's key only when on (`crate::OPT_IN_SWITCHES`), so a player
@@ -2107,6 +2108,17 @@ fn clamp_hdr() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::opt_in_on("WHISKEY_CLAMP_HDR", std::env::var_os("WHISKEY_CLAMP_HDR").as_deref()))
+}
+
+/// Where [`Lower::sanitize_hdr`] clamps to a 16-bit float's range.
+#[derive(Clone, Copy)]
+enum Clamp {
+    /// Nowhere, and only an arithmetic NaN is replaced (a 32-bit float image store).
+    Never,
+    /// Always (a 16-bit float image store).
+    Always,
+    /// Where this boolean is set (a colour export, by its target's format).
+    Where(V),
 }
 
 #[cfg(test)]
@@ -5124,18 +5136,18 @@ impl<'a> Lower<'a> {
         self.s.m.cmp(c, pred::IUGT, abs, inf)
     }
 
-    /// With [`clamp_hdr`]: `x` without a NaN (made 0) and, with `clamp`, inside
+    /// With [`clamp_hdr`]: `x` without a NaN (made 0) and, as `clamp` says, inside
     /// -60000..60000 (a 16-bit float's range, so a 16-bit or 11/10-bit float target never takes
-    /// an infinity from it); else `x` as it is, with nothing emitted. Without `clamp` only an
-    /// arithmetic NaN is replaced: the bits of `0xFFFFFFFF` and `0x7FFFFFFF`, integer markers a
-    /// program may store through a float view, are kept.
-    fn sanitize_hdr(&mut self, x: V, clamp: bool) -> V {
+    /// an infinity from it); else `x` as it is, with nothing emitted. With [`Clamp::Never`]
+    /// only an arithmetic NaN is replaced: the bits of `0xFFFFFFFF` and `0x7FFFFFFF`, integer
+    /// markers a program may store through a float view, are kept.
+    fn sanitize_hdr(&mut self, x: V, clamp: Clamp) -> V {
         if !clamp_hdr() {
             return x;
         }
         let c = self.cur;
         let nan = self.is_nan_f32(x);
-        let nan = if clamp {
+        let nan = if !matches!(clamp, Clamp::Never) {
             nan
         } else {
             let bits = self.as_int(x);
@@ -5147,15 +5159,38 @@ impl<'a> Lower<'a> {
             self.s.m.bin(c, Bin::And, nan, not_marker)
         };
         let zero = self.s.m.f32(0);
-        let mut x = self.s.m.select(c, nan, zero, x);
-        if clamp {
-            let (lo, hi) = (self.s.m.f32((-60000.0f32).to_bits()), self.s.m.f32(60000.0f32.to_bits()));
-            let under = self.s.m.cmp(c, pred::OLT, x, lo);
-            x = self.s.m.select(c, under, lo, x);
-            let over = self.s.m.cmp(c, pred::OGT, x, hi);
-            x = self.s.m.select(c, over, hi, x);
+        let x = self.s.m.select(c, nan, zero, x);
+        if matches!(clamp, Clamp::Never) {
+            return x;
         }
-        x
+        let (lo, hi) = (self.s.m.f32((-60000.0f32).to_bits()), self.s.m.f32(60000.0f32.to_bits()));
+        let under = self.s.m.cmp(c, pred::OLT, x, lo);
+        let mut kept = self.s.m.select(c, under, lo, x);
+        let over = self.s.m.cmp(c, pred::OGT, kept, hi);
+        kept = self.s.m.select(c, over, hi, kept);
+        match clamp {
+            Clamp::Where(narrow) => self.s.m.select(c, narrow, kept, x),
+            _ => kept,
+        }
+    }
+
+    /// [`Self::sanitize_hdr`] of the float `x` exported to colour target `target`: its NaN
+    /// made 0, and the clamp where the draw's target `target` is a float narrower than 32 bits
+    /// ([`super::shader::USER_HALF_TARGETS`], which the host sets from the pipeline's
+    /// formats). A 32-bit float target (a linear depth, a position) keeps what the program
+    /// computed past a 16-bit float's range. Off, nothing is emitted and nothing is asked of
+    /// the host.
+    fn sanitize_colour(&mut self, x: V, target: u8) -> V {
+        if !clamp_hdr() {
+            return x;
+        }
+        let word = self.host_word(RootType::Other(super::shader::USER_HALF_TARGETS), 0, 0);
+        let c = self.cur;
+        let bit = self.s.m.i32(1u32 << (target & 7));
+        let bit = self.s.m.bin(c, Bin::And, word, bit);
+        let zero = self.s.m.i32(0);
+        let narrow = self.s.m.cmp(c, pred::NE, bit, zero);
+        self.sanitize_hdr(x, Clamp::Where(narrow))
     }
 
     /// The median of three. With a NaN among them the hardware gives the
@@ -13014,12 +13049,12 @@ impl<'a> Lower<'a> {
                     let f = self
                         .s
                         .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
-                    self.sanitize_hdr(f, true)
+                    self.sanitize_hdr(f, Clamp::Always)
                 } else if self.floats.contains_key(&v) {
                     // (a value the program computed as a float; integer data is stored as
                     // it is)
                     let f = self.float_of(v)?;
-                    self.sanitize_hdr(f, false)
+                    self.sanitize_hdr(f, Clamp::Never)
                 } else {
                     self.float_of(v)?
                 });
@@ -14341,7 +14376,10 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
-        let color = self.s.pixel && matches!(e.target, Target::Color(_));
+        let color = match e.target {
+            Target::Color(n) if self.s.pixel => Some(n),
+            _ => None,
+        };
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -14365,7 +14403,10 @@ impl<'a> Lower<'a> {
                         Some(&f) if half.is_none() => f,
                         _ => self.as_float(x),
                     };
-                    (".f32", if color { self.sanitize_hdr(f, true) } else { f })
+                    (".f32", match color {
+                        Some(n) => self.sanitize_colour(f, n),
+                        None => f,
+                    })
                 }
                 _ => (".i32", x),
             };
@@ -15447,6 +15488,11 @@ mod translation_tests {
     /// centre, i and j in v0 and v1) into a half of v3, whose old value is v1's, and writes v3
     /// to its target. `opsel`, `clamp` and `omod` are the `v_interp_p2_f16`'s VOP3 fields.
     fn interp_f16_ps(opsel: u8, clamp: bool, omod: u8) -> Vec<u8> {
+        interp_f16_lowered(opsel, clamp, omod).dxil
+    }
+
+    /// [`interp_f16_ps`], all that the lowering gives.
+    fn interp_f16_lowered(opsel: u8, clamp: bool, omod: u8) -> super::Lowered {
         // v_mov_b32 v3, v1
         // v_interp_p1ll_f16 v2, v0, attr0.x
         // v_interp_p2_f16 v3, v1, attr0.x, v2
@@ -15510,7 +15556,6 @@ mod translation_tests {
             mesh_stride: 0,
         })
         .expect("lower")
-        .dxil
     }
 
     /// SOP1 `s_mov_b32 s<sdst>, src0`.
@@ -16068,6 +16113,32 @@ mod translation_tests {
         assert!(!has_float(&off, 60000.0) && !has_float(&off, -60000.0));
         assert!(has_float(&on, 60000.0) && has_float(&on, -60000.0));
         validated(&on);
+    }
+
+    #[test]
+    fn the_hdr_clamp_of_a_colour_export_is_taken_only_for_a_target_the_host_names_narrow() {
+        // The clamp to a 16-bit float's range was put on every colour export, R32_FLOAT
+        // targets too (linear depths, positions past 60000 cut). Now the host names the
+        // targets of a float narrower than 32 bits (`USER_HALF_TARGETS`, from the pipeline's
+        // formats) and the clamped value is picked by target 0's bit of it.
+        use crate::emit::shader::USER_HALF_TARGETS;
+        use crate::native::RootType;
+        let asks = |l: &super::Lowered| l.user_data.iter().any(|u| u.root == RootType::Other(USER_HALF_TARGETS));
+        let selects = |dxil: &[u8]| {
+            let mut n = 0;
+            dxil_records(dxil, |blk, code, _| n += usize::from(blk == Some(12) && code == 29));
+            n
+        };
+        let off = crate::with_flag(&super::TEST_CLAMP_HDR, Some(false), || interp_f16_lowered(0, false, 0));
+        let on = crate::with_flag(&super::TEST_CLAMP_HDR, Some(true), || interp_f16_lowered(0, false, 0));
+        // Off, nothing is asked of the host.
+        assert!(!asks(&off));
+        assert!(asks(&on));
+        // On, for the exported value (the four channels are one value here, made once): the
+        // NaN made 0, the two bounds, and the pick by the target's format (three before, the
+        // clamp taken whatever the format).
+        assert_eq!(selects(&on.dxil), selects(&off.dxil) + 4);
+        validated(&on.dxil);
     }
 
     #[test]
