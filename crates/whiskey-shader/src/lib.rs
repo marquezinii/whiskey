@@ -142,7 +142,7 @@ pub const SWITCHES: &[&str] = &[
 /// made with only when on ([`switch_key`]), so that off (unset, as nearly
 /// every player leaves them, or set to anything else) they leave the key as
 /// it would be without them.
-pub const OPT_IN_SWITCHES: &[(&str, &str)] = &[("WHISKEY_CLAMP_HDR", "1")];
+pub const OPT_IN_SWITCHES: &[(&str, &str)] = &[("WHISKEY_CLAMP_HDR", "1"), ("WHISKEY_DESCRIPTOR_JOINS", "0")];
 
 /// Whether the switch `name` of [`OPT_IN_SWITCHES`] is on with `value`.
 pub(crate) fn opt_in_on(name: &str, value: Option<&std::ffi::OsStr>) -> bool {
@@ -267,7 +267,7 @@ mod tests {
         assert_eq!(unset, alone);
         for &(name, value) in super::OPT_IN_SWITCHES {
             // Off, unset or set to another value: nothing.
-            for off in ["0", "", "2", "on"] {
+            for off in ["0", "1", "", "2", "on"].into_iter().filter(|&v| v != value) {
                 assert_eq!(super::switch_key(|n| (n == name).then(|| off.into())), unset, "{name}={off}");
             }
             // On, it is keyed (after the others).

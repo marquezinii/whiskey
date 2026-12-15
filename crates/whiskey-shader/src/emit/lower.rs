@@ -2102,6 +2102,25 @@ fn clamp_hdr() -> bool {
 thread_local! {
     /// A test's choice for [`clamp_hdr`], for its thread only.
     pub(super) static TEST_CLAMP_HDR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`joins_as_before`], for its thread only.
+    pub(super) static TEST_JOINS_AS_BEFORE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `WHISKEY_DESCRIPTOR_JOINS=0`, the way back: a scalar descriptor joined where the lanes of
+/// a per-lane branch meet again is taken as the wave's, one uniform handle, as before
+/// [`Lower::split_join`] looked at such joins (no branch taken wave-wide for it, no
+/// `NonUniformResourceIndex`). With it a lane may read the descriptor another lane's path
+/// brought, unlike the console; it is for a run that the change costs more than it gives.
+/// Part of a kept translation's key only when set to 0 (`crate::OPT_IN_SWITCHES`).
+fn joins_as_before() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_JOINS_AS_BEFORE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::opt_in_on("WHISKEY_DESCRIPTOR_JOINS", std::env::var_os("WHISKEY_DESCRIPTOR_JOINS").as_deref())
+    })
 }
 
 thread_local! {
@@ -8968,9 +8987,10 @@ impl<'a> Lower<'a> {
     /// of [`super::emit_forms`] for such programs; lane pairs or each host wave on its own; a
     /// program with an indirect exit, whose per-lane regions are not known), or where the
     /// retry failed ([`with_split_joins`]), each lane keeps its own descriptor and the handle
-    /// is non-uniform (`NonUniformResourceIndex`).
+    /// is non-uniform (`NonUniformResourceIndex`). With [`joins_as_before`] it is taken as the
+    /// wave's, as before.
     fn split_join(&self, src: &Source) -> Result<bool, Why> {
-        if self.joined_alike(src) {
+        if joins_as_before() || self.joined_alike(src) {
             return Ok(false);
         }
         // (a group of one console wave: in a group of several the waves would decide the
@@ -15498,6 +15518,19 @@ mod translation_tests {
             let (handles, widened) = handles_of(&per_lane_skip());
             assert_eq!(widened, 1, "{handles:?}");
             assert!(all_uniform(&handles), "{handles:?}");
+        }
+
+        #[test]
+        fn the_way_back_takes_a_joined_descriptor_as_the_waves_again() {
+            // `WHISKEY_DESCRIPTOR_JOINS=0`: one uniform handle and no branch taken wave-wide,
+            // in a group of one wave or of several, as before the joins were looked at.
+            for threads in [32, 128] {
+                let (handles, widened) = crate::with_flag(&super::super::TEST_JOINS_AS_BEFORE, Some(true), || {
+                    translated(&per_lane_skip(), threads, false, false)
+                });
+                assert_eq!(widened, 0, "{threads} threads: {handles:?}");
+                assert!(all_uniform(&handles), "{threads} threads: {handles:?}");
+            }
         }
 
         #[test]
