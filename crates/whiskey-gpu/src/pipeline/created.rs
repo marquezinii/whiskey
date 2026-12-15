@@ -280,19 +280,16 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         return None;
     }
     // This run's lines, whatever the file holds: a key's lines count the runs that drew with it.
-    if !fresh_drawn.is_empty() {
-        let written = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(DRAWN_FILE)).and_then(|mut file| {
-            file.write_all(fresh_drawn.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
-        });
-        if let Err(e) = written {
-            if let Some(noted) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                noted.fresh_shaders.extend(fresh_shaders);
-                noted.fresh.extend(fresh);
-                noted.fresh_quads.extend(fresh_quads);
-                noted.fresh_drawn.extend(fresh_drawn);
-            }
-            return Some(Err(e));
+    if !fresh_drawn.is_empty()
+        && let Err(e) = append_keys(&dir.join(DRAWN_FILE), &fresh_drawn)
+    {
+        if let Some(noted) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            noted.fresh_shaders.extend(fresh_shaders);
+            noted.fresh.extend(fresh);
+            noted.fresh_quads.extend(fresh_quads);
+            noted.fresh_drawn.extend(fresh_drawn);
         }
+        return Some(Err(e));
     }
     let disk = disk.get_or_insert_with(|| {
         let (records, whole) = parse(&std::fs::read(dir.join(FILE)).unwrap_or_default());
@@ -339,10 +336,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     let count = new.len();
     disk.keys.extend(new.into_iter().map(|(key, _)| key));
     if !new_quads.is_empty() {
-        let written = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(QUADS_FILE)).and_then(|mut file| {
-            file.write_all(new_quads.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
-        });
-        match written {
+        match append_keys(&dir.join(QUADS_FILE), &new_quads) {
             Ok(()) => disk.quads.extend(new_quads),
             Err(e) => {
                 put_back(Vec::new(), Vec::new(), new_quads);
@@ -383,6 +377,25 @@ pub(crate) fn quads() -> HashSet<String> {
     let mut quads = quads_on_disk();
     quads.extend(carried.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned));
     quads
+}
+
+/// `keys`, a line each, at the end of the list at `path`. A run killed in
+/// a write leaves the last line cut short: it is ended first, or the first
+/// key written now would join it, and neither be read back.
+fn append_keys<K: std::fmt::Display>(path: &Path, keys: &[K]) -> std::io::Result<()> {
+    use std::io::Read;
+    let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    let torn = file.seek(SeekFrom::End(0))? > 0 && {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        last != *b"\n"
+    };
+    let mut text = String::from(if torn { "\n" } else { "" });
+    for key in keys {
+        text.push_str(&format!("{key}\n"));
+    }
+    file.write_all(text.as_bytes())
 }
 
 /// The keys this cache's [`QUADS_FILE`] holds.
@@ -621,7 +634,31 @@ pub(crate) fn list() -> Vec<Listed> {
 
 #[cfg(test)]
 mod tests {
-    use super::rank_drawn;
+    use super::{append_keys, rank_drawn};
+
+    #[test]
+    fn a_key_appended_after_a_cut_last_line_is_read_back() -> std::io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("whiskey-keys-cut-{}-{nonce}", std::process::id()));
+        // Cut after the first line's end, anywhere in the second key, or
+        // just before its line's end.
+        for end in 0..=B.len() {
+            std::fs::write(&path, format!("{A}\n{}", &B[..end]))?;
+            append_keys(&path, &[C])?;
+            let text = std::fs::read_to_string(&path)?;
+            let (ranked, _) = rank_drawn(&text);
+            let keys: Vec<_> = ranked.iter().map(|(key, _)| *key).collect();
+            assert!(keys.contains(&A) && keys.contains(&C), "cut at {end}: {text:?}");
+            assert_eq!(keys.contains(&B), end == B.len(), "cut at {end}: {text:?}");
+            assert!(text.ends_with(&format!("\n{C}\n")));
+        }
+        // A file that is not there, and one that ends its last line.
+        std::fs::remove_file(&path)?;
+        append_keys(&path, &[A])?;
+        append_keys(&path, &[B])?;
+        assert_eq!(std::fs::read_to_string(&path)?, format!("{A}\n{B}\n"));
+        std::fs::remove_file(path)
+    }
 
     const A: &str = "0123456789abcdef0123456789abcdef";
     const B: &str = "fedcba9876543210fedcba9876543210";
