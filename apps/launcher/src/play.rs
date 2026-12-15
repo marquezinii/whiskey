@@ -127,11 +127,10 @@ pub fn words(text: &str) -> Vec<String> {
 /// folders (Streamline's, `bin\streamline`, it finds by itself), the add-ons owned, the
 /// bindings of mouse and keyboard, and on an AMD card (`amd`) its shaders made as for NVIDIA's.
 pub fn env(l: &Layout, o: &Options, amd: bool) -> Vec<(&'static str, OsString)> {
-    let mut env: Vec<(&'static str, OsString)> = vec![
-        ("WHISKEY_CACHE_DIR", l.here.join("cache").into()),
-        ("WHISKEY_DATA_DIR", l.data().into()),
-        ("WHISKEY_FRAME_RATE", game_frame_rate(o.frame_rate).to_string().into()),
-    ];
+    // The game's own step of the cap is not passed: it is in the game's settings, where the menu
+    // in the game (F10) can change it (`WHISKEY_FRAME_RATE` would fix it there).
+    let mut env: Vec<(&'static str, OsString)> =
+        vec![("WHISKEY_CACHE_DIR", l.here.join("cache").into()), ("WHISKEY_DATA_DIR", l.data().into())];
     if game_frame_rate(o.frame_rate) != o.frame_rate {
         env.push(("WHISKEY_FRAME_CAP", o.frame_rate.to_string().into()));
     } else if o.vrr {
@@ -302,6 +301,12 @@ pub fn start(l: &Layout, o: &Options, vram_mb: Option<u64>, amd: bool) -> Result
         let _ = writeln!(log, "launcher       an AMD card: shaders made {made} (amd_compatibility)");
     }
     let err = log.try_clone().map_err(|e| format!("{} could not be opened: {e}", l.log().display()))?;
+    let mut env = env(l, o, amd);
+    // Where the game's settings hold no cap (its title id not read, so not written), the cap is
+    // passed as before, or the game would take its own 30.
+    if crate::system::title_setting(&l.data(), Path::new(&o.game_dir), "frame_rate").is_none() {
+        env.push(("WHISKEY_FRAME_RATE", game_frame_rate(o.frame_rate).to_string().into()));
+    }
     let mut play = Command::new(&l.layer);
     // Only the switches set here, and the layer's measurements ([`MEASURES`]): none else taken over
     // from where the launcher was started.
@@ -311,7 +316,7 @@ pub fn start(l: &Layout, o: &Options, vram_mb: Option<u64>, amd: bool) -> Result
             play.env_remove(name);
         }
     }
-    play.envs(env(l, o, amd))
+    play.envs(env)
         .current_dir(&l.here)
         .args(args(o, &exe, vram_mb, frame_generation))
         .creation_flags(NO_WINDOW | if o.priority == Priority::High { HIGH_PRIORITY } else { 0 })
@@ -423,7 +428,7 @@ mod tests {
         let get = |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("WHISKEY_CACHE_DIR"), Some("D:\\whiskey\\cache"));
         assert_eq!(get("WHISKEY_DATA_DIR"), Some("D:\\whiskey\\data"));
-        assert_eq!(get("WHISKEY_FRAME_RATE"), Some("30"));
+        assert_eq!(get("WHISKEY_FRAME_RATE"), None, "the cap is in the game's settings, where F10 changes it");
         assert_eq!(get("WHISKEY_FRAME_CAP"), None, "30 is a step of the game's");
         assert_eq!(get("WHISKEY_RESOLUTION"), Some("1920x1080"));
         assert_eq!(get("WHISKEY_DLSS_PATH"), Some("D:\\whiskey\\bin\\dlss"));
@@ -435,7 +440,7 @@ mod tests {
         let fifty = Options { frame_rate: 50, ..Options::default() };
         let env: Vec<(&str, String)> = super::env(&l, &fifty, false).into_iter().map(|(k, v)| (k, v.to_string_lossy().into_owned())).collect();
         let get = |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
-        assert_eq!((get("WHISKEY_FRAME_RATE"), get("WHISKEY_FRAME_CAP")), (Some("60"), Some("50")));
+        assert_eq!((get("WHISKEY_FRAME_RATE"), get("WHISKEY_FRAME_CAP")), (None, Some("50")));
         let vrr = Options { vrr: true, ..Options::default() };
         let env: Vec<(&str, String)> = super::env(&l, &vrr, false).into_iter().map(|(k, v)| (k, v.to_string_lossy().into_owned())).collect();
         assert!(env.contains(&("WHISKEY_FRAME_CAP", "vrr".to_owned())), "under the screen's rate on a G-Sync or FreeSync screen");

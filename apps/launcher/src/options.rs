@@ -27,6 +27,18 @@ pub fn game_frame_rate(fps: u32) -> u32 {
     [30, 40, 60].into_iter().find(|&step| step >= fps).unwrap_or(60)
 }
 
+/// The cap as it stands, where the launcher's choice is `chosen` and the game's settings file
+/// (which the menu in the game, F10, writes too) holds `file` for it: the file's step, the last
+/// one chosen either way; 50 while the file still holds the 60 it was set as; `chosen` where the
+/// file holds none of the game's steps.
+pub fn frame_rate_now(chosen: u32, file: Option<&str>) -> u32 {
+    match file.and_then(|v| v.trim().parse::<u32>().ok()).filter(|v| [30, 40, 60].contains(v)) {
+        Some(step) if step == game_frame_rate(chosen) => chosen,
+        Some(step) => step,
+        None => chosen,
+    }
+}
+
 /// The stream budgets offered in the app, in MB (any other number can be written by hand).
 pub const STREAM_BUDGETS: [u64; 8] = [1500, 2000, 2500, 3000, 3500, 4000, 5000, 6000];
 
@@ -248,8 +260,10 @@ game_dir =
 ; 16 GB of RAM).
 console = series-x
 
-; Frames a second the game aims for: 30, 40, 50, 60. The game's own is 30. 50 sets the game to
-; 60 and the layer's clock to 50. It wins over the frame-rate cap of the menu in the game (F10).
+; Frames a second the game aims for: 30, 40, 50, 60. The game's own is 30. The launcher writes
+; 30, 40 or 60 in the game's settings (in data\\), where the menu in the game (F10) changes it too:
+; the last change is the one kept, and this line follows it. 50 sets the game to 60 and the
+; layer's clock to 50, which holds while the game runs (F10's 60 stays at 50 until the next start).
 frame_rate = 60
 
 ; The output size the game renders at: default, or one of 3840x2160, 2560x1440, 1920x1080,
@@ -919,6 +933,19 @@ mod tests {
         assert_eq!(text.matches("frame_rate =").count(), 1);
         let all = Options { licenses: vec!["ultimate".to_owned(), "vcp".to_owned()], ..o };
         assert!(all.write_into("").contains("\nlicenses = all\n"));
+    }
+
+    /// The cap shown and started with is the last one chosen, in the launcher or in the game's
+    /// menu (F10), which both write the game's settings; 50 holds while the game is set to 60.
+    #[test]
+    fn the_last_cap_chosen_either_way_is_the_one() {
+        assert_eq!(frame_rate_now(60, None), 60, "nothing in the game's settings yet");
+        assert_eq!(frame_rate_now(60, Some("40")), 40, "F10 chose 40");
+        assert_eq!(frame_rate_now(30, Some("60")), 60);
+        assert_eq!(frame_rate_now(50, Some("60")), 50, "the launcher's 50 is the game at 60");
+        assert_eq!(frame_rate_now(50, Some("30")), 30, "F10 chose 30 over it");
+        assert_eq!(frame_rate_now(40, Some("default")), 40, "the game's own value: the launcher's");
+        assert_eq!(frame_rate_now(40, Some("45")), 40, "no step of the game's");
     }
 
     #[test]

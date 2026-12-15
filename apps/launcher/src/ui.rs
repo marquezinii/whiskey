@@ -385,7 +385,11 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
             all.push(cycle(
                 Id::FrameRate,
                 tr("Frame-rate cap", "Limite de quadros"),
-                tr("30 is the game's own; steady beats high", "30 é o do próprio jogo; estável vale mais que alto"),
+                if o.frame_rate == 50 {
+                    tr("The game at 60, held at 50 until it is closed", "O jogo a 60, segurado em 50 até ser fechado")
+                } else {
+                    tr("30 is the game's own; F10 changes it in the game too", "30 é o do próprio jogo; o F10 também muda no jogo")
+                },
                 format!("{} fps", o.frame_rate),
             ));
             all.push(switch(

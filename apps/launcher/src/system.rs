@@ -111,6 +111,9 @@ pub const PRESETS: [Preset; 3] = [Preset::Light, Preset::Balanced, Preset::Quali
 const BALANCED_SETTINGS: &str = "\
 ; Written by the launcher for a PC with 8 GB of video memory or 16 GB of RAM. The menu in the
 ; game (F10) changes any of it and adds the other options here.
+[picture]
+frame_rate = 30
+
 [untested]
 directional_shadow_quality = low
 mirror_quality = low
@@ -125,23 +128,29 @@ const QUALITY_SETTINGS: &str = "\
 ; Written by the launcher for a PC with more than 8 GB of video memory and 16 GB of RAM. The menu
 ; in the game (F10) changes any of it and adds the other options here.
 [picture]
+frame_rate = 60
 upscaler_mode = quality
 ";
 
 /// The game's settings a preset holds, as section, key and value: `default` is the game's own.
-const BALANCED_KEYS: [(&str, &str, &str); 4] = [
+/// The frame rate is the one [`Preset::apply`] sets, which the game's settings hold (the menu in
+/// the game, F10, changes it there).
+const BALANCED_KEYS: [(&str, &str, &str); 5] = [
+    ("picture", "frame_rate", "30"),
     ("untested", "directional_shadow_quality", "low"),
     ("untested", "mirror_quality", "low"),
     ("untested", "texture_quality", "low"),
     ("picture", "upscaler_mode", "default"),
 ];
-const LIGHT_KEYS: [(&str, &str, &str); 4] = [
+const LIGHT_KEYS: [(&str, &str, &str); 5] = [
+    ("picture", "frame_rate", "30"),
     ("untested", "directional_shadow_quality", "low"),
     ("untested", "mirror_quality", "low"),
     ("untested", "texture_quality", "low"),
     ("picture", "upscaler_mode", "performance"),
 ];
-const QUALITY_KEYS: [(&str, &str, &str); 4] = [
+const QUALITY_KEYS: [(&str, &str, &str); 5] = [
+    ("picture", "frame_rate", "60"),
     ("untested", "directional_shadow_quality", "default"),
     ("untested", "mirror_quality", "default"),
     ("untested", "texture_quality", "default"),
@@ -319,8 +328,14 @@ pub fn set_title_setting(data: &Path, game_dir: &Path, section: &str, key: &str,
 /// - Frame generation on at the start (`frame_generation = on`), which wrote 2x at every start:
 ///   2x once, where the file has it off or at the layer's default (off). A 3x or 4x the menu in
 ///   the game (F10) chose is kept.
+/// - The frame-rate cap, which the launcher passed at every start (`WHISKEY_FRAME_RATE`, which
+///   fixed it in F10): the game's step of `o`'s, where the file holds none, so the cap stays the
+///   one the player had and F10 can change it from there.
 pub fn carried_over(o: &Options, text: &str) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
+    if setting_in(text, "frame_rate").is_none_or(|v| v.is_empty() || v.eq_ignore_ascii_case("default")) {
+        out.push(("frame_rate", crate::options::game_frame_rate(o.frame_rate).to_string()));
+    }
     let is_off = |v: Option<String>| v.is_none_or(|v| matches!(v.to_ascii_lowercase().as_str(), "" | "off" | "default" | "0"));
     if o.frame_generation && is_off(setting_in(text, "frame_generation")) {
         out.push(("frame_generation", "2x".to_owned()));
@@ -474,12 +489,13 @@ mod tests {
     #[test]
     fn frame_generation_on_at_the_start_is_carried_over_once() {
         let on = Options { frame_generation: true, ..Options::default() };
+        let fg = |o: &Options, text: &str| carried_over(o, &format!("[picture]\nframe_rate = 60\n{text}"));
         let two = vec![("frame_generation", "2x".to_owned())];
-        assert_eq!(carried_over(&on, ""), two);
-        assert_eq!(carried_over(&on, "[picture]\nframe_generation = default\n"), two);
-        assert_eq!(carried_over(&on, "[picture]\nframe_generation = off\n"), two);
-        assert!(carried_over(&on, "[picture]\nframe_generation = 3x\n").is_empty(), "the menu's 3x kept");
-        assert!(carried_over(&Options::default(), "").is_empty());
+        assert_eq!(fg(&on, ""), two);
+        assert_eq!(fg(&on, "frame_generation = default\n"), two);
+        assert_eq!(fg(&on, "frame_generation = off\n"), two);
+        assert!(fg(&on, "frame_generation = 3x\n").is_empty(), "the menu's 3x kept");
+        assert!(fg(&Options::default(), "").is_empty());
         let dir = std::env::temp_dir().join(format!("launcher-carry-{}", std::process::id()));
         let (game, data) = (dir.join("game"), dir.join("data"));
         std::fs::create_dir_all(&game).unwrap();
@@ -492,6 +508,18 @@ mod tests {
         assert_eq!(carry_over(&mut o, &data), Ok(false));
         assert_eq!(title_value(&data, 0x1234_ABCD, "frame_generation"), "off", "the next start leaves F10's off");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The cap the launcher passed at every start goes into the game's settings once, where they
+    /// hold none (or the game's own), so a player's cap stays as it was; one F10 chose is kept.
+    #[test]
+    fn the_cap_is_carried_over_to_the_games_settings() {
+        let thirty = Options { frame_rate: 30, ..Options::default() };
+        assert_eq!(carried_over(&thirty, ""), [("frame_rate", "30".to_owned())]);
+        assert_eq!(carried_over(&thirty, "[picture]\nframe_rate = default\n"), [("frame_rate", "30".to_owned())]);
+        let fifty = Options { frame_rate: 50, ..Options::default() };
+        assert_eq!(carried_over(&fifty, ""), [("frame_rate", "60".to_owned())], "50 is the game at 60");
+        assert!(carried_over(&thirty, "[picture]\nframe_rate = 40\n").is_empty(), "F10's 40 kept");
     }
 
     /// QUALITY needs more of both; a card sold as 8 GB or a PC sold with 16 GB gets BALANCED, less
@@ -523,7 +551,16 @@ mod tests {
         Preset::Light.apply(&mut o);
         assert_eq!((o.resolution.as_deref(), o.fast_math), (Some("1664x936"), 1));
         assert!(Preset::Balanced.title_settings().unwrap().contains("\ntexture_quality = low\n"));
-        assert!(Preset::Quality.title_settings().unwrap().contains("\n[picture]\nupscaler_mode = quality\n"));
+        assert!(Preset::Quality.title_settings().unwrap().contains("\n[picture]\nframe_rate = 60\nupscaler_mode = quality\n"));
+        // The rate a preset sets is the one the game's settings get, where F10 changes it.
+        for p in PRESETS {
+            let mut o = Options::default();
+            p.apply(&mut o);
+            let file = p.title_keys().iter().find(|(_, k, _)| *k == "frame_rate").map(|(_, _, v)| *v);
+            assert_eq!(file, Some(crate::options::game_frame_rate(o.frame_rate).to_string().as_str()), "{p:?}");
+            let seed = p.title_settings().unwrap();
+            assert_eq!(setting_in(seed, "frame_rate").as_deref(), file, "{p:?}'s first settings");
+        }
     }
 
     /// A first start sets the preset for the PC without being asked: Light's size, rate and

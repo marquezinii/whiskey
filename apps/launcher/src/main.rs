@@ -311,6 +311,10 @@ impl App {
             .filter_map(ui::title_values)
             .map(|(_, key, _)| (key, system::title_value(&data, id, key)))
             .collect();
+        // The cap is the game's setting, which the menu in the game (F10) changes too: the last
+        // change either way is the one shown, and the one `options.ini` keeps at its next save.
+        let file = system::title_value(&data, id, "frame_rate");
+        self.options.frame_rate = options::frame_rate_now(self.options.frame_rate, Some(&file));
     }
 
     /// The game's settings of the first start's preset, once the game's folder is known.
@@ -1139,6 +1143,13 @@ fn act(hwnd: HWND, id: Id, part: Part) {
             a.save();
             a.note.clear();
             lang::set(a.options.language);
+            // The cap's step goes to the game's settings, where F10 changes it too.
+            if id == Id::FrameRate {
+                let fps = options::game_frame_rate(a.options.frame_rate).to_string();
+                if let Err(e) = system::set_title_value(&a.layout.data(), a.title_id(), "picture", "frame_rate", &fps) {
+                    a.note = e;
+                }
+            }
         }
         stepped
     }) {

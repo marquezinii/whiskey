@@ -76,6 +76,10 @@ publishes that version's section as the release's notes. The format follows
   longer written at 2x at every start over what you chose in F10. An `options.ini` with
   `frame_generation = on` puts 2x in the game's settings once, where they had it off, then reads
   off.
+- The frame-rate cap can be changed in the menu in the game (F10) again: the launcher writes it
+  in the game's settings instead of fixing it at every start, and shows whichever was chosen
+  last, there or here. Your cap stays what it was: the next start writes it there once. 50 is
+  the game at 60 held at 50 until the game is closed.
 
 ## [0.1.0] - 2026-12-15
 
