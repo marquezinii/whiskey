@@ -2081,6 +2081,13 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// [`State::reset`] of a state that is clear already ([`State::clear`]
+    /// was the last that wrote it): the pipeline only. Clearing it again
+    /// changes nothing (`sent` is kept by both).
+    pub(crate) fn reset_clean(&mut self, pipeline: This) {
+        self.pipeline = pipeline as usize;
+    }
+
     /// What dropping it and taking `State::default()` did, keeping the
     /// containers' capacity (`crate::host::Reuse`): the dynamic slots given
     /// back first, as [`Drop`] does, then each field in the order of its
