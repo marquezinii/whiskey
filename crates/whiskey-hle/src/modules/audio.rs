@@ -20,7 +20,7 @@ use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
 use super::xasync::E_INVALIDARG;
@@ -56,15 +56,51 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // The APU heap.
 
+/// A heap block's host memory, given back to the allocator when the last owner lets go: the
+/// heap holds one owner until `ApuFree`, and a [`Pinned`] range another for as long as the layer
+/// reads or writes it. The title can free a buffer while the decoder is in the middle of it
+/// (its frame is being read, a block of samples written); the memory then outlives the free by
+/// that one copy, and only the device range goes back to the heap at once.
 struct Block {
+    host: usize,
     size: usize,
     apu: u32,
     layout: Layout,
 }
 
+impl Drop for Block {
+    fn drop(&mut self) {
+        // SAFETY: allocated by `heap_alloc` with this layout; the last owner is going, so no
+        // map entry and no pin points at it any more.
+        unsafe { std::alloc::dealloc(self.host as *mut u8, self.layout) };
+    }
+}
+
+/// `len` bytes of a heap block that stay allocated while this lives, even if the title frees
+/// the block meanwhile (writes after that land in memory nobody else has).
+struct Pinned {
+    _block: Arc<Block>,
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl Pinned {
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: inside the block, which the Arc keeps allocated; the title and the audio
+        // hardware share it like on the console, so its contents may change under us as they
+        // would there.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as in `bytes`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
 struct Heap {
     /// By host address.
-    blocks: BTreeMap<usize, Block>,
+    blocks: BTreeMap<usize, Arc<Block>>,
     /// Host address by device address.
     by_apu: BTreeMap<u32, usize>,
     /// Free device address ranges, start to end, merged with neighbours.
@@ -84,6 +120,18 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap {
 const APU_BASE: u32 = 0x0001_0000;
 
 impl Heap {
+    /// `len` bytes at a device address, if one block holds them all.
+    fn pin(&self, apu: u32, len: usize) -> Option<Pinned> {
+        let (&start, &host) = self.by_apu.range(..=apu).next_back()?;
+        let block = &self.blocks[&host];
+        let offset = (apu - start) as usize;
+        (offset.checked_add(len)? <= block.size).then(|| Pinned {
+            _block: Arc::clone(block),
+            ptr: (host + offset) as *mut u8,
+            len,
+        })
+    }
+
     /// First fit in the free ranges.
     fn take(&mut self, size: u32, align: u32) -> Option<u32> {
         if self.free.is_empty() && !self.created {
@@ -133,9 +181,9 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
         heap.give_back(apu, apu + layout.size() as u32);
         return None;
     }
-    heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout });
-    heap.by_apu.insert(apu, ptr as usize);
+    let host = ptr as usize;
+    heap.blocks.insert(host, Arc::new(Block { host, size, apu, layout }));
+    heap.by_apu.insert(apu, host);
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
     if size >= 32 << 20 {
@@ -152,8 +200,8 @@ fn heap_free(ptr: *mut u8) {
     heap.by_apu.remove(&block.apu);
     heap.give_back(block.apu, block.apu + block.layout.size() as u32);
     drop(heap);
-    // SAFETY: allocated by `heap_alloc` with this layout.
-    unsafe { std::alloc::dealloc(ptr, block.layout) };
+    // The memory goes now, or when the decoder lets go of the range it holds pinned.
+    drop(block);
 }
 
 /// Sizes the heap once, before anything is allocated from it. The console
@@ -200,27 +248,17 @@ fn heap_unmap(apu: u32) -> Option<*mut u8> {
         .then(|| (host + (apu - start) as usize) as *mut u8)
 }
 
-/// `len` bytes of title memory at a device address, if one heap block holds
-/// them all.
-fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
-    let heap = lock(&HEAP);
-    let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
-    let offset = (apu - start) as usize;
-    (offset + len <= heap.blocks[&host].size)
-        // SAFETY: inside a live heap block, which the title and the audio
-        // hardware share like on the console.
-        .then(|| unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) })
+/// `len` bytes of title memory at a device address, if one heap block holds them all, pinned:
+/// the heap's lock is let go at once, and an `ApuFree` meanwhile does not take the memory away
+/// under the copy.
+fn heap_bytes(apu: u32, len: usize) -> Option<Pinned> {
+    lock(&HEAP).pin(apu, len)
 }
 
 /// [`heap_bytes`] for a thread that must not wait: `None` as well when the heap's lock is held
 /// (the decoder is between two blocks).
-fn try_heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
-    let heap = HEAP.try_lock().ok()?;
-    let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
-    let offset = (apu - start) as usize;
-    (offset + len <= heap.blocks[&host].size)
-        // SAFETY: as in `heap_bytes`.
-        .then(|| unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) })
+fn try_heap_bytes(apu: u32, len: usize) -> Option<Pinned> {
+    HEAP.try_lock().ok()?.pin(apu, len)
 }
 
 pub extern "system" fn ApuAlloc(
@@ -831,12 +869,15 @@ fn write_block(context: Context, voice: &mut Voice, ring: &Mutex<Taken>, mixer: 
     // the samples go in before the ring's lock.
     let write = context.field(0, 27, 5);
     let address = context.get(7) as usize + write as usize * BLOCK_BYTES;
+    // The block is pinned for the copy. Should the title free the ring meanwhile, the mixer
+    // may be the one that gives its memory back: rare (a ring freed while its voice plays) and
+    // no wait for a lock, only the allocator's own.
     let out = if mixer {
         try_heap_bytes(address as u32, BLOCK_BYTES)
     } else {
         heap_bytes(address as u32, BLOCK_BYTES)
     };
-    let Some(out) = out else {
+    let Some(mut out) = out else {
         return false;
     };
     let ring = if mixer {
@@ -848,7 +889,7 @@ fn write_block(context: Context, voice: &mut Voice, ring: &Mutex<Taken>, mixer: 
     } else {
         lock(ring)
     };
-    for pair in out.as_chunks_mut::<2>().0 {
+    for pair in out.bytes_mut().as_chunks_mut::<2>().0 {
         let sample = voice.pcm.pop_front().unwrap_or(0);
         voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
         pair.copy_from_slice(&sample.to_le_bytes());
@@ -924,15 +965,20 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         0 => (context.get(5), context.field(0, 0, 12)),
         _ => (context.get(6), context.field(1, 0, 12)),
     };
-    let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+    // The input stays pinned until its frame is copied out: the title may free the buffer in
+    // that time (it is done with it once it sees it consumed), and the frame is read from it.
+    let Some(input) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
+    let data = input.bytes();
     let mut at = context.field(2, 0, 26) as usize;
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
-    let Some(frame) = xma::read_frame(data, at) else {
+    let frame = xma::read_frame(data, at);
+    drop(input);
+    let Some(frame) = frame else {
         // This input is used up.
         context.set_field(0, 20 + current, 1, 0);
         return true;
@@ -1268,10 +1314,19 @@ extern "system" fn submit(
         state.post(COMMAND_COMPLETED, &done);
     }
     if notification != 0
-        && let Some(word) = heap_unmap(notification)
+        && let Some(mut word) = heap_bytes(notification, size_of::<u32>())
     {
-        // SAFETY: a u32 in a heap block, which the title reads as volatile.
-        unsafe { word.cast::<u32>().write_volatile(1) };
+        let at = word.bytes_mut().as_mut_ptr().cast::<u32>();
+        // SAFETY: four bytes of a pinned heap block (the word no longer reaches past the
+        // block's end, where it once could), which the title reads as volatile; a volatile
+        // store needs the word aligned, and a word that is not gets a plain one.
+        unsafe {
+            if at.is_aligned() {
+                at.write_volatile(1);
+            } else {
+                at.write_unaligned(1);
+            }
+        }
     }
     S_OK
 }
@@ -1383,6 +1438,38 @@ mod tests {
         // Everything given back is one range again, from the base to the end.
         assert_eq!(heap.free.len(), 1);
         assert_eq!(heap.free.get(&APU_BASE), Some(&u32::MAX));
+    }
+
+    #[test]
+    fn a_block_freed_while_it_is_read_stays_allocated_until_the_reader_lets_go() {
+        let (ptr, apu) = heap_alloc(64, 16).expect("heap");
+        // SAFETY: the block was just allocated with 64 bytes, and nothing else knows it.
+        unsafe { std::ptr::write_bytes(ptr, 0x5a, 64) };
+        let mut pinned = heap_bytes(apu, 64).expect("mapped");
+        // The title frees it in the middle of the decoder's copy.
+        heap_free(ptr);
+        // (By host address: the tests share one heap, and another may already have been given
+        // the device range.)
+        assert!(!lock(&HEAP).blocks.contains_key(&(ptr as usize)), "unmapped at once");
+        assert_eq!(Arc::strong_count(&pinned._block), 1, "the pin is the last owner");
+        assert!(pinned.bytes().iter().all(|&b| b == 0x5a), "the memory is still there");
+        // A write that lands after the free goes into memory nobody else has: a block given
+        // out now is new memory, zeroed, even if it gets the same device range.
+        let (again, again_apu) = heap_alloc(64, 16).expect("heap");
+        pinned.bytes_mut().fill(0xee);
+        let fresh = heap_bytes(again_apu, 64).expect("mapped");
+        assert!(fresh.bytes().iter().all(|&b| b == 0));
+        drop((pinned, fresh));
+        heap_free(again);
+    }
+
+    #[test]
+    fn a_range_that_runs_past_its_block_is_not_given() {
+        let (ptr, apu) = heap_alloc(64, 16).expect("heap");
+        assert!(heap_bytes(apu + 60, 4).is_some());
+        assert!(heap_bytes(apu + 61, 4).is_none());
+        assert!(heap_bytes(apu, usize::MAX).is_none(), "no overflow on a huge length");
+        heap_free(ptr);
     }
 
     /// A context of `blocks` output blocks at 48 kHz mono whose ring is memory of the audio heap
