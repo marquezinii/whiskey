@@ -243,8 +243,11 @@ pub fn driver_crashed(l: &Layout) -> bool {
 /// first (`WHISKEY_FAST_BCPACK`), with the old reading of BC7's dictionary to compare against
 /// (`WHISKEY_BCPACK_OLD_BC7`, which leaves fast-bcpack out too). And the look at the card's memory
 /// once a second by a thread of its own, not by the one that presents
-/// (`WHISKEY_MEMORY_LOOK_ASIDE`).
-const MEASURES: [&str; 16] = [
+/// (`WHISKEY_MEMORY_LOOK_ASIDE`). And the card memory given back: view heaps let go only once the
+/// card is done with them (`WHISKEY_HEAP_RETIRE`), heaps left free given back when the card is
+/// short of room (`WHISKEY_HEAP_RETIRE_IDLE`), the upload arenas trimmed (`WHISKEY_STAGING_TRIM`,
+/// off), and draws that run no work let go of (`WHISKEY_SKIP_EMPTY_WORK`, off).
+const MEASURES: [&str; 20] = [
     "WHISKEY_CARD_TIMES",
     "WHISKEY_LOG",
     "WHISKEY_PERF_OVERLAY",
@@ -261,6 +264,10 @@ const MEASURES: [&str; 16] = [
     "WHISKEY_FAST_BCPACK",
     "WHISKEY_BCPACK_OLD_BC7",
     "WHISKEY_MEMORY_LOOK_ASIDE",
+    "WHISKEY_HEAP_RETIRE",
+    "WHISKEY_HEAP_RETIRE_IDLE",
+    "WHISKEY_STAGING_TRIM",
+    "WHISKEY_SKIP_EMPTY_WORK",
 ];
 
 /// The names of the layer's variables a start gives the game: the launcher's own switches
