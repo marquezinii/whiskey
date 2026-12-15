@@ -5,7 +5,7 @@
 //! The query of a site without a candidate body, under the instruction's lane guard:
 //!
 //! ```text
-//! ray valid (no NaN among t min, t max, origin, direction; t min <= t max):
+//! ray valid (no NaN among t min, t max, origin, direction; max(t min, 0) <= t max):
 //!     q = AllocateRayQuery(flags); TraceRayInline(q, structure, flags, mask, ray)
 //!     while Proceed(q) {}      (triangles only, all opaque: no candidate to look at)
 //!     hit = CommittedStatus(q) == triangle
@@ -20,6 +20,14 @@
 //! ```text
 //! E (Trace):          q = AllocateRayQuery(flags); traced = guard and ray valid;
 //!                     where traced: TraceRayInline(q, ...)
+//! ```
+//!
+//! The t min traced is never below zero ([`emit_ray_valid`]): D3D12 leaves a ray whose
+//! TMin is negative undefined, and a program can hand one. A negative t min (or a negative
+//! zero) is traced from zero instead (larp #3586): a defined ray that finds every hit from
+//! the origin on, where an undefined one may find any, or none, on each driver.
+//!
+//! ```text
 //! P (Proceed):        flag = traced and Proceed(q)        (in every lane)
 //! P' (Candidate):     candidate registers and fields from q's candidate getters -> C
 //! J (Commit):         where the decision register holds a commit value:
@@ -29,7 +37,7 @@
 //! ```
 
 use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, SAMPLE_DWORDS, SAMPLE_SITES, SAMPLES_AT, SAMPLES_KEPT, SITE_SAMPLES, SPARES, Synthetic, Tmin, USER_RTAS};
-use super::{Attr, Bin, Cast, Inst, Lower, Reg, Term, V, Why, pred};
+use super::{Attr, Bin, Cast, Inst, Lower, Reg, Shader, Term, V, Why, pred};
 use crate::native::RootType;
 
 /// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`0x200`): every bottom level
@@ -53,6 +61,9 @@ struct Ray {
     origin: [V; 3],
     direction: [V; 3],
     tmin: V,
+    /// Whether `tmin` may be below zero, so it is clamped before it is traced
+    /// ([`clamps_tmin`]).
+    clamp_tmin: bool,
     /// As dwords: origin, direction, t min, t max.
     ray: [V; 8],
 }
@@ -117,25 +128,20 @@ impl<'a> Lower<'a> {
     /// The query of site `s` in the lanes `guard` lets through ([`Traced`]). Ends in a block
     /// of its own (`self.cur`).
     fn ray_query(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site, guard: Option<V>) -> Result<Traced, Why> {
-        let Ray { handle, tmax, origin, direction, tmin, ray: _ } = self.site_ray(inst, s, site)?;
-        let (i1, i32t, f32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.f32, self.s.t.void);
+        let Ray { handle, tmax, origin, direction, tmin, clamp_tmin, ray: _ } = self.site_ray(inst, s, site)?;
+        let (i1, i32t, f32t) = (self.s.t.i1, self.s.t.i32, self.s.t.f32);
         let fls = self.s.m.bool(false);
         let no_t = self.s.m.f32(0);
         let gate = self.begin_guarded(guard);
         let c = self.cur;
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let (valid, tmin) = emit_ray_valid(&mut self.s, c, tmin, clamp_tmin, tmax, origin, direction);
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
         let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let mask = self.s.m.i32(site.mask);
-        let mut args = vec![rq, handle, flags, mask];
-        args.extend(origin);
-        args.push(tmin);
-        args.extend(direction);
-        args.push(tmax);
-        self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
+        emit_trace_ray_inline(&mut self.s, trace, [rq, handle, flags, mask], origin, tmin, direction, tmax);
         self.s.m.terminate(trace, Term::Br(walk));
         // Every candidate is an opaque triangle: nothing to decide between the steps.
         let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
@@ -191,20 +197,10 @@ impl<'a> Lower<'a> {
             origin: [x[1], x[2], x[3]],
             direction: [x[4], x[5], x[6]],
             tmin: x[7],
+            clamp_tmin: clamps_tmin(site.tmin),
             // (as samples keep it: origin, direction, t min, t max)
             ray: [bits[1], bits[2], bits[3], bits[4], bits[5], bits[6], bits[7], bits[0]],
         })
-    }
-
-    /// Whether the ray is valid: every input ordered, t min <= t max (in `self.cur`).
-    fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> V {
-        let c = self.cur;
-        let mut valid = self.s.m.cmp(c, pred::OLE, tmin, tmax);
-        for &v in origin.iter().chain(&direction) {
-            let ordered = self.s.m.cmp(c, pred::ORD, v, v);
-            valid = self.s.m.bin(c, Bin::And, valid, ordered);
-        }
-        valid
     }
 
     /// The root parameter slot and table dword of the structure view the scalar load at
@@ -230,12 +226,14 @@ impl<'a> Lower<'a> {
     /// lanes of the guard whose ray is valid; diagnostics builds count them.
     fn ray_trace(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let guard = self.guard(b, i)?;
-        let Ray { handle, tmax, origin, direction, tmin, ray } = self.site_ray(inst, s, site)?;
-        let (i32t, void) = (self.s.t.i32, self.s.t.void);
+        let Ray { handle, tmax, origin, direction, tmin, clamp_tmin, mut ray } = self.site_ray(inst, s, site)?;
+        let i32t = self.s.t.i32;
         let c = self.cur;
         let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let (valid, tmin) = emit_ray_valid(&mut self.s, c, tmin, clamp_tmin, tmax, origin, direction);
+        // (the samples keep the ray as traced)
+        ray[6] = self.as_int(tmin);
         let traced = match guard {
             Some(g) => self.s.m.bin(c, Bin::And, g, valid),
             None => valid,
@@ -243,12 +241,7 @@ impl<'a> Lower<'a> {
         let (trace, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(traced, trace, join));
         let mask = self.s.m.i32(site.mask);
-        let mut args = vec![rq, handle, flags, mask];
-        args.extend(origin);
-        args.push(tmin);
-        args.extend(direction);
-        args.push(tmax);
-        self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
+        emit_trace_ray_inline(&mut self.s, trace, [rq, handle, flags, mask], origin, tmin, direction, tmax);
         if sites::counted() {
             self.body_count(trace, s, 0);
         }
@@ -533,5 +526,120 @@ impl<'a> Lower<'a> {
         }
         self.s.m.terminate(store, Term::Br(join));
         self.cur = join;
+    }
+}
+
+/// Whether a site's t min may be below zero (or a negative zero), so the ray clamps it: any
+/// register's, and a constant that is not a plain zero or more.
+fn clamps_tmin(tmin: Tmin) -> bool {
+    !matches!(tmin, Tmin::Const(f) if f >= 0.0 && !f.is_sign_negative())
+}
+
+/// Whether the ray is valid, in block `c`: no NaN among t min, t max, origin and direction,
+/// and t min, clamped to zero with `clamp_tmin`, at most t max. Also the t min to trace: the
+/// clamped one, never below zero, so `0 <= TMin <= TMax` holds as D3D12 requires. The clamp is
+/// `tmin > +0 ? tmin : +0`, not a maximum: a maximum of zero and a negative zero may be a
+/// negative zero on some drivers, and a NaN must not become a valid zero.
+fn emit_ray_valid(
+    s: &mut Shader,
+    c: usize,
+    tmin: V,
+    clamp_tmin: bool,
+    tmax: V,
+    origin: [V; 3],
+    direction: [V; 3],
+) -> (V, V) {
+    let (mut valid, tmin) = if clamp_tmin {
+        let ordered = s.m.cmp(c, pred::ORD, tmin, tmin);
+        let zero = s.m.f32(0);
+        let above = s.m.cmp(c, pred::OGT, tmin, zero);
+        let clamped = s.m.select(c, above, tmin, zero);
+        let in_order = s.m.cmp(c, pred::OLE, clamped, tmax);
+        (s.m.bin(c, Bin::And, ordered, in_order), clamped)
+    } else {
+        (s.m.cmp(c, pred::OLE, tmin, tmax), tmin)
+    };
+    for &v in origin.iter().chain(&direction) {
+        let ordered = s.m.cmp(c, pred::ORD, v, v);
+        valid = s.m.bin(c, Bin::And, valid, ordered);
+    }
+    (valid, tmin)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The t min of the last `TraceRayInline` made on this thread, for tests.
+    static TRACED_TMIN: std::cell::Cell<Option<V>> = const { std::cell::Cell::new(None) };
+}
+
+/// `TraceRayInline` in `block`: query, structure, flags and mask (`head`), then the ray.
+fn emit_trace_ray_inline(s: &mut Shader, block: usize, head: [V; 4], origin: [V; 3], tmin: V, direction: [V; 3], tmax: V) {
+    let mut args = head.to_vec();
+    args.extend(origin);
+    args.push(tmin);
+    args.extend(direction);
+    args.push(tmax);
+    #[cfg(test)]
+    TRACED_TMIN.set(Some(tmin));
+    let void = s.t.void;
+    s.op(block, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::lower::translation_tests::validated;
+
+    #[test]
+    fn a_t_min_that_may_be_negative_is_clamped_and_a_plain_one_is_not() {
+        for f in [0.0f32, 0.5, 1e-30, f32::INFINITY] {
+            assert!(!clamps_tmin(Tmin::Const(f)), "{f}");
+        }
+        for f in [-0.0f32, -1.0, -1e-30, f32::NEG_INFINITY, f32::NAN, -f32::NAN] {
+            assert!(clamps_tmin(Tmin::Const(f)), "{f}");
+        }
+        assert!(clamps_tmin(Tmin::Reg { reg: 0, test: 0 }));
+    }
+
+    /// A compute program that reads t min, t max and a ray from its user data, checks it
+    /// ([`emit_ray_valid`]) and traces it where valid; the t min traced, and the t min read.
+    fn traced(clamp_tmin: bool) -> (V, V, Vec<u8>) {
+        let mut s = Shader::new(false);
+        s.threads = Some([1, 1, 1]);
+        s.user_data = 8;
+        let b = s.entry;
+        let (zero, one, f32t, i32t) = (s.m.i32(0), s.m.i32(1), s.t.f32, s.t.i32);
+        let h = s.user_data_handle();
+        let cbuf = s.t.cbuf_ret;
+        let mut f = Vec::new();
+        for row in [zero, one] {
+            let r = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, cbuf, 59, &[h, row]);
+            for k in 0..4 {
+                let x = s.m.extract(b, r, k);
+                f.push(s.m.cast(b, Cast::Bitcast, x, f32t));
+            }
+        }
+        let (valid, tmin) = emit_ray_valid(&mut s, b, f[0], clamp_tmin, f[1], [f[2], f[3], f[4]], [f[5], f[6], f[7]]);
+        let (trace, done) = (s.m.new_block(), s.m.new_block());
+        s.m.terminate(b, Term::CondBr(valid, trace, done));
+        let handle = s.rtas_handle(0);
+        let flags = s.m.i32(RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
+        let rq = s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+        TRACED_TMIN.set(None);
+        emit_trace_ray_inline(&mut s, trace, [rq, handle, flags, one], [f[2], f[3], f[4]], tmin, [f[5], f[6], f[7]], f[1]);
+        s.m.terminate(trace, Term::Br(done));
+        s.m.terminate(done, Term::Ret);
+        let at = TRACED_TMIN.take().expect("a trace");
+        (at, f[0], s.finish())
+    }
+
+    #[test]
+    fn a_ray_traces_its_t_min_clamped_only_where_it_may_be_negative() {
+        let (at, read, dxil) = traced(true);
+        assert_ne!(at, read, "the t min read is traced as it is");
+        validated(&dxil);
+        let (at, read, dxil) = traced(false);
+        assert_eq!(at, read, "a plain t min is changed");
+        validated(&dxil);
     }
 }
