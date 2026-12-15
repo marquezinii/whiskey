@@ -43,6 +43,9 @@ libdeflater = "1"
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# BCPack decoding, faster than the layer's own (MIT OR Apache-2.0); held to the same bytes by
+# the parity tests in `whiskey-formats`, so pinned: a new version is checked before it comes in.
+fast-bcpack = "=0.2.0"
 # The `whiskey` binary's global allocator (MIT; Microsoft's mimalloc, built from its C source).
 mimalloc = { version = "0.1.52", default-features = false }
 

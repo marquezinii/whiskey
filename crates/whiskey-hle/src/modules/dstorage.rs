@@ -1177,7 +1177,13 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
 
 /// The tables whiskey ships with.
 fn load_bcpack_tables() -> Result<Tables, String> {
-    Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
+    let tables = Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))?;
+    tracing::info!(
+        fast = tables.decodes_fast(),
+        version = bcpack::FAST_VERSION,
+        "dstorage: BCPack decoded by fast-bcpack first, ours where it refuses (WHISKEY_FAST_BCPACK=0: ours alone)"
+    );
+    Ok(tables)
 }
 
 /// A compressed request's source: borrowed from memory, or read from the

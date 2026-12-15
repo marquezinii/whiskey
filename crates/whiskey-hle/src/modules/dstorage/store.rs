@@ -177,6 +177,13 @@ fn identity() -> [u8; 32] {
     }
     // the A/B switch changes what the decoder writes for BC7
     hash.update(&[u8::from(whiskey_formats::bcpack::old_bc7_reading())]);
+    // So does fast-bcpack's going first: it writes what our decoder writes on
+    // the streams ours takes, but takes some ours refuses, and a stream with
+    // bytes after it ours may end differently. Its release and its switch
+    // are part of what fills the store, and turning it off is a clean A/B.
+    let fast = whiskey_formats::bcpack::fast_decoding() && !whiskey_formats::bcpack::old_bc7_reading();
+    hash.update(&[u8::from(fast)]);
+    hash.update(whiskey_formats::bcpack::FAST_VERSION.as_bytes());
     *hash.finalize().as_bytes()
 }
 

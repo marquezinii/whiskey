@@ -11,6 +11,20 @@
 //! endpoints and indices against them. The models, the index rank tables,
 //! the BC7 control codes and the dictionaries are constants of the format,
 //! kept in `bcpack-tables.bin` beside this file ([`Tables::builtin`]).
+//!
+//! A stream is decoded first by Sergey Aksenov's fast-bcpack crate (several
+//! times faster: AVX2 lanes, one record per block), and by this decoder when
+//! that one refuses it, or always with `WHISKEY_FAST_BCPACK=0` or the old BC7
+//! reading. This decoder is the reference the other is held to: on streams
+//! both take they write the same bytes (the tests below compare them on
+//! synthetic streams of every format), and where fast-bcpack refuses, the
+//! result is this decoder's, as it was before. The one way the result can
+//! change: fast-bcpack takes some streams this decoder refuses (among the
+//! synthetic ones, most of a single block and about two in five in all);
+//! given bytes after such a stream, this one may take it and write other
+//! last blocks, where fast-bcpack's are the same with them or without. Why
+//! this decoder refuses them was not looked into (later versions of it
+//! elsewhere accept a lane state that ends short, VODKA #1855).
 
 use std::cell::RefCell;
 use std::fmt;
@@ -109,6 +123,23 @@ pub struct Tables {
     bc5: Vec<Plain>,
     bc6: Vec<(Bc6Ep, Bc6Ix)>,
     bc7: Vec<(Bc7Ep, Bc7Ix)>,
+    /// The same file as fast-bcpack reads it, which [`decode`] tries first;
+    /// `None` when that decoder is not used ([`fast_decoding`], the old BC7
+    /// reading, or tables it does not take).
+    fast: Option<fast_bcpack::Tables>,
+}
+
+/// The fast-bcpack release this layer is built with: what it decodes is part
+/// of what the storage module's store holds.
+pub const FAST_VERSION: &str = fast_bcpack::VERSION;
+
+/// Whether streams go to fast-bcpack first: unless `WHISKEY_FAST_BCPACK=0`
+/// (or `off`), which keeps this file's decoder alone, as before.
+pub fn fast_decoding() -> bool {
+    !matches!(
+        std::env::var("WHISKEY_FAST_BCPACK").ok().as_deref().map(str::trim),
+        Some("0" | "off")
+    )
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -150,6 +181,21 @@ impl Tables {
     /// [`Tables::parse`], with the BC7 dictionary's indices read as before
     /// the fix when `old_bc7` is set (see [`old_bc7_reading`]).
     pub fn parse_with(bytes: &[u8], old_bc7: bool) -> Result<Tables, Error> {
+        Tables::parse_for(bytes, old_bc7, fast_decoding())
+    }
+
+    /// Whether [`decode`] tries fast-bcpack first with these tables.
+    pub fn decodes_fast(&self) -> bool {
+        self.fast.is_some()
+    }
+
+    /// [`Tables::parse_with`], also for fast-bcpack if `fast`. That decoder
+    /// reads the BC7 dictionary the new way only, so the old reading keeps to
+    /// this one; and tables it refuses leave it out rather than failing.
+    fn parse_for(bytes: &[u8], old_bc7: bool, fast: bool) -> Result<Tables, Error> {
+        let fast = (fast && !old_bc7)
+            .then(|| fast_bcpack::Tables::parse(bytes).ok())
+            .flatten();
         if bytes.len() != TABLES_SIZE {
             return Err(Error("table file has the wrong size"));
         }
@@ -278,6 +324,7 @@ impl Tables {
             bc5,
             bc6,
             bc7,
+            fast,
         })
     }
 }
@@ -298,7 +345,24 @@ thread_local! {
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
+///
+/// fast-bcpack takes it first where the tables have it; a stream it refuses
+/// (it leaves `dst` alone then) comes here, so it ends as it did before that
+/// decoder was added (see the module's notes for the streams only it takes).
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    // BC2 stays refused, as here: fast-bcpack decodes it only with tables
+    // this file does not have.
+    if let Some(fast) = &tables.fast
+        && bc != 2
+        && fast_bcpack::decode(bc, src, dst, fast).is_ok()
+    {
+        return Ok(());
+    }
+    decode_own(bc, src, dst, tables)
+}
+
+/// [`decode`] by this file's decoder alone.
+fn decode_own(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
@@ -1236,6 +1300,123 @@ fn bc6<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fast_bcpack::encode::{self, Rng};
+    use fast_bcpack::format::Mode;
+
+    /// Every format this decoder takes.
+    const MODES: [Mode; 6] = [Mode::Bc1, Mode::Bc3, Mode::Bc4, Mode::Bc5, Mode::Bc6h, Mode::Bc7];
+
+    fn both() -> Tables {
+        let tables = Tables::parse_for(BUILTIN, false, true).unwrap();
+        assert!(tables.decodes_fast(), "fast-bcpack takes the built-in tables");
+        tables
+    }
+
+    /// What became of a stream in [`agree`].
+    #[derive(Debug, PartialEq)]
+    enum Took {
+        /// This file's decoder took it, and [`decode`] wrote the same bytes.
+        Both,
+        /// Only fast-bcpack took it (this decoder refuses it).
+        FastOnly,
+        /// Both refused it, and `dst` is as this decoder leaves it.
+        Neither,
+    }
+
+    /// Decodes `src` into `len` bytes (between two guard bytes, so off the
+    /// alignment of a fresh buffer) with [`decode`] and with this file's
+    /// decoder alone. Wherever this decoder takes a stream, [`decode`] takes
+    /// it too and writes the same bytes; where it refuses one, [`decode`]
+    /// either refuses it as well, leaving the same bytes, or (fast-bcpack
+    /// took it) writes only inside `dst`.
+    fn agree(t: &Tables, bc: u8, src: &[u8], len: usize) -> Took {
+        let mut want = vec![0xa5; len + 2];
+        let mut got = want.clone();
+        let own = decode_own(bc, src, &mut want[1..=len], t);
+        let ours = decode(bc, src, &mut got[1..=len], t);
+        let what = || format!("BC{bc}, {} bytes into {len}: {ours:?}, this decoder alone {own:?}", src.len());
+        match (own.is_ok(), ours.is_ok()) {
+            (true, false) => panic!("{}", what()),
+            (false, true) => {
+                assert!(got[0] == 0xa5 && got[len + 1] == 0xa5, "{}", what());
+                return Took::FastOnly;
+            }
+            _ => {}
+        }
+        if let Some(at) = got.iter().zip(&want).position(|(a, b)| a != b) {
+            panic!("{}: byte {at} is {} and {}", what(), got[at], want[at]);
+        }
+        if own.is_ok() { Took::Both } else { Took::Neither }
+    }
+
+    #[test]
+    fn the_fast_decoder_writes_the_same_blocks_on_every_format_and_length() {
+        let t = both();
+        let fast = t.fast.as_ref().unwrap();
+        for mode in MODES {
+            let bc = mode.codec() / 4;
+            let mut both = 0;
+            for blocks in (1..=40).chain([63, 64, 65, 127, 128, 129, 254, 255, 256, 257, 511, 512, 513, 4096]) {
+                for fragment in [1, 7, 17, 64, 300, 1024] {
+                    let len = blocks * mode.block_bytes();
+                    let (mut src, _) = encode::synthetic(mode, blocks as u64 * 31 + fragment as u64, blocks, fragment, fast);
+                    // Every stream the encoder makes, fast-bcpack takes itself (not through the
+                    // fallback): the bytes compared below are its own.
+                    assert!(fast_bcpack::decode(bc, &src, &mut vec![0; len], fast).is_ok(), "BC{bc}, {blocks} blocks");
+                    let took = agree(&t, bc, &src, len);
+                    assert_ne!(took, Took::Neither, "BC{bc}, {blocks} blocks");
+                    agree(&t, bc, &src[..src.len() - 1], len);
+                    let mut plain = vec![0; len];
+                    decode(bc, &src, &mut plain, &t).unwrap();
+                    src.extend([0xff, 0, 0x10, 1, 0, 0xff, 0]);
+                    if took == Took::Both {
+                        both += 1;
+                        assert_eq!(agree(&t, bc, &src, len), Took::Both, "BC{bc}, {blocks} blocks and bytes after");
+                    } else {
+                        // This decoder refuses the stream as it is, and with bytes after it may take
+                        // those as the stream's last (its blocks then differ): [`decode`] does not,
+                        // the bytes after a stream are ignored.
+                        let mut padded = vec![0; len];
+                        decode(bc, &src, &mut padded, &t).unwrap();
+                        assert!(padded == plain, "BC{bc}, {blocks} blocks and bytes after");
+                    }
+                }
+            }
+            // So that the comparison is not empty: this decoder takes most of them (it refuses
+            // some that fast-bcpack takes, among them most streams of a single block).
+            assert!(both >= 150, "BC{bc}: this decoder took {both} of 324");
+        }
+    }
+
+    #[test]
+    fn damaged_and_random_streams_end_as_this_decoder_ends_them_or_only_fast_bcpack_takes_them() {
+        let t = both();
+        let mut rng = Rng(0x5eed_bc7a_c0de_0001);
+        for mode in MODES {
+            let bc = mode.codec() / 4;
+            let len = mode.block_bytes() * 9;
+            let (mut src, _) = encode::synthetic(mode, rng.next_u64(), 9, 17, t.fast.as_ref().unwrap());
+            for i in 0..src.len() {
+                agree(&t, bc, &src[..i], len);
+                for bit in 0..8 {
+                    src[i] ^= 1 << bit;
+                    agree(&t, bc, &src, len);
+                    src[i] ^= 1 << bit;
+                }
+            }
+            for n in 0..512 {
+                let junk: Vec<u8> = (0..n).map(|_| rng.next_u64() as u8).collect();
+                agree(&t, bc, &junk, mode.block_bytes() * (1 + n % 19));
+            }
+        }
+    }
+
+    #[test]
+    fn without_the_switch_or_with_the_old_bc7_reading_only_this_decoder_runs() {
+        assert!(!Tables::parse_for(BUILTIN, false, false).unwrap().decodes_fast());
+        assert!(!Tables::parse_for(BUILTIN, true, true).unwrap().decodes_fast());
+        assert_eq!(FAST_VERSION, "0.2.0", "a new release is checked by these tests before it comes in");
+    }
 
     /// The BC7 dictionary as the console's decoder reads it: the word after
     /// the widths is pixel 0's index (the widths again in all entries but the
