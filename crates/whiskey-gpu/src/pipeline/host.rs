@@ -278,7 +278,10 @@ impl GraphicsState {
         // Only when set, so every other state keeps its key across runs; a
         // 16-bit one gets another pipeline than the 24-bit state it looks
         // like (its bias is scaled, `host_rasterizer`).
-        let d16 = if self.dsv_was_d16 { " d16" } else { "" };
+        // Only a state whose host bias differs from the old one needs a key of its own: a 16-bit
+        // depth state with no constant bias makes the same pipeline as before, and keeps the key
+        // the shipped pipeline lists and the players' caches name it by.
+        let d16 = if self.dsv_was_d16 && self.rasterizer.DepthBias != 0 { " d16" } else { "" };
         format!(
             "{:?} {} {:?} {:?}{bounds} {inputs:?} {} {} {:?} {} {:?}{d16}",
             self.blend,
@@ -1374,5 +1377,14 @@ mod depth_bias_tests {
         feed_depth_format(&mut state, 118);
         assert!(state.describe().ends_with(" d16"));
         assert_ne!(state.describe(), d24);
+    }
+
+    #[test]
+    fn a_16_bit_depth_state_without_constant_bias_keeps_its_old_key() {
+        let mut state = GraphicsState::default();
+        feed_depth_format(&mut state, 118);
+        assert!(state.dsv_was_d16);
+        assert_eq!(state.host_rasterizer().DepthBias, 0);
+        assert!(!state.describe().ends_with(" d16"));
     }
 }
