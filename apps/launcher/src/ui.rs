@@ -304,6 +304,30 @@ pub fn title_values(id: Id) -> Option<(&'static str, &'static str, &'static [&'s
     })
 }
 
+/// A value of `settings.ini` as a number, where it is one: `off` is 0.
+fn number(value: &str) -> Option<f64> {
+    if value.eq_ignore_ascii_case("off") { Some(0.0) } else { value.trim().parse().ok() }
+}
+
+/// The value after (or, `back`, before) `now` among `values`, around. A value the launcher does
+/// not list (the menu in the game, F10, offers finer steps) goes on from where it is: to the
+/// least listed number above it, or the greatest below, never back to the first.
+pub fn next_title_value<'a>(values: &[&'a str], now: &str, back: bool) -> &'a str {
+    let n = values.len();
+    let same = |v: &&str| v.eq_ignore_ascii_case(now) || number(v).zip(number(now)).is_some_and(|(a, b)| (a - b).abs() < 1e-6);
+    if let Some(at) = values.iter().position(same) {
+        return values[if back { (at + n - 1) % n } else { (at + 1) % n }];
+    }
+    let Some(x) = number(now) else { return values[if back { n - 1 } else { 1 % n }] };
+    let numbers = values.iter().filter_map(|v| number(v).map(|k| (*v, k)));
+    let found = if back {
+        numbers.filter(|&(_, k)| k < x).max_by(|a, b| a.1.total_cmp(&b.1))
+    } else {
+        numbers.filter(|&(_, k)| k > x).min_by(|a, b| a.1.total_cmp(&b.1))
+    };
+    found.map_or(values[if back { n - 1 } else { 0 }], |(v, _)| v)
+}
+
 /// The rows of `page`, in order.
 pub fn items(a: &App, page: Page) -> Vec<Item> {
     let o = &a.options;
@@ -2075,6 +2099,22 @@ mod tests {
             assert!(values.len() > 2);
         }
         assert!(title_values(Id::Preset).is_none());
+    }
+
+    /// A sharpening the menu in the game (F10) wrote between the launcher's steps goes on to the
+    /// next step either way, not back to the layer's choice; a listed one as before.
+    #[test]
+    fn a_value_from_the_games_menu_goes_on_from_where_it_is() {
+        let (_, _, values) = title_values(Id::Sharpening).unwrap();
+        assert_eq!(next_title_value(values, "0.3", false), "0.4");
+        assert_eq!(next_title_value(values, "0.3", true), "0.2");
+        assert_eq!(next_title_value(values, "0.1", true), "off");
+        assert_eq!(next_title_value(values, "0.9", false), "1");
+        assert_eq!(next_title_value(values, "0.40", false), "0.6", "the same number written otherwise");
+        assert_eq!(next_title_value(values, "1", false), "default", "around from the last");
+        assert_eq!(next_title_value(values, "default", false), "off");
+        assert_eq!(next_title_value(values, "default", true), "1");
+        assert_eq!(next_title_value(values, "OFF", false), "0.2");
     }
 
     /// The size shown beside each upscaler mode is the one the layer renders at: its scale from

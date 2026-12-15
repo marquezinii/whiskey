@@ -1135,8 +1135,7 @@ fn act(hwnd: HWND, id: Id, part: Part) {
     if let Some((section, key, values)) = ui::title_values(id) {
         app(|a| {
             let now = a.title.iter().find(|(k, _)| *k == key).map_or("default", |(_, v)| v.as_str());
-            let at = values.iter().position(|v| *v == now).unwrap_or(0);
-            let next = values[if back { (at + values.len() - 1) % values.len() } else { (at + 1) % values.len() }];
+            let next = ui::next_title_value(values, now, back);
             let (data, title) = (a.layout.data(), a.title_id());
             match system::set_title_value(&data, title, section, key, next) {
                 Ok(()) => a.note.clear(),

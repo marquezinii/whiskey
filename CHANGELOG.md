@@ -69,6 +69,8 @@ publishes that version's section as the release's notes. The format follows
   S, 3840×2160 as a Series X; one the game saved can take its place), and that any console takes
   any size: a Series S can output 4K, a Series X 1440p. *Upscaler mode* says the size DLSS or FSR
   renders at for that output (as 1440p → 960p).
+- A sharpening the menu in the game (F10) set between the launcher's steps (as 0.3) goes on to
+  the next step when clicked, where it went back to *Automatic*.
 
 ## [0.1.0] - 2026-12-15
 
