@@ -436,6 +436,12 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// [`super::limit_exits`]: by IR block, the loops whose iteration limit its exit
+    /// branch also tests (header, and the block outside the loop it leaves to).
+    limit_exits: HashMap<usize, Vec<(usize, usize)>>,
+    /// The back edges (IR blocks) without a test of their own whose loop's limit an exit
+    /// branch tests (`limit_exits`): they only go back.
+    free_latches: HashSet<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
     rules: super::by_hash::Rules,
     /// IR blocks in which the lowering put a group barrier.
@@ -586,8 +592,11 @@ struct Span {
 /// [`super::loop_limit`] says otherwise. The console runs a loop as long as
 /// its data says; data the host has not mirrored yet (a null view reads
 /// zeros) can make that four billion iterations, which hangs the host GPU
-/// until the driver resets it. A lane that reaches the limit leaves the
-/// program as killed (a pixel discards).
+/// until the driver resets it. A lane that reaches the limit leaves the loop
+/// by its exit where the back edge has a test (or, with
+/// [`super::limit_exits`], an exit branch before a back edge without one
+/// tests the count) and goes on after it, else the program as killed (a
+/// pixel discards).
 // shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
 
@@ -2872,6 +2881,8 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            limit_exits: HashMap::new(),
+            free_latches: HashSet::new(),
             rules: super::by_hash::current(),
             meets: Vec::new(),
             every: if crate::ir::left(p).is_empty() { None } else { all_lane_blocks(x.st) },
@@ -3491,6 +3502,11 @@ impl<'a> Lower<'a> {
                 let phi = self.s.m.phi(blk, self.s.t.i32);
                 self.counters.insert(b, (phi, Vec::new()));
             }
+        }
+        // (the loop report says which loop stopped from the back edge; compute programs
+        // only, as measured)
+        if super::limit_exits() && !super::loop_report() && self.s.threads.is_some() && self.s.mesh.is_none() {
+            self.place_limit_exits(&order);
         }
         if !self.left.is_empty() {
             // the innermost region around each block is that of the branch lowered last
@@ -13908,8 +13924,13 @@ impl<'a> Lower<'a> {
         let term = match self.x.st.exits[b] {
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
-                let abort = self.abort_block();
-                Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                if self.free_latches.contains(&b) {
+                    // (an exit branch of the loop tests the count: `limit_exits`)
+                    Term::Br(self.block[t].expect("reachable"))
+                } else {
+                    let abort = self.abort_block();
+                    Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                }
             }
             LaneExit::Jump(t) => {
                 self.enter_loop(b, t, self.cur);
@@ -14001,6 +14022,23 @@ impl<'a> Lower<'a> {
                     }
                     _ => cond,
                 };
+                // The iteration limit of the loops whose back edges have no test
+                // (`limit_exits`): a lane leaves by this exit once the count (of the
+                // iterations before this one) reaches it.
+                let cond = match self.limit_exits.get(&b).cloned() {
+                    Some(loops) => loops.into_iter().fold(cond, |cond, (h, out)| {
+                        let count = self.counters[&h].0;
+                        let limit = self.limit_value();
+                        if out == taken {
+                            let over = self.s.m.cmp(self.cur, pred::IUGE, count, limit);
+                            self.s.m.bin(self.cur, Bin::Or, cond, over)
+                        } else {
+                            let ok = self.s.m.cmp(self.cur, pred::IULT, count, limit);
+                            self.s.m.bin(self.cur, Bin::And, cond, ok)
+                        }
+                    }),
+                    None => cond,
+                };
                 // A back edge is taken only below the iteration limit.
                 let back =
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
@@ -14068,24 +14106,7 @@ impl<'a> Lower<'a> {
         let (phi, _) = self.counters[&to];
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
-        // Per stage unless the switch names one: a loop that never meets its
-        // exit (a count read from a buffer the host has not got yet, say)
-        // runs to the limit in every lane. A million iterations a pixel
-        // hung the GPU for seconds a draw until Windows reset it
-        // (PS_Textured_Eight).
-        // shortcut: a pixel loop past 128 iterations, a vertex or mesh loop
-        // past 256 or a compute loop past 4,096 is cut short. (They were
-        // 1,024, 4,096 and 65,536: the opening cutscene then lost the card
-        // 14-25 frames in, in a minimap or shadow mesh draw; with every
-        // loop cut at 64 it ran 90 frames. Raise them again once shaders
-        // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
-        };
-        let limit = self.s.m.i32(limit);
+        let limit = self.limit_value();
         let over = self.s.m.cmp(c, p, next, limit);
         if super::loop_report() {
             // The loop report: the lanes the limit stops here say which
@@ -14103,6 +14124,99 @@ impl<'a> Lower<'a> {
             .1
             .push((next, self.cur));
         over
+    }
+
+    /// The iteration limit of this program's loops.
+    fn limit_value(&mut self) -> V {
+        // Per stage unless the switch names one: a loop that never meets its
+        // exit (a count read from a buffer the host has not got yet, say)
+        // runs to the limit in every lane. A million iterations a pixel
+        // hung the GPU for seconds a draw until Windows reset it
+        // (PS_Textured_Eight).
+        // shortcut: a pixel loop past 128 iterations, a vertex or mesh loop
+        // past 256 or a compute loop past 4,096 is cut short. (They were
+        // 1,024, 4,096 and 65,536: the opening cutscene then lost the card
+        // 14-25 frames in, in a minimap or shadow mesh draw; with every
+        // loop cut at 64 it ran 90 frames. Raise them again once shaders
+        // stop reading data that is not there yet.)
+        let limit = match super::loop_limit() {
+            LOOP_LIMIT if self.s.pixel => 1 << 7,
+            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
+            LOOP_LIMIT => 1 << 12,
+            named => named,
+        };
+        self.s.m.i32(limit)
+    }
+
+    /// [`super::limit_exits`]: each counted loop with a back edge that has no test of its
+    /// own (a jump back) gets as its limit's test an exit branch it has that comes before
+    /// every such back edge (dominates them), the one nearest its header: forward on both
+    /// sides, one of them outside the loop. Then the lanes the limit stops leave the loop
+    /// there, and no way out of the program leaves the loops around it. A loop without such
+    /// a branch keeps the way out ([`Self::abort_block`]).
+    fn place_limit_exits(&mut self, order: &[usize]) {
+        let p = self.x.p;
+        let st = self.x.st;
+        let idom = crate::ir::idoms(&p.blocks, order, &self.rpo);
+        let dominates = |a: usize, mut b: usize| loop {
+            if a == b {
+                return true;
+            }
+            let d = idom[b];
+            if d == b || d == usize::MAX {
+                return false;
+            }
+            b = d;
+        };
+        let mut headers: Vec<usize> = self.counters.keys().copied().collect();
+        headers.sort_unstable_by_key(|&h| self.rpo[h]);
+        for h in headers {
+            let latches: Vec<usize> = p.blocks[h]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&q| self.block[q].is_some() && self.rpo[h] <= self.rpo[q])
+                .collect();
+            let jumps: Vec<usize> = latches
+                .iter()
+                .copied()
+                .filter(|&q| st.exits[q] == LaneExit::Jump(h))
+                .collect();
+            if jumps.is_empty() || !jumps.iter().all(|&q| dominates(h, q)) {
+                continue;
+            }
+            // The loop: the blocks that reach a back edge without passing the header.
+            let mut inside = vec![false; p.blocks.len()];
+            inside[h] = true;
+            let mut work = latches;
+            while let Some(b) = work.pop() {
+                if !inside[b] {
+                    inside[b] = true;
+                    work.extend(p.blocks[b].preds.iter().copied().filter(|&q| self.block[q].is_some()));
+                }
+            }
+            let exit = order
+                .iter()
+                .copied()
+                .filter(|&x| inside[x] && !st.wide.contains(&x))
+                .filter(|&x| jumps.iter().all(|&q| dominates(x, q)))
+                .find_map(|x| match st.exits[x] {
+                    LaneExit::Branch { taken, not_taken, .. }
+                        if self.rpo[x] < self.rpo[taken] && self.rpo[x] < self.rpo[not_taken] =>
+                    {
+                        match (inside[taken], inside[not_taken]) {
+                            (true, false) => Some((x, not_taken)),
+                            (false, true) => Some((x, taken)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                });
+            if let Some((x, out)) = exit {
+                self.limit_exits.entry(x).or_default().push((h, out));
+                self.free_latches.extend(jumps);
+            }
+        }
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.

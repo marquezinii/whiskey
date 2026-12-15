@@ -90,6 +90,7 @@ pub fn sources() -> &'static [&'static str] {
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
     "WHISKEY_FAST_MATH",
+    "WHISKEY_LIMIT_EXITS",
     "WHISKEY_LOOP_REPORT",
     "WHISKEY_MESH_EDGE_FLAGS",
     "WHISKEY_SHADER_LOOP_LIMIT",

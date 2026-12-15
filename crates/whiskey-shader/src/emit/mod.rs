@@ -205,6 +205,24 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
     parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
 }
 
+/// Limit exits, on unless `WHISKEY_LIMIT_EXITS=0` (in [`crate::SWITCHES`]): in
+/// a compute program, a counted loop whose back edge goes back without a test
+/// of its own leaves at the iteration limit ([`loop_limit`]) by an exit branch
+/// it already has, one before every such back edge, and goes on after the
+/// loop, as a lane does from a loop whose back edge has a test. Without it (or
+/// where the loop has no such exit) the back edge gets a way out to the end of
+/// the program: a way out of every loop around it too, which the AMD compiler
+/// of the PC driver joins at the end of each of them with all the values they
+/// carry (in the heaviest compute programs, scratch memory and the most
+/// registers a lane may have, where without those ways out there is no
+/// scratch). (Flags that kept a lane the limit stopped out of the loops after
+/// it cost twice the scratch reloads, so a lane in nested loops can come to the
+/// limit again in each, as from loops whose back edge has the test.)
+pub fn limit_exits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WHISKEY_LIMIT_EXITS").map_or(true, |v| v.trim() != "0"))
+}
+
 /// `WHISKEY_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
 /// unreadable or 0.
 fn parse_loop_limit(value: Option<&str>) -> u32 {
