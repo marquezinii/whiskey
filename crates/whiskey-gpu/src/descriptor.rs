@@ -1124,12 +1124,20 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
+/// Spins in [`read_record`] before it sleeps 1 ms between reads. An
+/// ordinary write to another slot of the stripe ends well within them (32
+/// were too few: recording threads slept on such writes, 50-100 ms spikes
+/// of frame time in larp's measurements); past them the writer is taken to
+/// be preempted.
+const READ_SPINS: u32 = 2048;
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
+    let mut spins_left = READ_SPINS;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
@@ -1150,7 +1158,16 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         {
             again = true;
         }
-        std::hint::spin_loop();
+        // A writer preempted mid-record needs a free processor to finish,
+        // and readers of a higher priority (`WHISKEY_RECORD_PRIORITY`)
+        // spinning on every one could keep it from getting one: past the
+        // spins, they sleep between reads.
+        if spins_left > 0 {
+            spins_left -= 1;
+            std::hint::spin_loop();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 }
 
