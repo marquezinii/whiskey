@@ -412,7 +412,7 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
                 Id::Preset,
                 tr("Preset", "Predefinição"),
                 format!("{} {}", tr("For this PC:", "Para este PC:"), a.preset.name()),
-                Preset::of(o).map_or_else(|| tr("Custom", "Personalizado").to_owned(), |p| p.name().to_owned()),
+                Preset::of(o, &a.title).map_or_else(|| tr("Custom", "Personalizado").to_owned(), |p| p.name().to_owned()),
             ));
             all.push(cycle(
                 Id::Console,
@@ -1092,7 +1092,8 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
 /// Whether the row `id` writes the game's own settings file (`settings.ini`), which the F10 menu
 /// writes while the game runs.
 pub fn writes_title_settings(id: Id) -> bool {
-    id == Id::FrameRate || title_values(id).is_some()
+    // A preset sets the game's frame rate, textures, shadows, mirrors and render size.
+    id == Id::FrameRate || id == Id::Preset || title_values(id).is_some()
 }
 
 /// What the driver row says.
@@ -1289,7 +1290,7 @@ fn chips(a: &App) -> [(&'static str, String); 4] {
         (tr("Resolution", "Resolução"), o.resolution.clone().unwrap_or_else(|| tr("Game's own", "A do jogo").to_owned())),
         (tr("Frame-rate cap", "Limite de quadros"), format!("{} fps", o.frame_rate)),
         (tr("Display", "Exibição"), if o.fullscreen { tr("Full screen", "Tela cheia") } else { tr("Window", "Janela") }.to_owned()),
-        (tr("Preset", "Predefinição"), Preset::of(o).map_or_else(|| tr("Custom", "Personalizado").to_owned(), |p| p.name().to_owned())),
+        (tr("Preset", "Predefinição"), Preset::of(o, &a.title).map_or_else(|| tr("Custom", "Personalizado").to_owned(), |p| p.name().to_owned())),
     ]
 }
 
@@ -2377,6 +2378,16 @@ mod tests {
         assert_eq!(output_of(&s4k), (3840, 2160));
         let x1440 = crate::options::Options { resolution: Some("2560x1440".to_owned()), ..Default::default() };
         assert_eq!(output_of(&x1440), (2560, 1440));
+    }
+
+    /// The rows that write the game's settings file, F10's while the game runs: a preset writes
+    /// its frame rate, textures and render size there too.
+    #[test]
+    fn a_preset_writes_the_games_settings_as_its_rows_do() {
+        for id in [Id::Preset, Id::FrameRate, Id::UpscalerMode, Id::Upscaler] {
+            assert!(writes_title_settings(id), "{id:?}");
+        }
+        assert!(!writes_title_settings(Id::Console));
     }
 
     /// The eased movements start still and arrive, and nothing is left moving once they have.

@@ -117,6 +117,13 @@ publishes that version's section as the release's notes. The format follows
 
 ### The launcher
 
+- A preset more, **Like the Series S**, for a card of more than 9 GB with 16 GB of RAM: a Series
+  S at 1920x1080 and 30 fps, drawn as that console draws it (its own textures, shadows and
+  mirrors, rendered at two thirds of the output each way). Such a PC got Balanced before, which
+  lowers all three for an 8 GB card. It is the first start's choice for that PC alone; a
+  preset already set stays. Expected to fit from the console's own memory, not run in the game.
+- The preset row is greyed out while the game runs, as the rows that write the game's settings
+  are: F10 owns them then.
 - A look of its own. The pages are tabs along the top; the home page holds the whiskey, with
   PLAY and the four quick options (now named) in it and this PC's state above; every other page
   has an index of its sections that the rows glide to. Titles and values are set in Bahnschrift,

@@ -96,14 +96,22 @@ pub enum Preset {
     /// Under 8 GB of video memory or 16 GB of RAM: BALANCED at a smaller picture, the upscaler
     /// at its fastest and the cheaper arithmetic in the shaders.
     Light,
-    /// 8 GB of video memory or 16 GB of RAM: the game sees a Series S, at 1920x1080 and 30 frames
-    /// a second, with [`BALANCED_SETTINGS`].
+    /// 8 GB of video memory (or a card not read) with 16 GB of RAM or more: the game sees a Series
+    /// S, at 1920x1080 and 30 frames a second, with [`BALANCED_SETTINGS`].
     Balanced,
+    /// More than 8 GB of video memory with 16 GB of RAM: the game sees a Series S at its own
+    /// output, 1920x1080, and draws it as that console does ([`SERIES_S_SETTINGS`]). The RAM keeps
+    /// it a Series S: a Series X gives the game 13.5 GB of memory where a Series S gives it 7.6,
+    /// the same Balanced gives it on a PC of 16 GB. The textures, shadows and mirrors Balanced
+    /// lowers for an 8 GB card are expected to fit a larger one at the console's own: the game's
+    /// memory is the console's whatever they are set to, and a Series S holds them in 8 GB with
+    /// its program. Not measured in the game.
+    SeriesS,
     /// More of both: the game sees a Series X, with its own size and settings.
     Quality,
 }
 
-pub const PRESETS: [Preset; 3] = [Preset::Light, Preset::Balanced, Preset::Quality];
+pub const PRESETS: [Preset; 4] = [Preset::Light, Preset::Balanced, Preset::SeriesS, Preset::Quality];
 
 /// The game's settings BALANCED starts with, in the layer's settings file for the title: what held
 /// 30 frames a second with no texture faults on an RTX 4060 8 GB with 15 GB of RAM (2026-12-05,
@@ -132,6 +140,16 @@ frame_rate = 60
 upscaler_mode = quality
 ";
 
+/// The game's settings SERIES S starts with: the console's render size, two thirds of the output's
+/// each way (as for QUALITY), and the console's own textures, shadows and mirrors.
+const SERIES_S_SETTINGS: &str = "\
+; Written by the launcher for a PC with more than 8 GB of video memory and 16 GB of RAM. The menu
+; in the game (F10) changes any of it and adds the other options here.
+[picture]
+frame_rate = 30
+upscaler_mode = quality
+";
+
 /// The game's settings a preset holds, as section, key and value: `default` is the game's own.
 /// The frame rate is the one [`Preset::apply`] sets, which the game's settings hold (the menu in
 /// the game, F10, changes it there).
@@ -149,6 +167,13 @@ const LIGHT_KEYS: [(&str, &str, &str); 5] = [
     ("untested", "texture_quality", "low"),
     ("picture", "upscaler_mode", "performance"),
 ];
+const SERIES_S_KEYS: [(&str, &str, &str); 5] = [
+    ("picture", "frame_rate", "30"),
+    ("untested", "directional_shadow_quality", "default"),
+    ("untested", "mirror_quality", "default"),
+    ("untested", "texture_quality", "default"),
+    ("picture", "upscaler_mode", "quality"),
+];
 const QUALITY_KEYS: [(&str, &str, &str); 5] = [
     ("picture", "frame_rate", "60"),
     ("untested", "directional_shadow_quality", "default"),
@@ -160,11 +185,14 @@ const QUALITY_KEYS: [(&str, &str, &str); 5] = [
 impl Preset {
     /// QUALITY with more than 8 GB of video memory and more than 16 GB of RAM: a card sold as 8 GB
     /// shows about 8,000 MB of its own, a PC sold with 16 GB about 15,500 MB. LIGHT under either.
+    /// SERIES S with more than 8 GB of video memory and 16 GB of RAM.
     pub fn for_pc(vram_mb: u64, ram_mb: u64) -> Preset {
         if vram_mb > 9 * 1024 && ram_mb > 20 * 1024 {
             Preset::Quality
         } else if (vram_mb > 0 && vram_mb < 7 * 1024) || (ram_mb > 0 && ram_mb < 15 * 1024) {
             Preset::Light
+        } else if vram_mb > 9 * 1024 {
+            Preset::SeriesS
         } else {
             Preset::Balanced
         }
@@ -174,6 +202,7 @@ impl Preset {
         match self {
             Preset::Light => crate::lang::tr("Light", "Leve"),
             Preset::Balanced => crate::lang::tr("Balanced", "Equilibrado"),
+            Preset::SeriesS => crate::lang::tr("Like the Series S", "Como o Series S"),
             Preset::Quality => crate::lang::tr("Quality", "Qualidade"),
         }
     }
@@ -188,6 +217,14 @@ impl Preset {
                 o.fast_math = 1;
             }
             Preset::Balanced => {
+                o.series_s = true;
+                o.frame_rate = 30;
+                o.resolution = Some("1920x1080".to_owned());
+                o.fast_math = 0;
+            }
+            // The size is set, as Balanced's: left to the game, it would keep a 4K a Series X run
+            // saved. The two are told apart by the game's settings ([`Preset::of`]).
+            Preset::SeriesS => {
                 o.series_s = true;
                 o.frame_rate = 30;
                 o.resolution = Some("1920x1080".to_owned());
@@ -211,21 +248,36 @@ impl Preset {
     }
 
     /// The preset `o` is set as, if it is one's as it stands: as chosen, or as a first start set
-    /// it ([`Preset::suggest`]).
-    pub fn of(o: &Options) -> Option<Preset> {
-        PRESETS.into_iter().find(|p| {
+    /// it ([`Preset::suggest`]). Balanced and Series S set the same options and differ in the
+    /// game's settings: of those that fit, the one whose game's settings `title` (key and value,
+    /// as [`title_value`] reads them) holds most of, the first where none or both.
+    pub fn of(o: &Options, title: &[(&str, String)]) -> Option<Preset> {
+        let fits = |p: &Preset| {
             let mut chosen = o.clone();
             p.apply(&mut chosen);
             let mut suggested = o.clone();
             p.suggest(&mut suggested);
             chosen == *o || suggested == *o
+        };
+        let held = |p: Preset| {
+            p.title_keys().iter().filter(|(_, key, value)| title.iter().any(|(k, now)| k == key && now == value)).count()
+        };
+        PRESETS.into_iter().filter(fits).fold(None, |best, p| match best {
+            Some(b) if held(b) >= held(p) => Some(b),
+            _ => Some(p),
         })
+    }
+
+    /// The keys of the game's settings the presets set, but the frame rate (the options hold it).
+    pub fn title_keys_read() -> impl Iterator<Item = &'static str> {
+        QUALITY_KEYS.iter().map(|(_, key, _)| *key).filter(|key| *key != "frame_rate")
     }
 
     /// The layer's settings file for the title to start with, where it has none.
     pub fn title_settings(self) -> Option<&'static str> {
         match self {
             Preset::Light | Preset::Balanced => Some(BALANCED_SETTINGS),
+            Preset::SeriesS => Some(SERIES_S_SETTINGS),
             Preset::Quality => Some(QUALITY_SETTINGS),
         }
     }
@@ -236,6 +288,7 @@ impl Preset {
         match self {
             Preset::Light => &LIGHT_KEYS,
             Preset::Balanced => &BALANCED_KEYS,
+            Preset::SeriesS => &SERIES_S_KEYS,
             Preset::Quality => &QUALITY_KEYS,
         }
     }
@@ -522,12 +575,13 @@ mod tests {
         assert!(carried_over(&thirty, "[picture]\nframe_rate = 40\n").is_empty(), "F10's 40 kept");
     }
 
-    /// QUALITY needs more of both; a card sold as 8 GB or a PC sold with 16 GB gets BALANCED, less
-    /// than either LIGHT.
+    /// QUALITY needs more of both; a card sold as 8 GB gets BALANCED, a larger one with a PC sold
+    /// with 16 GB SERIES S, less than either LIGHT.
     #[test]
     fn the_pc_picks_the_preset() {
         assert_eq!(Preset::for_pc(8_000, 15_500), Preset::Balanced);
-        assert_eq!(Preset::for_pc(12_000, 15_500), Preset::Balanced);
+        assert_eq!(Preset::for_pc(12_000, 15_500), Preset::SeriesS);
+        assert_eq!(Preset::for_pc(16_000, 15_500), Preset::SeriesS);
         assert_eq!(Preset::for_pc(8_000, 32_000), Preset::Balanced);
         assert_eq!(Preset::for_pc(12_000, 32_000), Preset::Quality);
         assert_eq!(Preset::for_pc(6_000, 32_000), Preset::Light);
@@ -541,17 +595,35 @@ mod tests {
         Preset::Balanced.apply(&mut o);
         assert!(o.series_s);
         assert_eq!((o.frame_rate, o.resolution.as_deref()), (30, Some("1920x1080")));
-        assert_eq!(Preset::of(&o), Some(Preset::Balanced));
+        assert_eq!(Preset::of(&o, &[]), Some(Preset::Balanced));
         Preset::Quality.apply(&mut o);
         assert!(!o.series_s);
         assert_eq!((o.frame_rate, o.resolution.clone()), (60, None));
-        assert_eq!(Preset::of(&o), Some(Preset::Quality));
+        assert_eq!(Preset::of(&o, &[]), Some(Preset::Quality));
         o.frame_rate = 40;
-        assert_eq!(Preset::of(&o), None, "changed by hand: no preset's");
+        assert_eq!(Preset::of(&o, &[]), None, "changed by hand: no preset's");
         Preset::Light.apply(&mut o);
         assert_eq!((o.resolution.as_deref(), o.fast_math), (Some("1664x936"), 1));
         assert!(Preset::Balanced.title_settings().unwrap().contains("\ntexture_quality = low\n"));
         assert!(Preset::Quality.title_settings().unwrap().contains("\n[picture]\nframe_rate = 60\nupscaler_mode = quality\n"));
+        // Series S: the console's size, set (a 4K a Series X run saved is not kept), and its own
+        // textures; told from Balanced, whose options are the same, by the game's settings.
+        Preset::SeriesS.apply(&mut o);
+        assert!(o.series_s);
+        assert_eq!((o.frame_rate, o.resolution.as_deref(), o.fast_math), (30, Some("1920x1080"), 0));
+        assert!(!Preset::SeriesS.title_settings().unwrap().contains("low"));
+        assert!(Preset::SeriesS.title_keys().iter().all(|(_, k, v)| !k.ends_with("_quality") || *v == "default"));
+        let read = |p: Preset| -> Vec<(&str, String)> {
+            let file = p.title_settings().unwrap();
+            Preset::title_keys_read().map(|k| (k, setting_in(file, k).unwrap_or_else(|| "default".to_owned()))).collect()
+        };
+        assert_eq!(Preset::of(&o, &read(Preset::SeriesS)), Some(Preset::SeriesS), "as a first start sets it");
+        assert_eq!(Preset::of(&o, &read(Preset::Balanced)), Some(Preset::Balanced));
+        assert_eq!(Preset::of(&o, &[]), Some(Preset::Balanced), "the game's settings not read: the first");
+        for p in [Preset::Balanced, Preset::SeriesS] {
+            let chosen: Vec<_> = p.title_keys().iter().filter(|(_, k, _)| *k != "frame_rate").map(|(_, k, v)| (*k, v.to_string())).collect();
+            assert_eq!(Preset::of(&o, &chosen), Some(p), "{p:?} chosen by hand");
+        }
         // The rate a preset sets is the one the game's settings get, where F10 changes it.
         for p in PRESETS {
             let mut o = Options::default();
@@ -571,17 +643,17 @@ mod tests {
         Preset::Light.suggest(&mut first);
         assert!(first.series_s);
         assert_eq!((first.frame_rate, first.resolution.as_deref(), first.fast_math), (30, Some("1664x936"), 0));
-        assert_eq!(Preset::of(&first), Some(Preset::Light), "still shown as Light");
+        assert_eq!(Preset::of(&first, &[]), Some(Preset::Light), "still shown as Light");
         let mut chosen = Options::default();
         Preset::Light.apply(&mut chosen);
         assert_eq!(chosen.fast_math, 1, "chosen by hand, as before");
-        assert_eq!(Preset::of(&chosen), Some(Preset::Light));
+        assert_eq!(Preset::of(&chosen, &[]), Some(Preset::Light));
         let max = Options { fast_math: 2, ..chosen };
-        assert_eq!(Preset::of(&max), None, "fast math beyond Light's is no preset's");
+        assert_eq!(Preset::of(&max, &[]), None, "fast math beyond Light's is no preset's");
         let mut balanced = Options::default();
         Preset::Balanced.suggest(&mut balanced);
         balanced.fast_math = 1;
-        assert_eq!(Preset::of(&balanced), None, "fast math turned on by hand over Balanced");
+        assert_eq!(Preset::of(&balanced, &[]), None, "fast math turned on by hand over Balanced");
     }
 
     #[test]

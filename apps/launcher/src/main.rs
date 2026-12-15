@@ -312,6 +312,12 @@ impl App {
             .filter_map(ui::title_values)
             .map(|(_, key, _)| (key, system::title_value(&data, id, key)))
             .collect();
+        // And those the presets set, which tell Balanced from Series S (`Preset::of`).
+        for key in Preset::title_keys_read() {
+            if !self.title.iter().any(|(k, _)| *k == key) {
+                self.title.push((key, system::title_value(&data, id, key)));
+            }
+        }
         // The cap is the game's setting, which the menu in the game (F10) changes too: the last
         // change either way is the one shown, and the one `options.ini` keeps at its next save.
         let file = system::title_value(&data, id, "frame_rate");
@@ -1186,7 +1192,7 @@ fn act(hwnd: HWND, id: Id, part: Part) {
     }
     match id {
         Id::Preset => app(|a| {
-            let now = Preset::of(&a.options);
+            let now = Preset::of(&a.options, &a.title);
             let next = match now {
                 Some(p) => around(&PRESETS, &p, back),
                 None => a.preset,
