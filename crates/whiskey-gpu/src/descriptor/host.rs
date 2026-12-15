@@ -2908,30 +2908,7 @@ fn buffer_uav(
 pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize, unordered: bool) -> bool {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
-    let mips = u32::from(d.MipLevels).max(1);
-    let depth = u32::from(d.DepthOrArraySize).max(1);
-    let within = |first: u32, count: u32, of: u32| first < of && (count == u32::MAX || (count > 0 && count <= of - first));
-    let dimension = words[1];
-    let ok = if unordered {
-        let mip = words[at];
-        match dimension {
-            // Texture1D, Texture2D.
-            2 | 4 => mip < mips,
-            // Their arrays.
-            3 | 5 => mip < mips && within(words[at + 1], words[at + 2], depth),
-            // Texture3D: slices of the mip.
-            8 => mip < mips && within(words[at + 1], words[at + 2], (depth >> mip.min(31)).max(1)),
-            _ => true,
-        }
-    } else {
-        match dimension {
-            // Texture1D, Texture2D, Texture3D, a cube.
-            2 | 4 | 8 | 9 => within(words[at], words[at + 1], mips),
-            // Texture1D and Texture2D arrays.
-            3 | 5 => within(words[at], words[at + 1], mips) && within(words[at + 2], words[at + 3], depth),
-            _ => true,
-        }
-    };
+    let ok = view_in_bounds(words, at, unordered, u32::from(d.MipLevels), u32::from(d.DepthOrArraySize));
     if !ok {
         static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
@@ -2948,6 +2925,43 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
         }
     }
     ok
+}
+
+/// [`in_texture`] for a texture of `mips` mips and `depth` slices (array
+/// layers, or the depth of a 3D texture).
+fn view_in_bounds(words: &[u32; 10], at: usize, unordered: bool, mips: u32, depth: u32) -> bool {
+    let mips = mips.max(1);
+    let depth = depth.max(1);
+    let within = |first: u32, count: u32, of: u32| first < of && (count == u32::MAX || (count > 0 && count <= of - first));
+    let dimension = words[1];
+    if unordered {
+        let mip = words[at];
+        match dimension {
+            // Texture1D, Texture2D.
+            2 | 4 => mip < mips,
+            // Their arrays.
+            3 | 5 => mip < mips && within(words[at + 1], words[at + 2], depth),
+            // Texture3D: slices of the mip.
+            8 => mip < mips && within(words[at + 1], words[at + 2], (depth >> mip.min(31)).max(1)),
+            _ => true,
+        }
+    } else {
+        match dimension {
+            // Texture1D, Texture2D, Texture3D.
+            2 | 4 | 8 => within(words[at], words[at + 1], mips),
+            // A cube: its six faces too.
+            9 => within(words[at], words[at + 1], mips) && depth >= 6,
+            // Texture1D and Texture2D arrays.
+            3 | 5 => within(words[at], words[at + 1], mips) && within(words[at + 2], words[at + 3], depth),
+            // A cube array (`D3D12_TEXCUBE_ARRAY_SRV`: MostDetailedMip,
+            // MipLevels, First2DArrayFace, NumCubes): six faces a cube.
+            10 => {
+                within(words[at], words[at + 1], mips)
+                    && words[at + 3].checked_mul(6).is_some_and(|faces| within(words[at + 2], faces, depth))
+            }
+            _ => true,
+        }
+    }
 }
 
 /// A view's description as dwords.
@@ -3816,5 +3830,52 @@ mod tests {
                 assert!(bits.take().is_empty());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod view_bounds_tests {
+    use super::view_in_bounds;
+
+    /// A shader view's dwords: its dimension and its union from dword 4.
+    fn srv(dimension: u32, union: [u32; 4]) -> [u32; 10] {
+        let mut words = [0u32; 10];
+        words[1] = dimension;
+        words[4..8].copy_from_slice(&union);
+        words
+    }
+
+    #[test]
+    fn a_cube_view_needs_six_faces() {
+        let cube = srv(9, [0, u32::MAX, 0, 0]);
+        assert!(view_in_bounds(&cube, 4, false, 1, 6));
+        assert!(!view_in_bounds(&cube, 4, false, 1, 5));
+        assert!(!view_in_bounds(&srv(9, [1, 1, 0, 0]), 4, false, 1, 6), "mip past the last");
+    }
+
+    #[test]
+    fn a_cube_array_view_needs_six_faces_a_cube() {
+        // From face 0, two cubes: twelve faces.
+        let two = srv(10, [0, 1, 0, 2]);
+        assert!(view_in_bounds(&two, 4, false, 1, 12));
+        assert!(!view_in_bounds(&two, 4, false, 1, 11));
+        // From face 6, one cube: faces 6 to 11.
+        let later = srv(10, [0, 1, 6, 1]);
+        assert!(view_in_bounds(&later, 4, false, 1, 12));
+        assert!(!view_in_bounds(&later, 4, false, 1, 11));
+        assert!(!view_in_bounds(&srv(10, [0, 1, 12, 1]), 4, false, 1, 12), "first face past the last");
+        assert!(!view_in_bounds(&srv(10, [0, 1, 0, 0]), 4, false, 1, 12), "no cubes");
+        assert!(!view_in_bounds(&srv(10, [0, 1, 0, u32::MAX]), 4, false, 1, 12), "face count overflows");
+        assert!(!view_in_bounds(&srv(10, [2, 1, 0, 1]), 4, false, 2, 6), "mip past the last");
+    }
+
+    #[test]
+    fn other_views_are_bounded_as_before() {
+        // A 2D view of every mip, of a mip past the last.
+        assert!(view_in_bounds(&srv(4, [0, u32::MAX, 0, 0]), 4, false, 3, 1));
+        assert!(!view_in_bounds(&srv(4, [3, 1, 0, 0]), 4, false, 3, 1));
+        // A 2D array view of slices 2 and 3 of 4, and of 5.
+        assert!(view_in_bounds(&srv(5, [0, 1, 2, 2]), 4, false, 1, 4));
+        assert!(!view_in_bounds(&srv(5, [0, 1, 2, 3]), 4, false, 1, 4));
     }
 }
