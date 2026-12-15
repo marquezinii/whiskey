@@ -399,7 +399,41 @@ impl Drop for Heap {
             crate::draw::forget_heap(host);
             crate::memory::forget_heap(host);
         }
+        // The host heap goes once the submissions running now have finished
+        // (`crate::host::retire`): one may still have it bound, and the
+        // resources its slots hold (`HostHeap`'s `kept`) are what keeps
+        // those slots' views from reading freed memory. The lists keep the
+        // descriptor heap itself, not what its slots show.
+        if heap_retired()
+            && let Some(Some(host)) = self.host.take()
+        {
+            crate::host::retire(host);
+        }
     }
+}
+
+/// [`heap_retired_by`] for this run's `WHISKEY_HEAP_RETIRE`, read once.
+fn heap_retired() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| heap_retired_by(std::env::var("WHISKEY_HEAP_RETIRE").ok().as_deref()))
+}
+
+/// Whether a heap the title lets go keeps its host heap until the
+/// submissions running then have finished: yes, unless
+/// `WHISKEY_HEAP_RETIRE` is `0` or `off`, which lets it go with the heap,
+/// as before.
+fn heap_retired_by(asked: Option<&str>) -> bool {
+    !matches!(asked.map(str::trim), Some("0" | "off"))
+}
+
+#[cfg(test)]
+#[test]
+fn a_heap_let_go_waits_for_the_card_unless_asked_not_to() {
+    assert!(heap_retired_by(None));
+    assert!(heap_retired_by(Some("1")));
+    assert!(heap_retired_by(Some("")));
+    assert!(!heap_retired_by(Some("0")));
+    assert!(!heap_retired_by(Some(" off ")));
 }
 
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
