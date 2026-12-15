@@ -283,7 +283,116 @@ fn log2(v: usize) -> u32 {
 /// `n` coefficients to the middle `n` samples of the 2n-sample window,
 /// negated and scaled by `scale`. Computed as a DCT-IV through an
 /// n/2-point complex FFT.
+///
+/// The three sizes the codec has take their sines, cosines and butterfly
+/// factors from tables made once: every value in them is the one the direct
+/// form computes, in the same order, so the samples are bit for bit the
+/// same, and a pass of the decoder after a stall spends its time on the
+/// samples instead of on a thousand `sin_cos` calls a subframe.
 fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
+    static PLANS: OnceLock<[Plan; BLOCK_SIZES]> = OnceLock::new();
+    let n = input.len();
+    let index = match n {
+        128 => 0,
+        256 => 1,
+        512 => 2,
+        _ => return imdct_half_direct(input, out, scale),
+    };
+    let plan = &PLANS.get_or_init(|| [Plan::new(128), Plan::new(256), Plan::new(512)])[index];
+    let m = n / 2;
+    let mut re = [0f64; 256];
+    let mut im = [0f64; 256];
+    let (re, im) = (&mut re[..m], &mut im[..m]);
+    for k in 0..m {
+        let (a, b) = (input[2 * k] as f64, input[n - 1 - 2 * k] as f64);
+        let (s, c) = plan.pre[k];
+        (re[k], im[k]) = (a * c - b * s, a * s + b * c);
+    }
+    plan.fft(re, im);
+    for k in 0..m {
+        let (s, c) = plan.post[k];
+        let (wr, wi) = (re[k] * c - im[k] * s, re[k] * s + im[k] * c);
+        out[n - 1 - 2 * k] = (wr as f32) * scale;
+        out[2 * k] = -(wi as f32) * scale;
+    }
+}
+
+/// What `imdct_half` needs for one size, as the direct form computes it.
+struct Plan {
+    /// `(sin, cos)` before and after the FFT, by k.
+    pre: Vec<(f64, f64)>,
+    post: Vec<(f64, f64)>,
+    /// The bit-reversal's swaps, in the order the walk makes them.
+    swaps: Vec<(u16, u16)>,
+    /// The `(cos, sin)` of each butterfly of a stage, by k: the product the
+    /// direct form builds by repeated multiplication from 1 and 0.
+    stages: Vec<Vec<(f64, f64)>>,
+}
+
+impl Plan {
+    fn new(n: usize) -> Plan {
+        let m = n / 2;
+        let pre = (0..m)
+            .map(|k| (-std::f64::consts::PI * k as f64 / n as f64).sin_cos())
+            .collect();
+        let post = (0..m)
+            .map(|k| (-std::f64::consts::PI * (4 * k + 1) as f64 / (4 * n) as f64).sin_cos())
+            .collect();
+        let mut swaps = Vec::new();
+        let mut j = 0;
+        for i in 1..m {
+            let mut bit = m >> 1;
+            while j & bit != 0 {
+                j ^= bit;
+                bit >>= 1;
+            }
+            j |= bit;
+            if i < j {
+                swaps.push((i as u16, j as u16));
+            }
+        }
+        let mut stages = Vec::new();
+        let mut len = 2;
+        while len <= m {
+            let (ws, wc) = (-2.0 * std::f64::consts::PI / len as f64).sin_cos();
+            let (mut cr, mut ci) = (1.0, 0.0);
+            let mut table = Vec::with_capacity(len / 2);
+            for _ in 0..len / 2 {
+                table.push((cr, ci));
+                (cr, ci) = (cr * wc - ci * ws, cr * ws + ci * wc);
+            }
+            stages.push(table);
+            len <<= 1;
+        }
+        Plan { pre, post, swaps, stages }
+    }
+
+    /// `fft` with the tables.
+    fn fft(&self, re: &mut [f64], im: &mut [f64]) {
+        for &(i, j) in &self.swaps {
+            re.swap(i as usize, j as usize);
+            im.swap(i as usize, j as usize);
+        }
+        let n = re.len();
+        let mut len = 2;
+        for table in &self.stages {
+            for start in (0..n).step_by(len) {
+                for (k, &(cr, ci)) in table.iter().enumerate() {
+                    let (a, b) = (start + k, start + k + len / 2);
+                    let (tr, ti) = (re[b] * cr - im[b] * ci, re[b] * ci + im[b] * cr);
+                    (re[b], im[b]) = (re[a] - tr, im[a] - ti);
+                    (re[a], im[a]) = (re[a] + tr, im[a] + ti);
+                }
+            }
+            len <<= 1;
+        }
+    }
+}
+
+/// `imdct_half` computed in full for any size: the form the tables above
+/// reproduce, kept for a size the codec does not have and as the test's
+/// reference.
+fn imdct_half_direct(input: &[f32], out: &mut [f32], scale: f32) {
     let n = input.len();
     let m = n / 2;
     let mut re = vec![0f64; m];
@@ -1042,5 +1151,45 @@ mod pcm_tests {
         assert_eq!(to_i16(f32::NEG_INFINITY), i16::MIN);
         assert_eq!(to_i16(2.0), i16::MAX);
         assert_eq!(to_i16(-2.0), i16::MIN);
+    }
+}
+
+#[cfg(test)]
+mod transform_tests {
+    use super::{imdct_half, imdct_half_direct};
+
+    /// A fixed run of floats in [-1, 1) from a linear congruence, so the test needs no crate.
+    fn noise(seed: u64, len: usize) -> Vec<f32> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((state >> 40) as f32 / (1u64 << 23) as f32) - 1.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_tables_give_the_direct_forms_samples_bit_for_bit() {
+        for n in [128usize, 256, 512] {
+            for seed in 1..=8u64 {
+                let input = noise(seed * 7919 + n as u64, n);
+                let scale = 2.0 / n as f32 / 32768.0;
+                let mut tables = vec![0f32; n];
+                let mut direct = vec![0f32; n];
+                imdct_half(&input, &mut tables, scale);
+                imdct_half_direct(&input, &mut direct, scale);
+                let same = tables.iter().zip(&direct).all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(same, "size {n}, seed {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_size_the_codec_does_not_have_still_transforms() {
+        let input = noise(3, 64);
+        let mut out = vec![0f32; 64];
+        imdct_half(&input, &mut out, 1.0);
+        assert!(out.iter().any(|v| *v != 0.0));
     }
 }
