@@ -154,6 +154,33 @@ pub mod conv {
         acc: Vec<C>,
     }
 
+    /// The calling thread's floats too small to be normal taken as zero while it lives (MXCSR's
+    /// FTZ and DAZ bits), and put back after: a reverb's tail fading out is made of them, an
+    /// x86 processor slows down on them many times over, and the title's mixer thread (where
+    /// this runs) has not asked for it.
+    struct FlushDenormals(u32);
+
+    impl FlushDenormals {
+        fn set() -> Self {
+            let mut csr = 0u32;
+            // SAFETY: reads this thread's MXCSR through a local word, and writes it back with
+            // two bits set.
+            unsafe {
+                std::arch::asm!("stmxcsr [{}]", in(reg) &mut csr, options(nostack, preserves_flags));
+                let flushed = csr | 0x8040;
+                std::arch::asm!("ldmxcsr [{}]", in(reg) &flushed, options(nostack, preserves_flags));
+            }
+            Self(csr)
+        }
+    }
+
+    impl Drop for FlushDenormals {
+        fn drop(&mut self) {
+            // SAFETY: writes back the word `set` read.
+            unsafe { std::arch::asm!("ldmxcsr [{}]", in(reg) &self.0, options(nostack, preserves_flags)) };
+        }
+    }
+
     impl Convolver {
         /// From the title's impulse response; `None` if it holds no whole
         /// partition of response.
@@ -175,10 +202,14 @@ pub mod conv {
         /// One block: `output` is the convolution's newest 1024 samples,
         /// scaled by the gain ramping from `gains[0]` to `gains[1]`.
         pub fn process(&mut self, input: &[f32; BLOCK], gains: [f32; 2], output: &mut [f32]) {
+            let _flush = FlushDenormals::set();
             let fft = fft();
             let work = &mut self.work;
+            // A sample that is not a number would sit in the ring of spectra and come back in
+            // every block until the ring turned over, as a stretch of silence or noise in the
+            // reverb; it is taken as zero.
             for (w, &x) in work[..BLOCK].iter_mut().zip(input) {
-                *w = (x, 0.0);
+                *w = (if x.is_finite() { x } else { 0.0 }, 0.0);
             }
             work[BLOCK..].fill((0.0, 0.0));
             fft.run(work, false);
@@ -419,5 +450,45 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XDspDeactivate),
             hle_export!(XDspSubmitCommand),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::conv::{BLOCK, Convolver};
+
+    /// A response of one partition whose every bin is 1: a unit impulse.
+    fn impulse() -> Convolver {
+        let ir: Vec<f32> = (0..BLOCK).flat_map(|_| [1.0f32, 0.0]).collect();
+        Convolver::new(&ir).expect("one partition")
+    }
+
+    #[test]
+    fn a_sample_that_is_not_a_number_does_not_stay_in_the_reverb() {
+        let mut convolver = impulse();
+        let mut input = [0.25f32; BLOCK];
+        input[3] = f32::NAN;
+        input[700] = f32::INFINITY;
+        let mut out = vec![0f32; BLOCK];
+        convolver.process(&input, [1.0, 1.0], &mut out);
+        assert!(out.iter().all(|v| v.is_finite()));
+        // The blocks after it, of silence, come back silent: nothing of it was kept.
+        for _ in 0..3 {
+            convolver.process(&[0.0; BLOCK], [1.0, 1.0], &mut out);
+            assert!(out.iter().all(|v| *v == 0.0), "{:?}", out.iter().find(|v| **v != 0.0));
+        }
+    }
+
+    #[test]
+    fn the_floating_point_mode_is_put_back_after_a_block() {
+        let read = || {
+            let mut csr = 0u32;
+            // SAFETY: reads this thread's MXCSR into a local word.
+            unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &mut csr, options(nostack, preserves_flags)) };
+            csr
+        };
+        let before = read();
+        impulse().process(&[0.5; BLOCK], [1.0, 1.0], &mut vec![0f32; BLOCK]);
+        assert_eq!(read(), before);
     }
 }
