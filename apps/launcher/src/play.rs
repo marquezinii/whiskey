@@ -226,9 +226,10 @@ pub fn driver_crashed(l: &Layout) -> bool {
 /// (`WHISKEY_AUDIO_ASYNC`), the XMA voices' lead, wait and refill (`WHISKEY_AUDIO_BUFFER_MS`,
 /// `WHISKEY_XMA_HOLD_MS`, `WHISKEY_XMA_REFILL`), and the card's pool of the lists' constants,
 /// heaps of the chunks and fit of the textures (`WHISKEY_CARD_CONST_POOL`,
-/// `WHISKEY_FIXED_TILE_HEAP`, `WHISKEY_TEXHEAP_FIT`). And the look at the card's memory once a
-/// second by a thread of its own, not by the one that presents (`WHISKEY_MEMORY_LOOK_ASIDE`).
-const MEASURES: [&str; 12] = [
+/// `WHISKEY_FIXED_TILE_HEAP`, `WHISKEY_TEXHEAP_FIT`), and the reverb's sum with AVX
+/// (`WHISKEY_DSP_SIMD`). And the look at the card's memory once a second by a thread of its
+/// own, not by the one that presents (`WHISKEY_MEMORY_LOOK_ASIDE`).
+const MEASURES: [&str; 13] = [
     "WHISKEY_CARD_TIMES",
     "WHISKEY_LOG",
     "WHISKEY_PERF_OVERLAY",
@@ -240,6 +241,7 @@ const MEASURES: [&str; 12] = [
     "WHISKEY_CARD_CONST_POOL",
     "WHISKEY_FIXED_TILE_HEAP",
     "WHISKEY_TEXHEAP_FIT",
+    "WHISKEY_DSP_SIMD",
     "WHISKEY_MEMORY_LOOK_ASIDE",
 ];
 

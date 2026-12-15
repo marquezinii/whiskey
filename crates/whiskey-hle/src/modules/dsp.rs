@@ -20,7 +20,10 @@
 //! 2048-float partitions of interleaved complex bins (a last partition
 //! starting with the word 0xFFFFACE1 is a marker, not response), convolved
 //! with a ring of the input blocks' spectra. The title's code computes no
-//! transform, so the layout is read off the assets, not off the code.
+//! transform, so the layout is read off the assets, not off the code. Spectra
+//! of silent blocks are left out of the sum, and the sum is made with AVX where
+//! the processor has it (`WHISKEY_DSP_SIMD=0`: the plain loop); both give the
+//! same bits as the plain sum of everything.
 // shortcut: stereo and 512-frame convolutions, and the other block
 // transforms, are not computed (the title activates none); their outputs
 // are zeros, written where the command is submitted.
@@ -200,13 +203,80 @@ pub mod conv {
     pub struct Convolver {
         /// The response's partitions, `N` floats each.
         ir: Vec<f32>,
+        /// Per partition of the response: every float in it is finite.
+        ir_finite: Vec<bool>,
         /// The last `partitions` input spectra (bins 0..1024, interleaved),
         /// the newest at `pos`.
         ring: Vec<f32>,
+        /// Per spectrum of the ring: its block was silence (every sample zero), so the spectrum
+        /// is zero and its products add nothing.
+        silent: Vec<bool>,
         pos: usize,
         partitions: usize,
         work: Vec<C>,
-        acc: Vec<C>,
+        /// The sum of the products, bins 0..1024 interleaved like the ring.
+        acc: Vec<f32>,
+        /// The products are summed with AVX, eight floats at a time ([`accumulate_avx`]).
+        avx: bool,
+        /// Spectra of silence are left out of the sum (always, but for the tests that check it
+        /// changes nothing).
+        skip_silence: bool,
+    }
+
+    /// Whether the products are summed with AVX where the processor has it: unless
+    /// `WHISKEY_DSP_SIMD=0` (or `off`), which keeps the plain loop. The two give the same bits
+    /// (the switch is there to take the new code out of the way if it is ever in doubt). Read once.
+    fn simd() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let wanted = !matches!(std::env::var("WHISKEY_DSP_SIMD").ok().as_deref().map(str::trim), Some("0" | "off"));
+            let on = wanted && has_avx();
+            tracing::info!(on, wanted, "DSP: the reverb's products summed with AVX (WHISKEY_DSP_SIMD=0 for the plain loop)");
+            on
+        })
+    }
+
+    fn has_avx() -> bool {
+        std::arch::is_x86_feature_detected!("avx")
+    }
+
+    /// `acc += x × h`, bin by bin, for one partition: the plain loop.
+    fn accumulate(acc: &mut [f32], x: &[f32], h: &[f32]) {
+        let (acc, x, h) = (acc.as_chunks_mut::<2>().0, x.as_chunks::<2>().0, h.as_chunks::<2>().0);
+        for ((acc, &[xr, xi]), &[hr, hi]) in acc.iter_mut().zip(x).zip(h) {
+            acc[0] += xr * hr - xi * hi;
+            acc[1] += xr * hi + xi * hr;
+        }
+    }
+
+    /// [`accumulate`] four bins at a time. The same operations in the same order on each float
+    /// (a product, the products' difference or sum, the sum into `acc`, each rounded once), so
+    /// the same bits: no fused multiply-add, whose single rounding would make it differ.
+    ///
+    /// # Safety
+    ///
+    /// The processor has AVX.
+    #[target_feature(enable = "avx")]
+    unsafe fn accumulate_avx(acc: &mut [f32], x: &[f32], h: &[f32]) {
+        use std::arch::x86_64::{
+            _mm256_add_ps, _mm256_addsub_ps, _mm256_loadu_ps, _mm256_movehdup_ps, _mm256_moveldup_ps,
+            _mm256_mul_ps, _mm256_permute_ps, _mm256_storeu_ps,
+        };
+        assert!(acc.len() == N && x.len() == N && h.len() == N);
+        for i in (0..N).step_by(8) {
+            // SAFETY: i + 8 <= N, and all three slices are N floats long (checked above);
+            // unaligned loads and stores.
+            unsafe {
+                let xs = _mm256_loadu_ps(x.as_ptr().add(i));
+                let hs = _mm256_loadu_ps(h.as_ptr().add(i));
+                // (xr, xr) × (hr, hi) and (xi, xi) × (hi, hr); the first minus the second in
+                // the even floats (xr·hr − xi·hi), plus it in the odd ones (xr·hi + xi·hr).
+                let re = _mm256_mul_ps(_mm256_moveldup_ps(xs), hs);
+                let im = _mm256_mul_ps(_mm256_movehdup_ps(xs), _mm256_permute_ps::<0b1011_0001>(hs));
+                let sum = _mm256_add_ps(_mm256_loadu_ps(acc.as_ptr().add(i)), _mm256_addsub_ps(re, im));
+                _mm256_storeu_ps(acc.as_mut_ptr().add(i), sum);
+            }
+        }
     }
 
     /// The calling thread's floats too small to be normal taken as zero while it lives (MXCSR's
@@ -240,18 +310,40 @@ pub mod conv {
         /// From the title's impulse response; `None` if it holds no whole
         /// partition of response.
         pub fn new(ir: &[f32]) -> Option<Self> {
+            Self::summing(ir, simd())
+        }
+
+        /// [`Convolver::new`], its products summed with AVX if `avx` and the processor has it.
+        pub fn summing(ir: &[f32], avx: bool) -> Option<Self> {
             let mut partitions = ir.len() / N;
             if partitions > 0 && ir[(partitions - 1) * N].to_bits() == MARKER {
                 partitions -= 1;
             }
+            let ir = &ir[..partitions * N];
             (partitions > 0).then(|| Self {
-                ir: ir[..partitions * N].to_vec(),
+                ir: ir.to_vec(),
+                ir_finite: ir.chunks_exact(N).map(|p| p.iter().all(|v| v.is_finite())).collect(),
                 ring: vec![0.0; partitions * N],
+                silent: vec![true; partitions],
                 pos: 0,
                 partitions,
                 work: vec![(0.0, 0.0); N],
-                acc: vec![(0.0, 0.0); BLOCK],
+                acc: vec![0.0; N],
+                avx: avx && has_avx(),
+                skip_silence: true,
             })
+        }
+
+        /// The same convolver, which transforms and sums every spectrum, silence or not.
+        #[cfg(test)]
+        pub fn summing_silence(self) -> Self {
+            Self { skip_silence: false, ..self }
+        }
+
+        /// Whether the products are summed with AVX.
+        #[cfg(test)]
+        pub fn uses_avx(&self) -> bool {
+            self.avx
         }
 
         /// One block: `output` is the convolution's newest 1024 samples,
@@ -263,34 +355,54 @@ pub mod conv {
             // A sample that is not a number would sit in the ring of spectra and come back in
             // every block until the ring turned over, as a stretch of silence or noise in the
             // reverb; it is taken as zero.
+            let mut silent = true;
             for (w, &x) in work[..BLOCK].iter_mut().zip(input) {
-                *w = (if x.is_finite() { x } else { 0.0 }, 0.0);
+                let x = if x.is_finite() { x } else { 0.0 };
+                silent &= x == 0.0;
+                *w = (x, 0.0);
             }
-            work[BLOCK..].fill((0.0, 0.0));
-            fft.run(work, false);
             let slot = &mut self.ring[self.pos * N..][..N];
-            for (b, &(re, im)) in work[..BLOCK].iter().enumerate() {
-                slot[2 * b] = re;
-                slot[2 * b + 1] = im;
+            if silent && self.skip_silence {
+                // The spectrum of silence is zero: no transform to make.
+                slot.fill(0.0);
+            } else {
+                work[BLOCK..].fill((0.0, 0.0));
+                fft.run(work, false);
+                for (bin, &(re, im)) in slot.as_chunks_mut::<2>().0.iter_mut().zip(&work[..BLOCK]) {
+                    *bin = [re, im];
+                }
             }
+            self.silent[self.pos] = silent;
 
-            self.acc.fill((0.0, 0.0));
+            // A spectrum of silence adds nothing, and is left out: a reverb fed silence between
+            // sounds (most of the time) sums only the partitions its last sound still reaches.
+            // Its products would be zeros, and adding a zero changes no sum (the sum starts at +0,
+            // which adding a zero of either sign leaves +0), so the output is the same bits; but
+            // zero times a response that is not finite is not zero, and such a partition is
+            // never left out.
+            self.acc.fill(0.0);
             for k in 0..self.partitions {
                 let t = (self.pos + self.partitions - k) % self.partitions;
+                if self.skip_silence && self.silent[t] && self.ir_finite[k] {
+                    continue;
+                }
                 let x = &self.ring[t * N..][..N];
                 let h = &self.ir[k * N..][..N];
-                for (b, acc) in self.acc.iter_mut().enumerate() {
-                    let (xr, xi) = (x[2 * b], x[2 * b + 1]);
-                    let (hr, hi) = (h[2 * b], h[2 * b + 1]);
-                    acc.0 += xr * hr - xi * hi;
-                    acc.1 += xr * hi + xi * hr;
+                if self.avx {
+                    // SAFETY: `avx` is set only where the processor has AVX.
+                    unsafe { accumulate_avx(&mut self.acc, x, h) };
+                } else {
+                    accumulate(&mut self.acc, x, h);
                 }
             }
 
-            work[..BLOCK].copy_from_slice(&self.acc);
+            let acc = self.acc.as_chunks::<2>().0;
+            for (w, &[re, im]) in work[..BLOCK].iter_mut().zip(acc) {
+                *w = (re, im);
+            }
             work[BLOCK] = (0.0, 0.0);
             for b in 1..BLOCK {
-                let (re, im) = self.acc[b];
+                let [re, im] = acc[b];
                 work[N - b] = (re, -im);
             }
             fft.run(work, true);
@@ -647,6 +759,65 @@ mod tests {
         let before = read();
         impulse().process(&[0.5; BLOCK], [1.0, 1.0], &mut vec![0f32; BLOCK]);
         assert_eq!(read(), before);
+    }
+
+    /// The output's bits, block after block, of `convolver` fed `inputs` with gains that cross
+    /// zero (so that a zero comes out with either sign).
+    fn bits_of(mut convolver: Convolver, inputs: &[[f32; BLOCK]]) -> Vec<u32> {
+        let mut out = vec![0f32; BLOCK];
+        let mut bits = Vec::new();
+        for input in inputs {
+            convolver.process(input, [-0.25, 0.75], &mut out);
+            bits.extend(out.iter().map(|v| v.to_bits()));
+        }
+        bits
+    }
+
+    /// A response of five partitions of noise whose loudness varies by partition and by bin (so
+    /// that the sums round), and blocks of noise with stretches of silence longer and shorter
+    /// than the response, one of them all not-a-number (which is taken as silence).
+    fn loud_and_silent() -> (Vec<f32>, Vec<[f32; BLOCK]>) {
+        let mut seed = 31;
+        let ir: Vec<f32> = (0..5 * 2 * BLOCK)
+            .map(|i| noise(&mut seed) * [1.0, 1e-3, 30.0, 0.2, 1e-6][i / (2 * BLOCK)] * (1 + i % 13) as f32)
+            .collect();
+        let pattern = [1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 2, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1];
+        let inputs = pattern
+            .iter()
+            .map(|&kind| match kind {
+                0 => [0.0; BLOCK],
+                1 => std::array::from_fn(|i| noise(&mut seed) * if i % 5 == 0 { 1e4 } else { 1.0 }),
+                _ => [f32::NAN; BLOCK],
+            })
+            .collect();
+        (ir, inputs)
+    }
+
+    #[test]
+    fn the_avx_sum_gives_the_plain_loops_bits() {
+        let (ir, inputs) = loud_and_silent();
+        let avx = Convolver::summing(&ir, true).expect("a response");
+        if !avx.uses_avx() {
+            eprintln!("this processor has no AVX: only the plain loop was run");
+            return;
+        }
+        let plain = Convolver::summing(&ir, false).expect("a response");
+        assert!(!plain.uses_avx());
+        assert_eq!(bits_of(avx, &inputs), bits_of(plain, &inputs));
+        // And with every spectrum summed, silence too.
+        let avx = Convolver::summing(&ir, true).expect("a response").summing_silence();
+        let plain = Convolver::summing(&ir, false).expect("a response").summing_silence();
+        assert_eq!(bits_of(avx, &inputs), bits_of(plain, &inputs));
+    }
+
+    #[test]
+    fn leaving_silence_out_of_the_sum_gives_the_same_bits() {
+        let (ir, inputs) = loud_and_silent();
+        for avx in [false, true] {
+            let skipping = Convolver::summing(&ir, avx).expect("a response");
+            let summing = Convolver::summing(&ir, avx).expect("a response").summing_silence();
+            assert_eq!(bits_of(skipping, &inputs), bits_of(summing, &inputs), "avx: {avx}");
+        }
     }
 
     /// Samples that look like audio, the same for the same seed.
