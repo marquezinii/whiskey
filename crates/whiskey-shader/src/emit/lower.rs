@@ -15333,6 +15333,19 @@ mod translation_tests {
         assert_eq!(dxil_calls(&flat_cl), dxil_calls(&flat));
     }
 
+    #[test]
+    fn a_branch_on_a_scalar_inequality_of_64_bits_goes_on_its_plain_condition() {
+        // `s_cmp_lg_u64` sets SCC to the negation of "both halves equal", and a branch on that
+        // SCC is a branch on a negation until the clean-up makes it plain
+        // (`Module::branch_on_plain_conditions`).
+        use crate::emit::bitcode::opt::PLAIN_BRANCHES;
+        // s_cmp_lg_u64 s[0:1], 0; s_cbranch_scc1 over the next; v_mov_b32 v0, s2
+        let body = [0xBF00_0000 | 0x13 << 16 | 128 << 8, 0xBF80_0000 | 5 << 16 | 1, vop1(0x001, 0, 2)];
+        PLAIN_BRANCHES.set(0);
+        emitted(&cs(&body, 1, false));
+        assert!(PLAIN_BRANCHES.get() > 0);
+    }
+
     mod descriptor_joins {
         //! A scalar descriptor loaded again in a region lanes skip on their own and used after
         //! the join (`Lower::split_join`). The cases follow smoothlarp's (0d2f75b, 214411c).
