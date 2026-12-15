@@ -684,7 +684,47 @@ pub(crate) fn pipeline(
 /// of the process's pages back in one go. With the name known its entry is
 /// looked for straight away; its shaders are translated when a draw first
 /// asks for it (from the translations' own cache on disk).
-const NAMES_FILE: &str = "blob-names.txt";
+///
+/// A file for each build ([`names_file`]): with one file for all, two
+/// versions of Whiskey run in turn (a version put back from the launcher's
+/// list and the newer one again, or two installs side by side) each found
+/// the other's file and named every pipeline again, its translations read
+/// and kept for the run. The newest [`NAMES_KEPT`] are kept.
+const NAMES_FILE: &str = "blob-names";
+
+/// The names files kept, this build's among them ([`stale_names`]).
+const NAMES_KEPT: usize = 4;
+
+/// This build's names file: [`NAMES_FILE`], the build's first 16 hex digits.
+fn names_file(dir: &Path) -> PathBuf {
+    dir.join(format!("{NAMES_FILE}-{}.txt", &build()[..16]))
+}
+
+/// Of the names files `found` (file name, last written), those to delete:
+/// all but `own` and the newest others, [`NAMES_KEPT`] in all. The file of
+/// the builds before there was one each (`blob-names.txt`) is one of them.
+fn stale_names(mut found: Vec<(String, std::time::SystemTime)>, own: &str) -> Vec<String> {
+    found.retain(|(name, _)| name != own && name.starts_with(NAMES_FILE) && name.ends_with(".txt"));
+    found.sort_by(|a, b| b.1.cmp(&a.1));
+    found.into_iter().skip(NAMES_KEPT - 1).map(|(name, _)| name).collect()
+}
+
+/// Deletes the names files of builds not run lately ([`stale_names`]).
+fn prune_names(dir: &Path) {
+    let own = names_file(dir);
+    let own = own.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let found: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| Some((e.file_name().into_string().ok()?, e.metadata().ok()?.modified().ok()?)))
+        .collect();
+    for name in stale_names(found, own) {
+        if std::fs::remove_file(dir.join(&name)).is_ok() {
+            tracing::debug!(file = name, "pipeline blobs: the names file of a build not run lately is deleted");
+        }
+    }
+}
 
 thread_local! {
     /// The entry [`pipeline`] was last asked for on this thread.
@@ -736,7 +776,7 @@ static NAMES: Mutex<Option<Names>> = Mutex::new(None);
 /// [`NAMES`], read from the file the first time.
 fn names(held: &mut Option<Names>) -> &mut Names {
     held.get_or_insert_with(|| {
-        let text = DIR.get().and_then(|dir| std::fs::read_to_string(dir.join(NAMES_FILE)).ok()).unwrap_or_default();
+        let text = DIR.get().and_then(|dir| std::fs::read_to_string(names_file(dir)).ok()).unwrap_or_default();
         let (known, ours) = parse_names(&text, build());
         if !text.is_empty() && !ours {
             tracing::info!("pipeline blobs: the entries' names of another build are written anew");
@@ -802,13 +842,16 @@ fn save_names() {
         text.push_str(&format!("{key:032x} {name:032x}\n"));
     }
     use std::io::Write;
-    let path = dir.join(NAMES_FILE);
+    let path = names_file(dir);
     let written = if ours {
         std::fs::OpenOptions::new().append(true).create(true).open(&path)
     } else {
         std::fs::File::create(&path)
     }
     .and_then(|mut file| file.write_all(text.as_bytes()));
+    if written.is_ok() && !ours {
+        prune_names(dir);
+    }
     if let Err(e) = written {
         tracing::warn!(error = %e, path = %path.display(), "pipeline blobs: the entries' names were not written");
         let mut held = NAMES.lock().unwrap_or_else(|e| e.into_inner());
@@ -1017,7 +1060,26 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{HEADER, list_entries, parse_names, path_of};
+    use super::{HEADER, NAMES_KEPT, list_entries, parse_names, path_of, stale_names};
+
+    #[test]
+    fn the_names_files_of_builds_not_run_lately_are_deleted() {
+        use std::time::{Duration, SystemTime};
+        let at = |s: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        let found = vec![
+            ("blob-names.txt".to_owned(), at(1)),
+            ("blob-names-aaaa.txt".to_owned(), at(5)),
+            ("blob-names-bbbb.txt".to_owned(), at(4)),
+            ("blob-names-cccc.txt".to_owned(), at(3)),
+            ("blob-names-dddd.txt".to_owned(), at(2)),
+            ("blob-names-own.txt".to_owned(), at(0)),
+            ("created-pipelines.bin".to_owned(), at(0)),
+        ];
+        let stale = stale_names(found, "blob-names-own.txt");
+        assert_eq!(NAMES_KEPT, 4);
+        // Its own and the three newest others are kept; nothing else of the folder is touched.
+        assert_eq!(stale, vec!["blob-names-dddd.txt".to_owned(), "blob-names.txt".to_owned()]);
+    }
 
     #[test]
     fn the_listing_finds_whole_entries_and_nothing_else() {
