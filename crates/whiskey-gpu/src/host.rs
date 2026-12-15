@@ -3554,7 +3554,7 @@ struct Deferred {
     held: Vec<Box<dyn std::any::Any + Send>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
-    refreshed: FastSet<(usize, usize, usize)>,
+    refreshed: Refreshed,
     /// Textures the list has used ([`HostList::first_use`]).
     textures: FastSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -3698,6 +3698,94 @@ pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
 
 /// Emptied for the next use, with its capacity kept up to [`KEEP_BYTES`].
 /// The elements are dropped in the same order either way.
+/// A refresh's key in [`Deferred::refreshed`]: host copy (its pointer),
+/// address, bytes (the top bit set for `Step::Exact`).
+type RefreshKey = (usize, usize, usize);
+
+/// The keys [`Refreshed`] keeps beside its set.
+const REFRESHED_RECENT: usize = 4;
+
+/// [`Deferred`]'s set of the ranges refreshed since the last title copy,
+/// with the last [`REFRESHED_RECENT`] keys asked of it kept beside the set:
+/// a draw asks the same few ranges again and again, and a key found there
+/// is answered by a few compares, without hashing into the set. Every key
+/// in `recent` is in `set` (both are emptied together), so the answers are
+/// the set's.
+#[derive(Default)]
+struct Refreshed {
+    set: FastSet<RefreshKey>,
+    recent: [Option<RefreshKey>; REFRESHED_RECENT],
+    /// The slot of `recent` the next key missed there goes to.
+    next: usize,
+}
+
+impl Refreshed {
+    /// As `HashSet::insert`: whether `key` was not in the set.
+    fn insert(&mut self, key: RefreshKey) -> bool {
+        if self.recent.contains(&Some(key)) {
+            return false;
+        }
+        let new = self.set.insert(key);
+        self.recent[self.next] = Some(key);
+        self.next = (self.next + 1) % REFRESHED_RECENT;
+        new
+    }
+
+    /// As `HashSet::contains`.
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn contains(&self, key: &RefreshKey) -> bool {
+        self.recent.contains(&Some(*key)) || self.set.contains(key)
+    }
+
+    /// As `HashSet::clear`, keeping the set's capacity.
+    fn clear(&mut self) {
+        self.set.clear();
+        self.forget_recent();
+    }
+
+    fn forget_recent(&mut self) {
+        self.recent = [None; REFRESHED_RECENT];
+        self.next = 0;
+    }
+}
+
+impl Reuse for Refreshed {
+    fn reuse(&mut self) {
+        self.set.reuse();
+        self.forget_recent();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_refreshed_set_answers_as_a_plain_set_does() {
+    let mut r = Refreshed::default();
+    let mut plain: std::collections::HashSet<RefreshKey> = std::collections::HashSet::new();
+    // Repeats close together (found in `recent`), repeats after more than
+    // `REFRESHED_RECENT` other keys (found in the set), and the exact bit.
+    let keys: Vec<RefreshKey> = [1usize, 2, 1, 3, 4, 5, 6, 1, 2, 2, 7, 1]
+        .iter()
+        .map(|&k| (0x1000 * k, 64 * k, 256))
+        .chain([(0x1000, 64, 256 | 1 << 63), (0x1000, 64, 256 | 1 << 63), (0x1000, 64, 256)])
+        .collect();
+    for key in &keys {
+        assert_eq!(r.insert(*key), plain.insert(*key), "{key:?}");
+        assert!(r.contains(key));
+    }
+    assert!(!r.contains(&(0x9000, 0, 256)));
+    // Emptied, every key is new again, `recent` included.
+    r.clear();
+    plain.clear();
+    assert!(!r.contains(&keys[0]));
+    for key in &keys {
+        assert_eq!(r.insert(*key), plain.insert(*key), "{key:?}");
+    }
+    r.reuse();
+    assert!(!r.contains(&keys[keys.len() - 1]));
+    assert!(r.insert(keys[keys.len() - 1]));
+    assert!(!r.insert(keys[keys.len() - 1]));
+}
+
 pub(crate) trait Reuse {
     fn reuse(&mut self);
 }
@@ -9366,7 +9454,9 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
-                lists.push(list.list.cast().ok());
+                // The base interface through `Deref` (one AddRef), not a
+                // QueryInterface for it, once per list submitted.
+                lists.push(Some(ID3D12CommandList::clone(&list.list)));
             }
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
@@ -10502,7 +10592,9 @@ impl HostList {
         self.closed_side(LEASE_PRELUDE);
         // The copies are held by the list's steps until it is reset.
         drop(fills);
-        list.cast().ok()
+        // The base interface through `Deref` (one AddRef), not a
+        // QueryInterface for it.
+        Some(ID3D12CommandList::clone(list))
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -10873,7 +10965,8 @@ impl HostList {
             fail(format_args!("a host list of texture copies back did not record ({e})"));
         }
         self.closed_side(LEASE_BEHIND);
-        list.cast().ok()
+        // As in `prelude`: the base interface, not a QueryInterface.
+        Some(ID3D12CommandList::clone(list))
     }
 
     /// For `crate::copyback`: copies into textures' readback buffers
