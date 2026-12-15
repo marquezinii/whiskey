@@ -43,6 +43,24 @@ publishes that version's section as the release's notes. The format follows
   for 4K too, where the game stopped at the opening. That was also the case of *Game's own* on a
   Series S after a Series X session had saved 4K. Built and unit-tested, not played in the game.
 
+### Weather
+
+- Off for now, `WHISKEY_WEATHER_FIX=1` to try it, with no option to show: rain in the wet weathers
+  of the game's own schedule. It becomes the layer's own once a run in the game shows the rain
+  falling and a scripted hurricane still coming. In this version of the game most of
+  them (rain, showers, drizzle, storms) show a preset in which it does not rain, so rain clouds
+  came and nothing fell; on the console today it rains. Such a weather now takes the preset of the
+  game's own rain of its kind, sky and light included, while the schedule has it, and the falling
+  rain follows. Which weather comes and when, the season, hurricanes and tropical storms, and
+  anything a mission or a script sets stay exactly as the game has them: the moment one holds the
+  weather, every weather has its own preset back. **Built and unit-tested, not yet played in the
+  game.**
+- Not changed: the weather that stays on one type, and the season that stays the first winter.
+  What other projects do for those either lets go of what a script may still hold (one such fix
+  kept a scripted hurricane from coming) or needs facts from a source without a licence. The log
+  now says who holds the weather, from when to when in the game's time, and the season in use, so
+  a run can show where it is stuck.
+
 ### The launcher
 
 - A look of its own. The pages are tabs along the top; the home page holds the whiskey, with
@@ -89,6 +107,44 @@ publishes that version's section as the release's notes. The format follows
 - *Upscaler mode* has *Native (DLAA)*, in the launcher and in F10: DLSS or FSR at the output's
   own size, for the sharpest picture at the highest cost to the card (and memory for targets of
   the output's size). Off unless chosen; not yet played, and not tried on a Series S at 4K.
+
+### Comfort and pads
+
+- With *Symbols in the game* on *Automatic*, a key held down for good (one stuck, or a virtual
+  key an RGB or macro program keeps pressed) no longer turns the button prompts back to the
+  keyboard's every time the pad is let go: only a key pressed anew does.
+- When no frame begins for a while (the game waiting on its own streaming), its watchdog is fed
+  for up to two minutes instead of ending the game after 30 seconds. A game that has really
+  stopped still ends with its crash screen, half a minute after those two minutes
+  (`WHISKEY_STALL_FEED_S`, in seconds; `0` goes back).
+- The menu in the game (F10) has *Quit game* at the end of its Picture page: it closes the game
+  as closing its window does (suspended as on the console, the shaders made kept). It asks first:
+  A or Enter once more quits, any other key keeps playing. What the game has not saved is lost,
+  as with the window.
+- The mouse pointer hides over the game when a pad button or stick is pressed, as a console
+  shows none, and comes back as soon as the mouse moves or a key is pressed
+  (`WHISKEY_HIDE_PAD_CURSOR=0` keeps it shown).
+- A pad left aside no longer rumbles, and a DualSense's triggers no longer push back, while you
+  play on the keyboard and the mouse: the feedback follows the device in use and comes back
+  with the pad's next press. *Controller › Vibration › Only on the pad in use* turns it off.
+- Under Linux (Proton, Wine), the shader cache no longer keeps every old driver's or Proton's
+  set of compiled pipelines: once a run has written its own, the sets of hosts no longer run
+  are deleted, all but the most recent other, and the log says how much was freed
+  (`WHISKEY_CACHE_PRUNE=0` keeps them). On Windows nothing changes: a new driver already
+  replaces its entries in place, and translated shaders cannot be told apart by version.
+- *Help › Slow first start* says why the first start after restarting the PC is slower, and
+  which two folders of the cache can be excluded from Microsoft Defender's scan if you wish
+  (`cache\shaders` and `cache\pipelines`, not the whole cache), with buttons that open the cache
+  folder and Windows Security. The launcher adds no exclusion itself.
+- *Controller › Accessibility*, both off unless chosen: *Swap A/B and X/Y* (as on a Nintendo
+  pad; a PlayStation pad keeps its own buttons), and *Stick response*: *Smooth* eases small moves
+  of both sticks in play, *Smooth aim only* of the right stick, for fine aim or hands that shake;
+  a full push stays full, and the game's menus, pause and weapon wheel get the sticks as read
+  (its map too, but only with mouse and keyboard on; with them off the map's stick may be eased
+  as in play).
+
+> Ideas from VODKA's open pull requests, written again for Whiskey. Built and unit-tested; **not
+> yet played in the game**.
 
 ### The menu in the game (F10)
 

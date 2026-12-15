@@ -107,6 +107,14 @@ pub struct Options {
     pub haptics: bool,
     /// What a PlayStation pad's touchpad does.
     pub touchpad: Touchpad,
+    /// Whether the pads' rumble, triggers and haptics stop while the keyboard or the mouse is
+    /// the device in use (`WHISKEY_VIBRATION_FOLLOWS_INPUT=0` when off).
+    pub vibration_follows_input: bool,
+    /// Whether A and B, and X and Y, change places on Xbox-style pads
+    /// (`WHISKEY_SWAP_FACE_BUTTONS=1`). Off.
+    pub swap_face_buttons: bool,
+    /// How the sticks answer small moves in play (`WHISKEY_STICK_CURVE`).
+    pub stick_curve: StickCurve,
     /// Whether the game's Opus voices and its reverb are computed on threads of their own, not the
     /// game's mixer's (`WHISKEY_AUDIO_ASYNC=1`). Experimental and off: whether the game reads their
     /// late results as the layer expects has not been played.
@@ -163,6 +171,17 @@ pub enum PadSymbols {
     Auto,
     Xbox,
     PlayStation,
+}
+
+/// How the pads' sticks answer small moves in play.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StickCurve {
+    /// As read, as the console gives them to the game.
+    Default,
+    /// Both sticks eased near their rest; a full push unchanged.
+    Smooth,
+    /// The right stick (the aim) only.
+    SmoothAim,
 }
 
 /// What a PlayStation pad's touchpad does beside its click.
@@ -234,6 +253,9 @@ impl Default for Options {
             trigger_strength: 0,
             haptics: true,
             touchpad: Touchpad::On,
+            vibration_follows_input: true,
+            swap_face_buttons: false,
+            stick_curve: StickCurve::Default,
             audio_threads: false,
             mods: true,
             performance_panel: false,
@@ -380,6 +402,20 @@ haptics = on
 ; (the map only), split (as on, and a click on its right half is Menu) or off. Its click is View
 ; in every case.
 touchpad = on
+
+; The pads' rumble, a DualSense's triggers and haptics, only while a pad is the device in use: on
+; (a pad left on the desk is still while you play on the keyboard and the mouse) or off (it
+; rumbles whatever you play with).
+vibration_follows_input = on
+
+; Accessibility: A and B, and X and Y, change places on Xbox-style pads (as on a Nintendo pad):
+; off or on. A PlayStation pad keeps its own buttons.
+swap_face_buttons = off
+
+; Accessibility: how the sticks answer small moves in play: default (as read), smooth (both eased
+; near their rest, for fine aim or hands that shake; a full push stays full) or smooth_aim (the
+; right stick only). The game's menus, map and wheel always get the sticks as read.
+stick_curve = default
 
 ; Experimental: the game's audio decoding (its Opus voices) and its reverb on threads of their
 ; own, not the game's mixer's: off or on. It can help where the radio or the sound stutters in
@@ -588,6 +624,16 @@ impl Options {
                 }
                 "adaptive_triggers" => o.adaptive_triggers = on_off("adaptive_triggers", &value)?,
                 "haptics" => o.haptics = on_off("haptics", &value)?,
+                "vibration_follows_input" => o.vibration_follows_input = on_off("vibration_follows_input", &value)?,
+                "swap_face_buttons" => o.swap_face_buttons = on_off("swap_face_buttons", &value)?,
+                "stick_curve" => {
+                    o.stick_curve = match value.as_str() {
+                        "default" => StickCurve::Default,
+                        "smooth" => StickCurve::Smooth,
+                        "smooth_aim" => StickCurve::SmoothAim,
+                        _ => return Err(format!("stick_curve is default, smooth or smooth_aim, not {value}")),
+                    }
+                }
                 "touchpad" => {
                     o.touchpad = match value.as_str() {
                         "on" => Touchpad::On,
@@ -691,6 +737,17 @@ impl Options {
                     Touchpad::Map => "map",
                     Touchpad::Split => "split",
                     Touchpad::Off => "off",
+                }
+                .to_owned(),
+            ),
+            ("vibration_follows_input", on(self.vibration_follows_input)),
+            ("swap_face_buttons", on(self.swap_face_buttons)),
+            (
+                "stick_curve",
+                match self.stick_curve {
+                    StickCurve::Default => "default",
+                    StickCurve::Smooth => "smooth",
+                    StickCurve::SmoothAim => "smooth_aim",
                 }
                 .to_owned(),
             ),
@@ -917,6 +974,9 @@ mod tests {
             adaptive_triggers: false,
             haptics: false,
             touchpad: Touchpad::Split,
+            vibration_follows_input: false,
+            swap_face_buttons: true,
+            stick_curve: StickCurve::SmoothAim,
             audio_threads: true,
             mods: false,
             performance_panel: true,

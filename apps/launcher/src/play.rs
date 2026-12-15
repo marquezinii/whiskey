@@ -243,8 +243,18 @@ pub fn driver_crashed(l: &Layout) -> bool {
 /// first (`WHISKEY_FAST_BCPACK`), with the old reading of BC7's dictionary to compare against
 /// (`WHISKEY_BCPACK_OLD_BC7`, which leaves fast-bcpack out too). And the look at the card's memory
 /// once a second by a thread of its own, not by the one that presents
-/// (`WHISKEY_MEMORY_LOOK_ASIDE`).
-const MEASURES: [&str; 16] = [
+/// (`WHISKEY_MEMORY_LOOK_ASIDE`). And the card memory given back: view heaps let go only once the
+/// card is done with them (`WHISKEY_HEAP_RETIRE`), heaps left free given back when the card is
+/// short of room (`WHISKEY_HEAP_RETIRE_IDLE`), the upload arenas trimmed (`WHISKEY_STAGING_TRIM`,
+/// off), and draws that run no work let go of (`WHISKEY_SKIP_EMPTY_WORK`, off). And the title's
+/// watchdog fed while no frame begins, up to a cap in seconds (`WHISKEY_STALL_FEED_S`, `0` as
+/// before), the cursor hidden while a pad is played (`WHISKEY_HIDE_PAD_CURSOR`, `0` as before),
+/// and the pipeline blobs of hosts no longer run let go of under Wine (`WHISKEY_CACHE_PRUNE`, `0`
+/// keeps them). And the frame-time work: the sweep run behind the flights instead of after waiting
+/// for the card (`WHISKEY_SWEEP_BEHIND`, off), and retired objects dropped by a thread of their
+/// own (`WHISKEY_DROP_ASIDE`, `0` as before). And the wet weathers' rain, to try the game with
+/// and without it (`WHISKEY_WEATHER_FIX`, off, `1` tries it).
+const MEASURES: [&str; 26] = [
     "WHISKEY_CARD_TIMES",
     "WHISKEY_LOG",
     "WHISKEY_PERF_OVERLAY",
@@ -261,6 +271,16 @@ const MEASURES: [&str; 16] = [
     "WHISKEY_FAST_BCPACK",
     "WHISKEY_BCPACK_OLD_BC7",
     "WHISKEY_MEMORY_LOOK_ASIDE",
+    "WHISKEY_HEAP_RETIRE",
+    "WHISKEY_HEAP_RETIRE_IDLE",
+    "WHISKEY_STAGING_TRIM",
+    "WHISKEY_SKIP_EMPTY_WORK",
+    "WHISKEY_STALL_FEED_S",
+    "WHISKEY_HIDE_PAD_CURSOR",
+    "WHISKEY_CACHE_PRUNE",
+    "WHISKEY_SWEEP_BEHIND",
+    "WHISKEY_DROP_ASIDE",
+    "WHISKEY_WEATHER_FIX",
 ];
 
 /// The names of the layer's variables a start gives the game: the launcher's own switches

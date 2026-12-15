@@ -17,7 +17,7 @@ use crate::brand::*;
 use crate::game_settings::{Page as MenuPage, SETTINGS, Setting, choice_portuguese, portuguese};
 use crate::canvas::{Canvas, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_PATH_ELLIPSIS, DT_RIGHT, DT_WORDBREAK, Paint, Rgb};
 use crate::lang::tr;
-use crate::options::{ADDONS, AfterLaunch, Language, MipBias, PadSymbols, Priority, ShaderWait, Touchpad};
+use crate::options::{ADDONS, AfterLaunch, Language, MipBias, PadSymbols, Priority, ShaderWait, StickCurve, Touchpad};
 use crate::system::{Driver, Preset};
 use crate::{App, GameState, intro, mods, play, update};
 use std::time::{Duration, Instant};
@@ -144,6 +144,9 @@ pub enum Id {
     TriggerStrength,
     Haptics,
     Touchpad,
+    VibrationFollowsInput,
+    SwapFaceButtons,
+    StickCurve,
     Pads,
     ModsOn,
     ModsUpdate,
@@ -166,6 +169,8 @@ pub enum Id {
     Background,
     OpenFolder,
     Logs,
+    /// The Help page's Defender row: the cache's folder (quiet), Windows Security (main).
+    Exclusions,
     Cache,
     Report,
     Discuss,
@@ -719,6 +724,33 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
                     PadSymbols::PlayStation => "PlayStation",
                 },
             ));
+            all.push(Item::Heading(tr("Vibration", "Vibração")));
+            all.push(switch(
+                Id::VibrationFollowsInput,
+                tr("Only on the pad in use", "Só no controle em uso"),
+                tr(
+                    "A pad left aside is still while you play on the keyboard and the mouse",
+                    "Um controle deixado de lado fica parado enquanto você joga no teclado e mouse",
+                ),
+                o.vibration_follows_input,
+            ));
+            all.push(Item::Heading(tr("Accessibility", "Acessibilidade")));
+            all.push(switch(
+                Id::SwapFaceButtons,
+                tr("Swap A/B and X/Y", "Trocar A/B e X/Y"),
+                tr("As on a Nintendo pad; a PlayStation pad keeps its own", "Como num controle Nintendo; o de PlayStation fica como é"),
+                o.swap_face_buttons,
+            ));
+            all.push(cycle(
+                Id::StickCurve,
+                tr("Stick response", "Resposta dos analógicos"),
+                tr("Smooth eases small moves in play; menus are left alone", "Suave amacia toques leves no jogo; os menus não mudam"),
+                match o.stick_curve {
+                    StickCurve::Default => tr("Default", "Padrão"),
+                    StickCurve::Smooth => tr("Smooth", "Suave"),
+                    StickCurve::SmoothAim => tr("Smooth aim only", "Suave só na mira"),
+                },
+            ));
             all.push(Item::Heading("DualSense (PS5)"));
             all.push(switch(
                 Id::AdaptiveTriggers,
@@ -994,6 +1026,31 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
                 tr("Support bundle", "Pacote de suporte"),
                 tr("Logs, options and this PC's parts in one zip, without your name. Nothing is sent", "Logs, opções e as peças deste PC num zip, sem o seu nome. Nada é enviado"),
                 tr("Make", "Gerar"),
+            ));
+            // The first start after a restart: what Defender scans, and the folders a player
+            // may exclude by hand. Only those two: `images` holds the program made from the
+            // game's, which is best left scanned; the launcher never adds an exclusion itself.
+            let cache = a.layout.here.join("cache");
+            all.push(Item::Heading(tr("Slow first start", "Abertura lenta")));
+            all.push(Item::Text(format!(
+                "{} {}\\shaders {} {}\\pipelines. {}",
+                tr(
+                    "The first start after the PC restarts is slower than the next: the cache's many small files are read from the drive again, and Microsoft Defender scans each of them once more. If you wish, exclude from its scan the two folders of the cache that only Whiskey writes,",
+                    "A primeira abertura depois de reiniciar o PC é mais lenta que as seguintes: os muitos arquivos pequenos do cache são lidos do disco de novo, e o Microsoft Defender verifica cada um outra vez. Se quiser, exclua da verificação as duas pastas do cache que só o Whiskey grava,",
+                ),
+                cache.display(),
+                tr("and", "e"),
+                cache.display(),
+                tr(
+                    "Not the whole cache, nor the game's folder: the images folder holds the program made from the game's own. Whiskey never adds an exclusion by itself.",
+                    "Não o cache inteiro, nem a pasta do jogo: a pasta images guarda o programa feito a partir do próprio jogo. O Whiskey nunca adiciona uma exclusão sozinho.",
+                ),
+            )));
+            all.push(row(
+                Id::Exclusions,
+                tr("Exclude from Defender (optional)", "Excluir do Defender (opcional)"),
+                tr("Virus & threat protection, then Exclusions", "Vírus e ameaças, depois Exclusões"),
+                Control::Buttons(tr("Cache folder", "Pasta do cache").to_owned(), tr("Windows Security", "Segurança do Windows").to_owned()),
             ));
             all.push(Item::Heading(tr("The project", "O projeto")));
             all.push(button(

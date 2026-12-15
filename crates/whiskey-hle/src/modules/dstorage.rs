@@ -931,8 +931,27 @@ extern "system" fn submit(this: QueueRef) {
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
     lanes.submit(id);
-    scheduler.work.notify_all();
+    // A worker for each command, not all of them: woken all at each submit,
+    // most found nothing to start and slept again, each wake a switch on a
+    // processor the render threads share. A worker that starts one looks for
+    // the next before it sleeps, and one refused for room is woken again by
+    // the finish that makes it (`starved`).
+    for _ in 0..wakes(pending) {
+        scheduler.work.notify_one();
+    }
 }
+
+/// The workers a submit of `commands` wakes: one for each, one at least (a
+/// submit of none wakes one as a submit always did), at most [`WAKES_MOST`].
+/// Each command is one read or one status, never cut into more.
+///
+/// The idea from clancy-larp 1e7e961 (GPL-3.0); written anew.
+fn wakes(commands: usize) -> usize {
+    commands.clamp(1, WAKES_MOST)
+}
+
+/// More workers than any processor has threads for.
+const WAKES_MOST: usize = 256;
 
 /// Ends the queue whatever its reference count: what was not started never
 /// completes, and this returns once the reads already running have
@@ -1354,6 +1373,14 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_submit_wakes_a_worker_for_each_command_and_one_at_least() {
+        assert_eq!(wakes(0), 1);
+        assert_eq!(wakes(1), 1);
+        assert_eq!(wakes(7), 7);
+        assert_eq!(wakes(100_000), WAKES_MOST);
+    }
 
     #[test]
     fn a_whole_stream_inflates_a_short_one_passes_and_garbage_fails() {

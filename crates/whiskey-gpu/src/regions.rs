@@ -99,7 +99,183 @@ struct Region {
     counts: [AtomicU64; COUNTS],
 }
 
-static REGIONS: RwLock<Vec<Region>> = RwLock::new(Vec::new());
+/// The reservations, with what finds the one an address belongs to without
+/// looking at them all. The table only grows: the title's small blocks of
+/// 2 MiB pages are a reservation each ([`SMALL_BLOCKS`]), and a walk of all
+/// of them at every reservation and every counted read grew slower the
+/// longer a session ran.
+///
+/// The idea from VODKA pull request 3089 (GPL-3.0), which measured frame
+/// pacing worsening over long sessions on its own tree; no code taken.
+struct Table {
+    /// Every reservation, in the order told: of two the same size that hold
+    /// an address, the first told is the one it belongs to.
+    all: Vec<Region>,
+    /// `all`'s places by base and length.
+    by_range: BTreeMap<(usize, usize), usize>,
+    /// The addresses held by any reservation cut into pieces, each wholly in
+    /// the same smallest reservation: start -> (end, its place in `all`).
+    pieces: BTreeMap<usize, (usize, usize)>,
+    /// The graphics heap's runs ([`graphics_heap`]), made again whenever a
+    /// reservation of its flags is told.
+    graphics: Vec<(u64, u64)>,
+}
+
+impl Table {
+    const fn new() -> Self {
+        Table { all: Vec::new(), by_range: BTreeMap::new(), pieces: BTreeMap::new(), graphics: Vec::new() }
+    }
+
+    /// [`reserved`]'s part here: a reservation told again with the same
+    /// range takes the new labels, any other is added.
+    fn reserve(&mut self, base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
+        if let Some(&i) = self.by_range.get(&(base, len)) {
+            let r = &mut self.all[i];
+            let was = r.flags;
+            (r.kind, r.flags, r.protect) = (kind, flags, protect);
+            if was != flags && (was == GRAPHICS_HEAP || flags == GRAPHICS_HEAP) {
+                self.graphics = runs(self.with_flags(GRAPHICS_HEAP));
+            }
+            return;
+        }
+        let i = self.all.len();
+        self.all.push(Region { base, len, kind, flags, protect, counts: [const { AtomicU64::new(0) }; COUNTS] });
+        self.by_range.insert((base, len), i);
+        self.cover(base, base.saturating_add(len), i);
+        if flags == GRAPHICS_HEAP {
+            self.graphics = runs(self.with_flags(GRAPHICS_HEAP));
+        }
+    }
+
+    /// Lays reservation `i`, `[base, end)`, over the pieces: it takes those
+    /// of larger reservations and the addresses no piece held; a piece of a
+    /// smaller reservation, or of one as large told before, stays.
+    fn cover(&mut self, base: usize, end: usize, i: usize) {
+        let len = self.all[i].len;
+        let met: Vec<(usize, usize, usize)> = self
+            .pieces
+            .range(..end)
+            .rev()
+            .take_while(|&(_, &(e, _))| e > base)
+            .map(|(&s, &(e, r))| (s, e, r))
+            .collect();
+        let mut laid: Vec<(usize, usize, usize)> = Vec::with_capacity(met.len() * 2 + 2);
+        let mut at = base;
+        for &(s, e, r) in met.iter().rev() {
+            self.pieces.remove(&s);
+            if s < base {
+                laid.push((s, base, r));
+            }
+            let (from, to) = (s.max(base), e.min(end));
+            if from > at {
+                laid.push((at, from, i));
+            }
+            laid.push((from, to, if len < self.all[r].len { i } else { r }));
+            if e > end {
+                laid.push((end, e, r));
+            }
+            at = to;
+        }
+        if at < end {
+            laid.push((at, end, i));
+        }
+        for (s, e, r) in laid {
+            self.pieces.insert(s, (e, r));
+        }
+    }
+
+    /// The piece `at` lies in, as (its end, its reservation).
+    fn piece(&self, at: usize) -> Option<(usize, usize)> {
+        self.pieces.range(..=at).next_back().map(|(_, &p)| p).filter(|&(end, _)| at < end)
+    }
+
+    /// The smallest reservation that holds `at`.
+    fn smallest(&self, at: usize) -> Option<&Region> {
+        self.piece(at).map(|(_, i)| &self.all[i])
+    }
+
+    /// The counters of the reservation `at` lies in, and the next address
+    /// above `at` where the reservation an address lies in may change.
+    fn counters(&self, at: usize) -> (&[AtomicU64; COUNTS], usize) {
+        match self.piece(at) {
+            Some((end, i)) => (&self.all[i].counts, end),
+            None => {
+                use std::ops::Bound::{Excluded, Unbounded};
+                (&OUTSIDE, self.pieces.range((Excluded(at), Unbounded)).next().map_or(usize::MAX, |(&s, _)| s))
+            }
+        }
+    }
+
+    fn with_flags(&self, flags: u64) -> Vec<(usize, usize)> {
+        self.all.iter().filter(|r| r.flags == flags).map(|r| (r.base, r.len)).collect()
+    }
+}
+
+/// Reservations as runs of addresses `[start, end)`, in order, those that
+/// touch joined.
+fn runs(mut regions: Vec<(usize, usize)>) -> Vec<(u64, u64)> {
+    regions.sort_unstable();
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for (base, len) in regions {
+        let (start, end) = (base as u64, (base + len) as u64);
+        match runs.last_mut() {
+            Some(run) if start <= run.1 => run.1 = run.1.max(end),
+            _ => runs.push((start, end)),
+        }
+    }
+    runs
+}
+
+/// Whether the runs `runs` (as [`runs`] makes them) hold all of `[at, end)`.
+fn runs_hold(runs: &[(u64, u64)], at: u64, end: u64) -> bool {
+    let reached = match runs.partition_point(|r| r.0 <= at).checked_sub(1).map(|i| runs[i]) {
+        Some((_, e)) if at < e => e,
+        _ => at,
+    };
+    reached >= end
+}
+
+static REGIONS: RwLock<Table> = RwLock::new(Table::new());
+
+/// The title's small blocks of 2 MiB pages: reservations at an address of
+/// our choice, of 64 KiB or less in 2 MiB pages, each taking 2 MiB of
+/// addresses of its own. Told so far, and their bytes.
+static SMALL_BLOCKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The console's bit of 2 MiB pages in an allocation type, and the one that
+/// makes them 64 KiB pages.
+const PAGES_2M: u32 = 0x2000_0000;
+const PAGES_64K_BIT: u32 = 0x40_0000;
+
+/// Whether a reservation is one of the title's small blocks
+/// ([`SMALL_BLOCKS`]).
+fn small_block(len: usize, kind: u32, flags: u64, title_placed: bool) -> bool {
+    !title_placed && kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M && len <= 64 << 10 && flags & 4 == 0
+}
+
+/// The log's line of the title's reservations, at most every 30 s and only
+/// when their count changed: how many, and how many of them small blocks.
+pub(crate) fn line() {
+    static SAID: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let now = crate::host::now_ms();
+    let all = RESERVED.load(Relaxed);
+    if all == SAID[1].load(Relaxed) || now < SAID[0].load(Relaxed) + 30_000 {
+        return;
+    }
+    SAID[0].store(now, Relaxed);
+    let since = all - SAID[1].swap(all, Relaxed);
+    let (held, pieces) = {
+        let table = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+        (table.all.len(), table.pieces.len())
+    };
+    tracing::info!(
+        "the title's reservations: {held} ({since} told since the last line, {pieces} pieces in their index); small \
+         blocks of 2 MiB pages among them: {} ({} KB asked)",
+        SMALL_BLOCKS[0].load(Relaxed),
+        SMALL_BLOCKS[1].load(Relaxed) >> 10,
+    );
+}
+
 /// The same counts for memory in no reservation.
 static OUTSIDE: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -759,35 +935,11 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     wc_heap(base, len, kind, flags, protect);
     coherent(base, len, protect);
     committed_heap(base, len, kind, flags, protect);
-    let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
-        (r.kind, r.flags, r.protect) = (kind, flags, protect);
-        return;
+    if small_block(len, kind, flags, title_placed) {
+        SMALL_BLOCKS[0].fetch_add(1, Relaxed);
+        SMALL_BLOCKS[1].fetch_add(len as u64, Relaxed);
     }
-    regions.push(Region {
-        base,
-        len,
-        kind,
-        flags,
-        protect,
-        counts: [const { AtomicU64::new(0) }; COUNTS],
-    });
-}
-
-fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
-    regions.iter().filter(|r| r.base <= at && at - r.base < r.len).min_by_key(|r| r.len)
-}
-
-/// The counters of the reservation `at` lies in, and where the next border
-/// of any reservation above `at` is.
-fn counters(regions: &[Region], at: usize) -> (&[AtomicU64; COUNTS], usize) {
-    let border = regions
-        .iter()
-        .flat_map(|r| [r.base, r.base + r.len])
-        .filter(|&b| b > at)
-        .min()
-        .unwrap_or(usize::MAX);
-    (smallest(regions, at).map_or(&OUTSIDE, |r| &r.counts), border)
+    REGIONS.write().unwrap_or_else(|e| e.into_inner()).reserve(base, len, kind, flags, protect);
 }
 
 /// One event at `from` with `bytes[from..to)` split at the borders of the
@@ -796,7 +948,7 @@ fn count(from: usize, to: usize, event: Count, bytes: Count) {
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     let mut at = from;
     while at < to {
-        let (c, border) = counters(&regions, at);
+        let (c, border) = regions.counters(at);
         if at == from {
             c[event as usize].fetch_add(1, Relaxed);
         }
@@ -819,23 +971,31 @@ const GPU_EXECUTE_READ: u32 = 0x8000;
 pub(crate) fn in_execute_read(at: usize, len: usize) -> bool {
     let end = at.saturating_add(len.max(1));
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
-    let Some(holder) = smallest(&regions, at) else {
+    execute_read(&regions, at, end)
+}
+
+/// [`in_execute_read`] of `[at, end)` in `table`. A smaller reservation
+/// that begins in the range is one whose pieces the range meets: every
+/// piece it meets must be of one at least as large as the holder.
+fn execute_read(table: &Table, at: usize, end: usize) -> bool {
+    let Some(holder) = table.smallest(at) else {
         return false;
     };
     holder.protect & GPU_EXECUTE_READ != 0
         && end <= holder.base + holder.len
-        && !regions.iter().any(|r| r.base > at && r.base < end && r.len < holder.len)
+        && table
+            .pieces
+            .range(..end)
+            .rev()
+            .take_while(|&(_, &(e, _))| e > at)
+            .all(|(_, &(_, i))| table.all[i].len >= holder.len)
 }
 
 /// The base of the smallest reservation that holds `address`, 0 if none does.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn base_of(address: usize) -> usize {
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
-    regions
-        .iter()
-        .filter(|r| r.base <= address && address - r.base < r.len)
-        .min_by_key(|r| r.len)
-        .map_or(0, |r| r.base)
+    regions.smallest(address).map_or(0, |r| r.base)
 }
 
 /// The reservation at `base` (as [`base_of`] gives it) in words: its range
@@ -843,7 +1003,7 @@ pub(crate) fn base_of(address: usize) -> usize {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn describe(base: usize) -> String {
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
-    let Some(r) = regions.iter().filter(|r| r.base == base).min_by_key(|r| r.len) else {
+    let Some(r) = regions.all.iter().filter(|r| r.base == base).min_by_key(|r| r.len) else {
         return "memory in no reservation".to_owned();
     };
     let class = if in_wc_heap(r.base, r.len) {
@@ -861,7 +1021,7 @@ pub(crate) fn describe(base: usize) -> String {
 pub(crate) fn refreshed(from: usize, len: usize, us: u64) {
     count(from, from + len, Count::Refreshes, Count::Asked);
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
-    counters(&regions, from).0[Count::RefreshUs as usize].fetch_add(us, Relaxed);
+    regions.counters(from).0[Count::RefreshUs as usize].fetch_add(us, Relaxed);
 }
 
 /// Title memory `[from, to)` was read into a buffer's host copy.
@@ -882,7 +1042,7 @@ pub(crate) fn why(from: usize, to: usize, why: Why) {
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     let mut at = from;
     while at < to {
-        let (c, border) = counters(&regions, at);
+        let (c, border) = regions.counters(at);
         let upto = border.min(to);
         c[Count::Why as usize + why as usize].fetch_add((upto - at) as u64, Relaxed);
         at = upto;
@@ -893,11 +1053,11 @@ pub(crate) fn why(from: usize, to: usize, why: Why) {
 /// written.
 pub(crate) fn asked(from: usize, us: u64) {
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
-    counters(&regions, from).0[Count::AskUs as usize].fetch_add(us, Relaxed);
+    regions.counters(from).0[Count::AskUs as usize].fetch_add(us, Relaxed);
 }
 
 /// Reservations told since the start ([`reserved`]): what a list taken
-/// from [`with_flags`] is as old as.
+/// from [`graphics_heap`] is as old as.
 static RESERVED: AtomicU64 = AtomicU64::new(0);
 
 /// The count of reservations told so far.
@@ -905,26 +1065,15 @@ pub(crate) fn told() -> u64 {
     RESERVED.load(Relaxed)
 }
 
-/// The reservations made with these XMem flags, as (base, bytes).
-pub(crate) fn with_flags(flags: u64) -> Vec<(usize, usize)> {
-    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
-    regions.iter().filter(|r| r.flags == flags).map(|r| (r.base, r.len)).collect()
-}
-
 /// The flags of the title's reservations that make up its graphics heap.
 const GRAPHICS_HEAP: u64 = 0x27;
 
-/// Whether `[at, end)` lies in the title's graphics heap.
+/// Whether `[at, end)` lies in the title's graphics heap. Asked as host
+/// copies are planned, from the heap's runs kept with the table: no list of
+/// the reservations made and sorted at each ask.
 pub(crate) fn in_graphics_heap(at: usize, end: usize) -> bool {
-    let mut regions = with_flags(GRAPHICS_HEAP);
-    regions.sort_unstable();
-    let mut reached = at;
-    for (base, len) in regions {
-        if base <= reached && base + len > reached {
-            reached = base + len;
-        }
-    }
-    reached >= end
+    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+    runs_hold(&regions.graphics, at as u64, end as u64)
 }
 
 /// The title's graphics heap as runs of addresses `[start, end)`, in
@@ -933,17 +1082,7 @@ pub(crate) fn in_graphics_heap(at: usize, end: usize) -> bool {
 /// The title hands memory there out anew
 /// every frame; the reservations themselves stand for the run.
 pub(crate) fn graphics_heap() -> Vec<(u64, u64)> {
-    let mut regions = with_flags(GRAPHICS_HEAP);
-    regions.sort_unstable();
-    let mut runs: Vec<(u64, u64)> = Vec::new();
-    for (base, len) in regions {
-        let (start, end) = (base as u64, (base + len) as u64);
-        match runs.last_mut() {
-            Some(run) if start <= run.1 => run.1 = run.1.max(end),
-            _ => runs.push((start, end)),
-        }
-    }
-    runs
+    REGIONS.read().unwrap_or_else(|e| e.into_inner()).graphics.clone()
 }
 
 /// `len` bytes at `from` were read by one of the two functions every read
@@ -959,7 +1098,7 @@ pub(crate) fn read_any(from: usize, len: usize) {
 pub(crate) fn compared(from: usize, len: usize, written: usize) {
     count(from, from + len, Count::Compares, Count::Compared);
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
-    counters(&regions, from).0[Count::WrittenBack as usize].fetch_add(written as u64, Relaxed);
+    regions.counters(from).0[Count::WrittenBack as usize].fetch_add(written as u64, Relaxed);
 }
 
 /// A refresh of a host copy of memory the GPU owns was
@@ -991,7 +1130,7 @@ pub(crate) fn into(to: usize, len: usize) {
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     let mut at = to;
     while at < to + len {
-        let (c, border) = counters(&regions, at);
+        let (c, border) = regions.counters(at);
         let upto = border.min(to + len);
         // (Only where the GPU owns the memory: the line is the pool's.)
         if owned(at, 1) {
@@ -1168,7 +1307,8 @@ fn words(flags: u64, protect: u32) -> String {
 /// Logs the counts per frame, the reservations with most bytes read first,
 /// and once the whole table.
 pub(crate) fn log(frames: f64) {
-    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+    let table = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+    let regions = &table.all;
     static TABLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     if TABLE.swap(regions.len(), Relaxed) != regions.len() {
         tracing::debug!("  the title's reservations: {} (an address belongs to the smallest that holds it)", regions.len());
@@ -1299,5 +1439,165 @@ pub(crate) fn log(frames: f64) {
                 },
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The walks the table replaced, kept as what it must answer.
+    mod walk {
+        use super::super::Region;
+
+        pub fn smallest(regions: &[Region], at: usize) -> Option<usize> {
+            regions
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.base <= at && at - r.base < r.len)
+                .min_by_key(|(_, r)| r.len)
+                .map(|(i, _)| i)
+        }
+
+        pub fn border(regions: &[Region], at: usize) -> usize {
+            regions.iter().flat_map(|r| [r.base, r.base + r.len]).filter(|&b| b > at).min().unwrap_or(usize::MAX)
+        }
+
+        /// The bytes of `[from, to)` per reservation (`None`: in none), as
+        /// `count` splits them.
+        pub fn split(regions: &[Region], from: usize, to: usize) -> Vec<(Option<usize>, usize)> {
+            let mut out: Vec<(Option<usize>, usize)> = Vec::new();
+            let mut at = from;
+            while at < to {
+                let upto = border(regions, at).min(to);
+                let who = smallest(regions, at);
+                match out.iter_mut().find(|(w, _)| *w == who) {
+                    Some(e) => e.1 += upto - at,
+                    None => out.push((who, upto - at)),
+                }
+                at = upto;
+            }
+            out.sort_unstable();
+            out
+        }
+
+        pub fn execute_read(regions: &[Region], at: usize, end: usize) -> bool {
+            let Some(holder) = smallest(regions, at).map(|i| &regions[i]) else { return false };
+            holder.protect & super::GPU_EXECUTE_READ != 0
+                && end <= holder.base + holder.len
+                && !regions.iter().any(|r| r.base > at && r.base < end && r.len < holder.len)
+        }
+
+        pub fn in_graphics_heap(regions: &[Region], at: usize, end: usize) -> bool {
+            let mut heap: Vec<(usize, usize)> =
+                regions.iter().filter(|r| r.flags == super::GRAPHICS_HEAP).map(|r| (r.base, r.len)).collect();
+            heap.sort_unstable();
+            let mut reached = at;
+            for (base, len) in heap {
+                if base <= reached && base + len > reached {
+                    reached = base + len;
+                }
+            }
+            reached >= end
+        }
+    }
+
+    fn place(table: &Table, at: usize) -> Option<usize> {
+        table.piece(at).map(|(_, i)| i)
+    }
+
+    fn split(table: &Table, from: usize, to: usize) -> Vec<(Option<usize>, usize)> {
+        let mut out: Vec<(Option<usize>, usize)> = Vec::new();
+        let mut at = from;
+        while at < to {
+            let upto = table.counters(at).1.min(to);
+            let who = place(table, at);
+            match out.iter_mut().find(|(w, _)| *w == who) {
+                Some(e) => e.1 += upto - at,
+                None => out.push((who, upto - at)),
+            }
+            at = upto;
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// A small generator of numbers, the same every run.
+    struct Steps(u64);
+    impl Steps {
+        fn next(&mut self, below: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % below as u64) as usize
+        }
+    }
+
+    #[test]
+    fn the_index_answers_as_the_walk_of_every_reservation_did() {
+        for seed in 1..40u64 {
+            let mut steps = Steps(seed * 0x9e37_79b9_7f4a_7c15);
+            let mut table = Table::new();
+            for _ in 0..60 {
+                // Reservations nested in and lying over each other, some the
+                // same size, some told twice with other labels.
+                let base = steps.next(64) * 0x1000;
+                let len = (1 + steps.next(24)) * 0x1000;
+                let flags = if steps.next(4) == 0 { GRAPHICS_HEAP } else { 3 };
+                let protect = if steps.next(3) == 0 { GPU_EXECUTE_READ | 4 } else { 4 };
+                table.reserve(base, len, 0, flags, protect);
+                for _ in 0..20 {
+                    let at = steps.next(100 * 0x1000);
+                    let end = at + 1 + steps.next(30 * 0x1000);
+                    assert_eq!(place(&table, at), walk::smallest(&table.all, at), "seed {seed}: at {at:#x}");
+                    assert_eq!(split(&table, at, end), walk::split(&table.all, at, end), "seed {seed}: {at:#x}..{end:#x}");
+                    assert_eq!(
+                        execute_read(&table, at, end),
+                        walk::execute_read(&table.all, at, end),
+                        "seed {seed}: {at:#x}..{end:#x}"
+                    );
+                    assert_eq!(
+                        runs_hold(&table.graphics, at as u64, end as u64),
+                        walk::in_graphics_heap(&table.all, at, end),
+                        "seed {seed}: {at:#x}..{end:#x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn of_two_reservations_the_same_size_an_address_belongs_to_the_first_told() {
+        let mut table = Table::new();
+        table.reserve(0x1000, 0x4000, 0, 3, 4);
+        table.reserve(0x3000, 0x4000, 0, 3, 4);
+        assert_eq!(place(&table, 0x3800), Some(0));
+        assert_eq!(place(&table, 0x5800), Some(1));
+        // A smaller one inside takes its addresses from both.
+        table.reserve(0x2000, 0x2000, 0, 3, 4);
+        assert_eq!((place(&table, 0x2800), place(&table, 0x3800), place(&table, 0x4800)), (Some(2), Some(2), Some(0)));
+        assert_eq!(place(&table, 0x8000), None);
+    }
+
+    #[test]
+    fn a_reservation_told_again_takes_its_new_labels_and_stays_one() {
+        let mut table = Table::new();
+        table.reserve(0x10000, 0x10000, 0, 3, 4);
+        assert!(table.graphics.is_empty());
+        table.reserve(0x10000, 0x10000, 0, GRAPHICS_HEAP, 4);
+        assert_eq!(table.all.len(), 1);
+        assert_eq!(table.graphics, vec![(0x10000, 0x20000)]);
+        table.reserve(0x10000, 0x10000, 0, 3, 4);
+        assert!(table.graphics.is_empty());
+    }
+
+    #[test]
+    fn a_small_block_is_one_of_2_mib_pages_at_our_address_of_64_kib_or_less() {
+        assert!(small_block(64 << 10, PAGES_2M | 0x3000, 3, false));
+        assert!(!small_block(128 << 10, PAGES_2M, 3, false), "larger");
+        assert!(!small_block(4096, PAGES_2M, 3, true), "at the title's address");
+        assert!(!small_block(4096, PAGES_2M | PAGES_64K_BIT, 3, false), "64 KiB pages");
+        assert!(!small_block(4096, 0x3000, 3, false), "4 KiB pages");
+        assert!(!small_block(4096, PAGES_2M, 7, false), "32-bit memory");
     }
 }
