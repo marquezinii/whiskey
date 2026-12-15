@@ -475,14 +475,52 @@ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 /// pipeline of the same name meanwhile is given this one.
 static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
 
+/// Errors after which no creation on the same device can succeed.
+fn device_lost(code: windows::core::HRESULT) -> bool {
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+    };
+    matches!(
+        code,
+        DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
+}
+
+/// A creation's `error` as the device's loss where the device was lost:
+/// D3D12 can answer a creation on a removed device with a generic error,
+/// which would be taken for a refused blob and the pipeline compiled again
+/// for nothing.
+fn creation_failure(
+    error: windows::core::Error,
+    removed_reason: impl FnOnce() -> windows::core::Result<()>,
+) -> windows::core::Error {
+    if device_lost(error.code()) {
+        return error;
+    }
+    match removed_reason() {
+        Err(reason) if device_lost(reason.code()) => reason,
+        _ => error,
+    }
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
-/// if there is one, else (or if the host refuses it) by `create(None)`,
-/// its blob then queued for the writer. Returned at once in every case.
+/// if there is one, else (or if the host refuses the blob) by `create(None)`,
+/// its blob then queued for the writer. Returned at once in every case. A
+/// creation that failed because the device is lost is not tried again.
 pub(crate) fn pipeline(
     name: &str,
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    let create = |blob: Option<&[u8]>| {
+        create(blob).map_err(|error| {
+            creation_failure(error, || match crate::host::host_if_initialized() {
+                // SAFETY: a plain query of the host device.
+                Some(host) => unsafe { host.device.GetDeviceRemovedReason() },
+                None => Ok(()),
+            })
+        })
+    };
     if NO_BLOB.get() {
         let _call = call("make", name);
         MADE.fetch_add(1, Relaxed);
@@ -517,6 +555,7 @@ pub(crate) fn pipeline(
                     });
                     return Ok(pso);
                 }
+                Err(e) if device_lost(e.code()) => return Err(e),
                 Err(e) => {
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
@@ -936,5 +975,31 @@ mod tests {
         let (known, ours) = parse_names(text, "def");
         assert!(!ours && known.is_empty());
         assert!(!parse_names("", "abc").1);
+    }
+}
+
+#[cfg(test)]
+mod device_lost_tests {
+    use super::{creation_failure, device_lost};
+    use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY};
+    use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
+    use windows::core::Error;
+
+    #[test]
+    fn only_a_lost_device_stops_the_retries() {
+        assert!(device_lost(DXGI_ERROR_DEVICE_REMOVED));
+        assert!(device_lost(DXGI_ERROR_DEVICE_RESET));
+        assert!(!device_lost(E_INVALIDARG));
+        assert!(!device_lost(E_OUTOFMEMORY));
+    }
+
+    #[test]
+    fn a_generic_error_on_a_removed_device_is_the_removal() {
+        let removed = creation_failure(Error::from(E_FAIL), || Err(Error::from(DXGI_ERROR_DEVICE_RESET)));
+        assert_eq!(removed.code(), DXGI_ERROR_DEVICE_RESET);
+        let refused = creation_failure(Error::from(E_INVALIDARG), || Ok(()));
+        assert_eq!(refused.code(), E_INVALIDARG);
+        let odd = creation_failure(Error::from(E_INVALIDARG), || Err(Error::from(E_FAIL)));
+        assert_eq!(odd.code(), E_INVALIDARG);
     }
 }
