@@ -49,8 +49,10 @@ código e os comentários ficam em inglês.
    from the same scene, settings and hardware.
 3. **Keep average PCs in mind.** A change that helps a 16 GB card must not make an 8 GB card
    or a 16 GB-RAM PC worse; if it costs video memory, RAM or CPU time, say how much.
-4. **A change of behaviour is a switch that is off until asked for**, unless it fixes a fault:
-   someone who updates and changes nothing must get the picture and the speed they had.
+4. **Defaults change only for the better, for everyone.** A fix, or a gain that costs no player
+   anything, ships on (with a switch to go back where it could surprise someone); a change that
+   trades one group of players against another, or detail for speed, is a switch that is off
+   until asked for.
 5. Add a line under *Unreleased* in `CHANGELOG.md` if a player would notice the change.
 6. Run the checks before you push:
 

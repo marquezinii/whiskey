@@ -1,63 +1,139 @@
 # Changelog
 
 What changed in each version, for players. A merge into `main` that raises the version
-publishes that version's section as the release's notes.
+publishes that version's section as the release's notes. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
 ## [0.1.0] - 2026-12-15
 
-The first version of Whiskey.
+The first public version of Whiskey: a compatibility layer that runs an Xbox Series title on a
+Windows PC from your own copy of the game, and a launcher that sets it up for you.
+
+> **About this release.** The layer brings together fixes from the projects it builds on (larp,
+> its forks and VODKA) with Whiskey's own work. Each change builds and passes its tests; not
+> every one has been played through in Whiskey yet. If something looks or runs worse than it
+> should, an [issue](https://github.com/marquezinii/whiskey/issues/new/choose) with the support
+> bundle from *Help* is the fastest way to a fix.
+
+### Highlights
+
+- **A launcher of its own**: a light native app in English and Brazilian Portuguese, an
+  installer that needs no administrator rights, presets picked for your PC, and updates (or a
+  step back to any earlier version) with one click.
+- **The console's picture first**: on a PC with room to spare, the Quality preset renders at the
+  size the game itself uses on the console before upscaling.
+- **Shorter starts**: after the first start, the game waits only for the shaders you play with,
+  and an update that leaves the shader translator alone keeps every translation.
+- **A live performance panel** (F9), made to be left on while you play.
+- **PlayStation pads read directly**, with the game's own adaptive trigger effects.
+- **Mods installed with one click** and kept up to date from their authors' own releases.
 
 ### The launcher
 
-- A launcher of its own: a light native app, in English and Brazilian Portuguese, with pages
-  for Graphics, Game, Controller, Mods, Saves, System and Help. Every option is changed with a
-  click and saved at once.
-- An installer (`Whiskey-Setup-0.1.0.exe`) that needs no administrator rights, in English and
-  Portuguese.
-- Presets (Light, Balanced, Quality) picked for your PC and chosen at any time.
-- The game's own picture settings without opening the game: upscaler, its mode, sharpening
-  and Reflex.
+- Pages for Home, Graphics, Game, Controller, Mods, Saves, System and Help, in a warm, clear
+  look: grouped settings, readable hints and Windows 11's own font where it is there. Every
+  option is changed with a click and saved at once.
+- Presets (Light, Balanced, Quality) picked from your graphics card and memory, and chosen at
+  any time. A first start on a Quality PC renders at the console's two thirds of the output each
+  way, where the layer's own default is half; an existing settings file is left as it is.
+- The game's own picture settings without opening it: upscaler, its mode, sharpening, Reflex.
+- DLSS, Streamline and FSR downloaded from NVIDIA's and AMD's own repositories, at fixed
+  versions; on NVIDIA cards, the one driver setting the game needs, written for you.
 - Launch options: game priority, what the launcher does once the game starts, more arguments
   for the game, and a desktop shortcut that plays without the window.
-- Whiskey updates itself, and any earlier version can be put back: System, Versions.
-- Saves: a backup with one click; installs of Yotikz are found as earlier installs, with their
-  options, saves and caches.
-- The time you played, a support bundle without your name, and the driver's version with
-  where to get the newest.
+- Saves: bring them from another launcher, or everything from an earlier Whiskey or Yotikz
+  install; back them up with one click.
+- The time you played, a check of the install, the driver's version with where to get the
+  newest, and a support bundle without your name.
 
 ### Mods
 
-- Mods loaded with the game from the `mods` folder beside the launcher (`.dll`, and `.asi`
-  through ViceHook), with one switch to play without them.
-- Installed with one click from their authors' own releases, and kept up to date by
-  themselves: Kerosene, Menyoo DX12 (its trainer), Leonida Undead, Spotify Radio (Kerosene is
-  installed with it) and SumoNoir Achievements. A setting you changed stays at an update.
-- AmericasM, Leonida Patrol and BBC Mods bring installers of their own: the launcher opens
-  their pages.
+- Mods load with the game from the `mods` folder (`.dll`, and `.asi` through ViceHook), with one
+  switch to play without them.
+- Kerosene, Menyoo DX12, Leonida Undead, Spotify Radio and SumoNoir Achievements install with one
+  click from their authors' own releases, are checked against GitHub's SHA-256 before they are
+  used, and keep themselves up to date. A setting you changed stays at an update.
+- AmericasM, Leonida Patrol and BBC Mods bring installers of their own: the launcher opens their
+  pages.
 
 ### Pads
 
-- DualSense, DualSense Edge and DualShock 4 read directly, by cable or Bluetooth: the game's
-  own PS5 trigger effects on the adaptive triggers (strong, medium or weak), the light bar,
-  the PS5's rumble, haptics, the touchpad.
+- DualSense, DualSense Edge and DualShock 4 read directly, by cable or Bluetooth: the game's own
+  PS5 trigger effects on the adaptive triggers (strong, medium or weak), the light bar, the PS5's
+  rumble, haptics and the touchpad.
 - PlayStation symbols on the game's button prompts, following the pad last used.
-- The Controller page lists the pads connected now.
 
 ### In the game
 
-- Whiskey's own look for the panels over the game, the settings menu (F10), the shaders'
-  progress and the performance panel: its warm dark ground, its white, its mark and name, and
-  text in Windows' own font (Segoe UI) in place of a hand-drawn one.
+- **F9, the performance panel:** compact (frame rate and frame time, a graph against the game's
+  pace with hitches in amber, 1% and 0.1% lows, gauges for the GPU, CPU, video memory and RAM,
+  and the shaders still compiling), then detailed (the whole run's figures, the longest frame,
+  the pipelines, the video memory by what holds it), then hidden.
+- **F10, the settings menu,** and the shaders' progress, in Whiskey's own look and in Windows'
+  own font.
 
-### Picture and speed
+### Shaders and loading
 
-- VSync, for screens of a fixed rate.
-- A frame-rate cap just under the screen's own rate, for G-Sync and FreeSync screens.
-- Texture sharpness under DLSS and FSR, and forced anisotropic filtering (2x to 16x).
-- DLSS's model can be chosen (K or M).
-- For busy scenes on 6- and 8-core processors: the game's recording threads can be given a
-  higher priority and a count that follows the processor (`options.ini`).
+- Later starts wait only for the pipelines you have played with; the rest compile beside the
+  game on a quarter of the processor, below normal priority. The first start still prepares
+  everything. `WHISKEY_SHADER_WAIT=all` waits for everything every time, as before.
+- An update that does not change the shader translator keeps every translation; comments and
+  layout in its sources no longer count.
+- A full drive or a damaged cache entry no longer costs a shader's draws: a translation that
+  cannot be saved is used all the same, and every entry is checked by its hash.
+- A start lists the compiled pipelines once instead of asking for each, and two versions run in
+  turn keep their pipeline names apart.
+- A pipeline list cut short by a closed game no longer loses the pipeline after it.
 
-Everything new is off until you turn it on: a start with the defaults draws as before.
+### Picture
+
+- VSync for screens of a fixed rate, and a frame-rate cap just under the screen's own for G-Sync
+  and FreeSync.
+- Texture sharpness under DLSS and FSR, forced anisotropic filtering (2x to 16x), and a choice of
+  DLSS model.
+- No more black or flashing objects on NVIDIA cards.
+- Reflections no longer resolve in 4x4 squares at some render widths.
+- Shadow acne gone where the game draws 16-bit depth.
+- The distant towers' lit windows stop flickering.
+- Textures placed where another of the same shape was show themselves, not black squares.
+- At a native 4K picture, the bottom of the screen gets the current frame's indirect light.
+- BC7 textures from the game's compressed packs decode as the console's do.
+- Buffer views the game reads early in its data no longer come out empty.
+- FSR starts its history again after a frame it missed, instead of blending old pictures.
+
+### Stability
+
+- A graphics driver that stops answering is noticed and reported instead of freezing the game,
+  and no pipeline is compiled again for a lost device.
+- Ray tracing: builds never write past the memory the game gave them (NVIDIA's Xid 13 and 109),
+  bad index data no longer points them outside it, updates run only on structures built the same
+  way, and work on one queue waits for structures built on the other.
+- Fixes to the game's memory, its range allocator, its async calls and its texture streaming,
+  which hung or crashed in long sessions; the game keeps running without an audio output.
+- Saves survive torn writes, held files, full drives and resized blocks.
+- The picture comes back when the game makes its window again, Alt+Enter is handled by Whiskey
+  alone, and the 1 ms timers survive a system that refuses part of the power settings.
+- A crash in the pipeline driver on NVIDIA when two threads bound a new pipeline at once.
+- Leaks fixed: copies of textures the game reads, the list of shader-visible heaps, staging slots
+  of finished threads, views without a resource in long play.
+
+### Speed
+
+- Less waiting in busy scenes: fewer locks and copies on the threads that record and submit the
+  game's work, descriptor slots found 64 at a time, barriers made without allocating, and the
+  game's memory changes checked only against the views they touch.
+- On processors without AMD's instructions (Intel), the console's wait and bit instructions run
+  natively.
+- Audio decoding takes less of the processor.
+
+### When something goes wrong
+
+- A crash report now says what the layer was doing: the frame, the pipelines being made and the
+  video memory at that moment.
+- Every run leaves one line in `runs.log` (beside the saves): its frames, mean rate, 1% and 0.1%
+  lows, longest frame and hitches, with the version, so two versions can be compared on the
+  same PC.
+- Every stop of 250 ms or more is logged with its cause (`hitch:` lines in `logs\play.log`).

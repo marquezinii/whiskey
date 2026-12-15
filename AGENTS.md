@@ -33,9 +33,11 @@ scripts           package.ps1, redist.ps1, release.ps1
    tool. Never present generated analysis or measurements as a person's own.
 3. **Never invent results.** No made-up frame rates, no "tested in game" unless a person ran
    it and told you so. Write what was run and what was not, plainly, in the pull request.
-4. **Defaults stay.** A change of behaviour ships as a switch (`WHISKEY_*`, and a key of
-   `options.ini` when the launcher sets it) that is off until asked for, unless it fixes a
-   fault. Someone who updates and changes nothing gets the picture and speed they had.
+4. **Defaults change only for the better, for everyone.** A fix, or a gain that costs no
+   player anything ([When goals pull apart](#when-goals-pull-apart)), ships on, with a switch
+   (`WHISKEY_*`) to go back where it could surprise someone. A change that trades one group of
+   players against another, or detail for speed, ships as a switch (and a key of
+   `options.ini` when the launcher sets it) that is off until asked for.
 5. **Licences.** Take code only from GPL-3.0-compatible sources; put the origin (project,
    commit, licence) at the top of a ported file, keep the notes it carried, and name the
    project in `CREDITS.md`. GPL-2.0-only code is read, never copied.
