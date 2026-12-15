@@ -86,8 +86,7 @@ impl Heap {
         if let Some(h) = self.host.get() {
             return h.as_ref();
         }
-        if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
-        {
+        if !self.desc.shader_visible() {
             return None;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -141,39 +140,97 @@ pub(crate) fn test_view_heap() -> Box<Heap> {
         start: 0, memory: None, host: Default::default(), pending: Default::default() })
 }
 
+impl HeapDesc {
+    /// A view or sampler heap shaders see: one with a host heap behind it.
+    fn shader_visible(&self) -> bool {
+        self.flags & SHADER_VISIBLE != 0 && matches!(self.kind, VIEWS_KIND | SAMPLERS)
+    }
+}
+
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap. Changed when a heap is made or dropped, and held by
 /// [`release_dynamic`] over its use of one.
-static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
+static SHADER_HEAPS: ShaderHeaps = ShaderHeaps {
+    ranges: std::sync::RwLock::new(Vec::new()),
+    generation: std::sync::atomic::AtomicU64::new(0),
+};
 
-/// [`SHADER_HEAPS`] as of its last change, for [`shader_slot`]: every
-/// recording thread asks at every descriptor the title writes, and a lock's
-/// count, even one only read, is a line of memory they pass between them. A
-/// list is published whole and stays for the run (a reader may be in it):
-/// one for each heap made or dropped, a few a run. A reader in an older
-/// list may find a heap dropped since, where the lock had the drop wait for
-/// it: only for a descriptor the title writes into a heap it is releasing,
-/// whose callers used the heap past the lock as well.
-static SHADER_HEAPS_READ: std::sync::atomic::AtomicPtr<Vec<(u64, u64, usize)>> =
-    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+type HeapRanges = Vec<(u64, u64, usize)>;
 
-/// Changes [`SHADER_HEAPS`] by `f` and publishes it.
-fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
-    let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-    f(&mut heaps);
-    let read = Box::leak(Box::new(heaps.clone()));
-    SHADER_HEAPS_READ.store(read, std::sync::atomic::Ordering::Release);
+/// The list, and how many times it changed. Every recording thread asks at
+/// every descriptor the title writes, and a lock's count, even one only
+/// read, is a line of memory they pass between them: each thread keeps its
+/// own copy ([`HeapSnapshot`]) and takes the lock only when the count moved.
+/// (A copy was published whole for each change and kept for the run, since
+/// a reader may be in it: one per heap made or dropped, render target heaps
+/// too, never given back.)
+#[derive(Default)]
+struct ShaderHeaps {
+    ranges: std::sync::RwLock<HeapRanges>,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+/// A thread's copy of [`SHADER_HEAPS`], as of a count of its changes.
+#[derive(Default)]
+struct HeapSnapshot {
+    ranges: HeapRanges,
+    generation: u64,
+}
+
+impl ShaderHeaps {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, HeapRanges> {
+        self.ranges.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn change(&self, f: impl FnOnce(&mut HeapRanges)) {
+        use std::sync::atomic::Ordering;
+        let mut ranges = self.ranges.write().unwrap_or_else(|e| e.into_inner());
+        f(&mut ranges);
+        let next = self.generation.load(Ordering::Relaxed).saturating_add(1);
+        self.generation.store(next, Ordering::Release);
+    }
+
+    /// The heap holding `handle`, from `snapshot`, brought up to date first
+    /// if the list changed since.
+    fn find(&self, handle: u64, snapshot: &mut HeapSnapshot) -> Option<usize> {
+        let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
+        // A count that stopped at its top no longer tells a change: the
+        // list is read again each time rather than a stale heap trusted.
+        if snapshot.generation != generation || generation == u64::MAX {
+            self.refresh(snapshot);
+        }
+        containing_heap(&snapshot.ranges, handle)
+    }
+
+    /// The list and its count read under the same lock: a change may have
+    /// come after the count [`find`](Self::find) saw.
+    #[cold]
+    fn refresh(&self, snapshot: &mut HeapSnapshot) {
+        let ranges = self.read();
+        snapshot.ranges.clone_from(&ranges);
+        snapshot.generation = self.generation.load(std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn containing_heap(ranges: &[(u64, u64, usize)], handle: u64) -> Option<usize> {
+    let &(_, _, at) = ranges.iter().find(|&&(start, end, _)| (start..end).contains(&handle))?;
+    Some(at)
 }
 
 /// The shader-visible heap holding `handle`, and the descriptor's index.
 fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
-    // SAFETY: null, or a list published for the run.
-    let heaps = unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }?;
-    let &(_, _, at) = heaps
-        .iter()
-        .find(|&&(start, end, _)| (start..end).contains(&handle))?;
+    thread_local! {
+        static MINE: std::cell::RefCell<HeapSnapshot> = const {
+            std::cell::RefCell::new(HeapSnapshot { ranges: Vec::new(), generation: 0 })
+        };
+    }
+    let at = MINE
+        .try_with(|mine| SHADER_HEAPS.find(handle, &mut mine.borrow_mut()))
+        // A thread past its own copy's end: the list itself.
+        .unwrap_or_else(|_| containing_heap(&SHADER_HEAPS.read(), handle))?;
     // SAFETY: a heap is in the list until it is dropped, and the title
-    // writes no descriptor into a heap it is releasing ([`SHADER_HEAPS_READ`]).
+    // writes no descriptor into a heap it is releasing: a copy older than a
+    // drop names a heap only its own descriptors' callers still use.
     let heap = unsafe { &*(at as *const Heap) };
     Some((heap, heap.index(handle)?))
 }
@@ -310,7 +367,7 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read();
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
@@ -321,8 +378,11 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
 
 impl Drop for Heap {
     fn drop(&mut self) {
-        let at = std::ptr::from_ref::<Heap>(self) as usize;
-        shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        // Only those are listed: another heap's drop changes nothing.
+        if self.desc.shader_visible() {
+            let at = std::ptr::from_ref::<Heap>(self) as usize;
+            SHADER_HEAPS.change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        }
     }
 }
 
@@ -1865,7 +1925,7 @@ pub(crate) extern "system" fn create_heap(
             Err(hr) => return hr,
         }
     };
-    let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    let visible = desc.shader_visible();
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
@@ -1876,7 +1936,7 @@ pub(crate) extern "system" fn create_heap(
     });
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
-        shader_heaps_change(|heaps| heaps.push((start, start + size, at)));
+        SHADER_HEAPS.change(|heaps| heaps.push((start, start + size, at)));
     }
     object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out)
 }
@@ -2075,5 +2135,57 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+}
+
+#[cfg(test)]
+mod shader_heap_tests {
+    use super::*;
+
+    #[test]
+    fn only_shader_visible_views_and_samplers_are_listed() {
+        for kind in 0..4 {
+            for flags in [0, 2, SHADER_VISIBLE, SHADER_VISIBLE | 2] {
+                let desc = HeapDesc { kind, count: 1, flags, nodes: 0 };
+                assert_eq!(desc.shader_visible(), kind < 2 && flags & 1 != 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_threads_copy_follows_each_change_in_its_own_storage() {
+        let heaps = ShaderHeaps::default();
+        let mut mine = HeapSnapshot::default();
+        assert_eq!(heaps.find(32, &mut mine), None);
+        heaps.change(|ranges| ranges.extend([(32, 96, 1), (64, 128, 2)]));
+        assert_eq!(heaps.find(31, &mut mine), None);
+        assert_eq!(heaps.find(32, &mut mine), Some(1));
+        assert_eq!(heaps.find(95, &mut mine), Some(1));
+        assert_eq!(heaps.find(96, &mut mine), Some(2));
+        assert_eq!(heaps.find(128, &mut mine), None);
+        let storage = mine.ranges.as_ptr();
+        std::thread::scope(|s| {
+            s.spawn(|| heaps.change(|ranges| ranges.retain(|&(_, _, at)| at != 1)));
+        });
+        assert_eq!(heaps.find(32, &mut mine), None);
+        assert_eq!(heaps.find(64, &mut mine), Some(2));
+        heaps.change(|ranges| ranges.clear());
+        assert_eq!(heaps.find(64, &mut mine), None);
+        heaps.change(|ranges| ranges.push((32, 96, 3)));
+        assert_eq!(heaps.find(64, &mut mine), Some(3));
+        assert_eq!(mine.ranges.as_ptr(), storage);
+    }
+
+    #[test]
+    fn a_count_at_its_top_never_trusts_a_stale_copy() {
+        let mut heaps = ShaderHeaps::default();
+        *heaps.generation.get_mut() = u64::MAX - 1;
+        let mut mine = HeapSnapshot::default();
+        heaps.change(|ranges| ranges.push((0, 32, 1)));
+        assert_eq!(heaps.find(0, &mut mine), Some(1));
+        heaps.change(|ranges| ranges[0].2 = 2);
+        assert_eq!(heaps.find(0, &mut mine), Some(2));
+        heaps.change(|ranges| ranges.clear());
+        assert_eq!(heaps.find(0, &mut mine), None);
     }
 }

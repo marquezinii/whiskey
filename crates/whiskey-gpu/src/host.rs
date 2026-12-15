@@ -1878,8 +1878,6 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
-static HOST: OnceLock<Option<Host>> = OnceLock::new();
-
 /// The host, if it was made already: a wait that asks whether the device
 /// was removed must not make one.
 pub(crate) fn host_if_initialized() -> Option<&'static Host> {
