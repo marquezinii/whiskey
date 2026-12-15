@@ -121,6 +121,8 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         return S_OK;
     }
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    // Looked at again under the lock: a move between the two looks sets
+    // only the events it finds waiting.
     if fence.value.load(Ordering::Acquire) >= value {
         if !event.is_null() {
             set_event(event as usize);
