@@ -70,6 +70,35 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
+
+/// A reference of the layer's own to a fence, for a signal or a wait that
+/// waits its turn (a queue's held ones, a signal behind the flights in the
+/// air): the title may release the fence before the turn comes, and the
+/// fence then has to be there still for the value to be read or set.
+pub(crate) struct FenceRef(usize);
+
+impl FenceRef {
+    /// A new reference to `this`, a live fence of ours.
+    pub(crate) fn retain(this: This) -> Self {
+        object::add_ref(this);
+        Self(this as usize)
+    }
+
+    pub(crate) fn this(&self) -> This {
+        self.0 as This
+    }
+
+    /// The fence's address, for reports.
+    pub(crate) fn address(&self) -> usize {
+        self.0
+    }
+}
+
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        release(self.this());
+    }
+}
 /// The title's call: the value.
 extern "system" fn completed(this: This) -> u64 {
     let _zone = whiskey_tracy::zone_fine!("fence: completed value");
