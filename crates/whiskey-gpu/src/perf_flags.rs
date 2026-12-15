@@ -42,10 +42,13 @@ pub(crate) fn memory_look_aside() -> bool {
 /// that table's lock let go and put in under it afterwards
 /// (`WHISKEY_MAKE_OUTSIDE_LOCKS`, on unless `0`, `off`, `false` or blank):
 /// the windows of title memory outside buffers (`crate::shadow`, a 4 MiB
-/// buffer made and mapped by the driver). With the lock held, every
-/// recording thread that asks for a window, made or not, waits for the
-/// driver's call. What is handed out is the same either way; off holds the
-/// lock throughout, as before.
+/// buffer made and mapped by the driver), and the heap pieces of reserved
+/// buffers' chunks (`crate::sparse`, where a take may make a heap). With the
+/// lock held, every recording thread that asks for a window, made or not,
+/// waits for the driver's call; and every thread that takes or drops a span
+/// of a reserved buffer, and the submission, which collects the chunks to
+/// map from that table, wait for the heap. What is handed out is the same
+/// either way; off holds the lock throughout, as before.
 pub(crate) fn make_outside_locks() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
