@@ -1,8 +1,11 @@
 name: CI
 
+# Every pull request and every push to dev: the layer and the app are built and their tests
+# run. A pull request into main is also told whether merging it publishes a release (it does
+# when the version in Cargo.toml has no release yet).
 on:
   push:
-    branches: [main]
+    branches: [dev]
   pull_request:
 
 permissions:
@@ -34,7 +37,27 @@ jobs:
           restore-keys: ci-${{ runner.os }}-
 
       - name: Build the layer and the app
-        run: cargo build --locked -p yotikz -p yotikz-launcher
+        run: cargo build --locked -p whiskey -p whiskey-launcher
 
       - name: Tests that need no graphics card
-        run: cargo test --locked -p yotikz-launcher -p yotikz-core
+        run: cargo test --locked -p whiskey-launcher -p whiskey-core
+
+  release-note:
+    name: what merging publishes
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version and changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if gh release view "v$version" >/dev/null 2>&1; then
+            echo "::notice::Merging publishes no release: v$version is already out. Raise the version in Cargo.toml to publish one."
+          elif ! grep -q "^## \[$version\]" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no section for $version: add '## [$version] - <date>' with what changed."
+            exit 1
+          else
+            echo "::notice::Merging publishes Whiskey v$version."
+          fi

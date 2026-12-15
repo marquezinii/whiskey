@@ -574,6 +574,152 @@ dependencies = [
 ]
 
 [[package]]
+name = "whiskey"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "memchr",
+ "mimalloc",
+ "tracing",
+ "walkdir",
+ "whiskey-core",
+ "whiskey-game",
+ "whiskey-hle",
+ "whiskey-loader",
+ "whiskey-pe",
+ "whiskey-shader",
+ "whiskey-tracy",
+ "windows-sys",
+]
+
+[[package]]
+name = "whiskey-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "thiserror",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "whiskey-formats"
+version = "0.1.0"
+
+[[package]]
+name = "whiskey-game"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "thiserror",
+ "tracing",
+ "whiskey-core",
+ "whiskey-loader",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "whiskey-gpu"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "cc",
+ "tracing",
+ "whiskey-formats",
+ "whiskey-pipeline",
+ "whiskey-shader",
+ "whiskey-tracy",
+ "windows",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "whiskey-hle"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "libdeflater",
+ "opus-pure",
+ "tracing",
+ "whiskey-formats",
+ "whiskey-game",
+ "whiskey-gpu",
+ "whiskey-loader",
+ "whiskey-pe",
+ "whiskey-tracy",
+ "windows",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "whiskey-launcher"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "windows-sys",
+]
+
+[[package]]
+name = "whiskey-loader"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "iced-x86",
+ "thiserror",
+ "tracing",
+ "whiskey-core",
+ "whiskey-pe",
+ "whiskey-tracy",
+ "windows-sys",
+]
+
+[[package]]
+name = "whiskey-pe"
+version = "0.1.0"
+dependencies = [
+ "object",
+ "thiserror",
+]
+
+[[package]]
+name = "whiskey-pipeline"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "tracing",
+ "whiskey-core",
+ "whiskey-tracy",
+]
+
+[[package]]
+name = "whiskey-shader"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "thiserror",
+ "whiskey-tracy",
+ "windows",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "whiskey-tracy"
+version = "0.1.0"
+dependencies = [
+ "tracy-client",
+ "tracy-client-sys",
+ "windows-sys",
+]
+
+[[package]]
 name = "winapi-util"
 version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -765,146 +911,6 @@ name = "windows_x86_64_msvc"
 version = "0.53.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
-
-[[package]]
-name = "yotikz"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "clap",
- "memchr",
- "mimalloc",
- "tracing",
- "walkdir",
- "windows-sys",
- "yotikz-core",
- "yotikz-game",
- "yotikz-hle",
- "yotikz-loader",
- "yotikz-pe",
- "yotikz-shader",
- "yotikz-tracy",
-]
-
-[[package]]
-name = "yotikz-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "thiserror",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "yotikz-formats"
-version = "0.1.0"
-
-[[package]]
-name = "yotikz-game"
-version = "0.1.0"
-dependencies = [
- "memchr",
- "zlib-rs",
-]
-
-[[package]]
-name = "yotikz-gpu"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "cc",
- "tracing",
- "windows",
- "windows-sys",
- "yotikz-formats",
- "yotikz-pipeline",
- "yotikz-shader",
- "yotikz-tracy",
- "zlib-rs",
-]
-
-[[package]]
-name = "yotikz-hle"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "libdeflater",
- "opus-pure",
- "tracing",
- "windows-sys",
- "yotikz-formats",
- "yotikz-game",
- "yotikz-gpu",
- "yotikz-loader",
- "yotikz-pe",
- "yotikz-tracy",
- "zlib-rs",
-]
-
-[[package]]
-name = "yotikz-launcher"
-version = "0.1.0"
-dependencies = [
- "windows",
- "windows-sys",
-]
-
-[[package]]
-name = "yotikz-loader"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "iced-x86",
- "thiserror",
- "tracing",
- "windows-sys",
- "yotikz-core",
- "yotikz-pe",
- "yotikz-tracy",
-]
-
-[[package]]
-name = "yotikz-pe"
-version = "0.1.0"
-dependencies = [
- "object",
- "thiserror",
-]
-
-[[package]]
-name = "yotikz-pipeline"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "tracing",
- "yotikz-core",
- "yotikz-tracy",
-]
-
-[[package]]
-name = "yotikz-shader"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "thiserror",
- "windows",
- "windows-sys",
- "yotikz-tracy",
- "zlib-rs",
-]
-
-[[package]]
-name = "yotikz-tracy"
-version = "0.1.0"
-dependencies = [
- "tracy-client",
- "tracy-client-sys",
- "windows-sys",
-]
 
 [[package]]
 name = "zlib-rs"

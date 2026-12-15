@@ -21,6 +21,9 @@ pub struct Pc {
     /// Whether the card is AMD's: its shaders are then made as for NVIDIA's
     /// (`crate::play::env`, `amd_compatibility`).
     pub amd: bool,
+    /// The graphics driver's version as its maker writes it (NVIDIA's `566.36`), else as
+    /// Windows does (`32.0.15.6636`); empty if not read.
+    pub driver: String,
 }
 
 /// The PCI vendor ids of NVIDIA's and AMD's cards.
@@ -28,17 +31,32 @@ const NVIDIA: u32 = 0x10DE;
 const AMD: u32 = 0x1002;
 
 pub fn pc() -> Pc {
-    let (card, vram_mb, vendor) = card().unwrap_or_default();
-    Pc { card, vram_mb, ram_mb: ram_mb(), nvidia: vendor == NVIDIA, amd: vendor == AMD }
+    let (card, vram_mb, vendor, version) = card().unwrap_or_default();
+    Pc { card, vram_mb, ram_mb: ram_mb(), nvidia: vendor == NVIDIA, amd: vendor == AMD, driver: driver_version(vendor, version) }
 }
 
-/// The hardware adapter with the most memory of its own: its name, that memory in MB, and its
-/// maker's PCI vendor id.
-fn card() -> Option<(String, u64, u32)> {
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
+/// A driver's version from Windows' four numbers (`a.b.c.d`, 16 bits each in `packed`):
+/// NVIDIA's own is the last five digits of the last two (`32.0.15.6636` is `566.36`).
+pub fn driver_version(vendor: u32, packed: i64) -> String {
+    if packed == 0 {
+        return String::new();
+    }
+    let part = |shift: u32| (packed >> shift) & 0xFFFF;
+    if vendor == NVIDIA {
+        let digits = format!("{}{:04}", part(16) % 10, part(0));
+        return format!("{}.{}", &digits[..3], &digits[3..]);
+    }
+    format!("{}.{}.{}.{}", part(48), part(32), part(16), part(0))
+}
+
+/// The hardware adapter with the most memory of its own: its name, that memory in MB, its
+/// maker's PCI vendor id and its driver's version (Windows' four numbers in one).
+fn card() -> Option<(String, u64, u32, i64)> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIDevice, IDXGIFactory1};
+    use windows::core::Interface;
     // SAFETY: a factory of our own, released when dropped.
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
-    let mut best: Option<(String, u64, u32)> = None;
+    let mut best: Option<(String, u64, u32, i64)> = None;
     for i in 0u32.. {
         // SAFETY: an index past the last adapter is an error, which ends the loop.
         let Ok(adapter) = (unsafe { factory.EnumAdapters1(i) }) else { break };
@@ -51,7 +69,9 @@ fn card() -> Option<(String, u64, u32)> {
         if best.as_ref().is_none_or(|b| mb > b.1) {
             let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
             let name = String::from_utf16_lossy(&desc.Description[..len]).trim().to_owned();
-            best = Some((name, mb, desc.VendorId));
+            // SAFETY: a live adapter; the question is the one every driver answers with its version.
+            let version = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0);
+            best = Some((name, mb, desc.VendorId, version));
         }
     }
     best
@@ -70,20 +90,25 @@ fn ram_mb() -> u64 {
     }
 }
 
-/// The quality this PC can take.
+/// The quality a start is set up for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Preset {
+    /// Under 8 GB of video memory or 16 GB of RAM: BALANCED at a smaller picture, the upscaler
+    /// at its fastest and the cheaper arithmetic in the shaders.
+    Light,
     /// 8 GB of video memory or 16 GB of RAM: the game sees a Series S, at 1920x1080 and 30 frames
-    /// a second, with [`MEDIUM_SETTINGS`].
-    Medium,
+    /// a second, with [`BALANCED_SETTINGS`].
+    Balanced,
     /// More of both: the game sees a Series X, with its own size and settings.
-    High,
+    Quality,
 }
 
-/// The game's settings MEDIUM starts with, in the layer's settings file for the title: what held
+pub const PRESETS: [Preset; 3] = [Preset::Light, Preset::Balanced, Preset::Quality];
+
+/// The game's settings BALANCED starts with, in the layer's settings file for the title: what held
 /// 30 frames a second with no texture faults on an RTX 4060 8 GB with 15 GB of RAM (2026-12-05,
 /// Series S, 1920x1080).
-const MEDIUM_SETTINGS: &str = "\
+const BALANCED_SETTINGS: &str = "\
 ; Written by the launcher for a PC with 8 GB of video memory or 16 GB of RAM. The menu in the
 ; game (F10) changes any of it and adds the other options here.
 [untested]
@@ -92,41 +117,106 @@ mirror_quality = low
 texture_quality = low
 ";
 
+/// The game's settings QUALITY starts with: the render size the game itself uses on both consoles,
+/// two thirds of the output's each way, which DLSS and FSR call Quality. The layer's own default is
+/// half (Performance), which renders some 56% of the console's pixels and picks texture levels for
+/// that smaller size; a PC with room to spare gets the console's picture.
+const QUALITY_SETTINGS: &str = "\
+; Written by the launcher for a PC with more than 8 GB of video memory and 16 GB of RAM. The menu
+; in the game (F10) changes any of it and adds the other options here.
+[picture]
+upscaler_mode = quality
+";
+
+/// The game's settings a preset holds, as section, key and value: `default` is the game's own.
+const BALANCED_KEYS: [(&str, &str, &str); 4] = [
+    ("untested", "directional_shadow_quality", "low"),
+    ("untested", "mirror_quality", "low"),
+    ("untested", "texture_quality", "low"),
+    ("picture", "upscaler_mode", "default"),
+];
+const LIGHT_KEYS: [(&str, &str, &str); 4] = [
+    ("untested", "directional_shadow_quality", "low"),
+    ("untested", "mirror_quality", "low"),
+    ("untested", "texture_quality", "low"),
+    ("picture", "upscaler_mode", "performance"),
+];
+const QUALITY_KEYS: [(&str, &str, &str); 4] = [
+    ("untested", "directional_shadow_quality", "default"),
+    ("untested", "mirror_quality", "default"),
+    ("untested", "texture_quality", "default"),
+    ("picture", "upscaler_mode", "quality"),
+];
+
 impl Preset {
-    /// HIGH with more than 8 GB of video memory and more than 16 GB of RAM: a card sold as 8 GB
-    /// shows about 8,000 MB of its own, a PC sold with 16 GB about 15,500 MB.
+    /// QUALITY with more than 8 GB of video memory and more than 16 GB of RAM: a card sold as 8 GB
+    /// shows about 8,000 MB of its own, a PC sold with 16 GB about 15,500 MB. LIGHT under either.
     pub fn for_pc(vram_mb: u64, ram_mb: u64) -> Preset {
-        if vram_mb > 9 * 1024 && ram_mb > 20 * 1024 { Preset::High } else { Preset::Medium }
+        if vram_mb > 9 * 1024 && ram_mb > 20 * 1024 {
+            Preset::Quality
+        } else if (vram_mb > 0 && vram_mb < 7 * 1024) || (ram_mb > 0 && ram_mb < 15 * 1024) {
+            Preset::Light
+        } else {
+            Preset::Balanced
+        }
     }
 
     pub fn name(self) -> &'static str {
         match self {
-            Preset::Medium => "MEDIUM",
-            Preset::High => "HIGH",
+            Preset::Light => crate::lang::tr("Light", "Leve"),
+            Preset::Balanced => crate::lang::tr("Balanced", "Equilibrado"),
+            Preset::Quality => crate::lang::tr("Quality", "Qualidade"),
         }
     }
 
-    /// The preset's console, frame rate and output size, in `o`.
+    /// The preset's console, frame rate, output size and shader arithmetic, in `o`.
     pub fn apply(self, o: &mut Options) {
         match self {
-            Preset::Medium => {
+            Preset::Light => {
+                o.series_s = true;
+                o.frame_rate = 30;
+                o.resolution = Some("1664x936".to_owned());
+                o.fast_math = 1;
+            }
+            Preset::Balanced => {
                 o.series_s = true;
                 o.frame_rate = 30;
                 o.resolution = Some("1920x1080".to_owned());
+                o.fast_math = 0;
             }
-            Preset::High => {
+            Preset::Quality => {
                 o.series_s = false;
                 o.frame_rate = 60;
                 o.resolution = None;
+                o.fast_math = 0;
             }
         }
     }
 
-    /// The layer's settings file for the title to start with: none for HIGH (the game's own).
+    /// The preset `o` is set as, if it is one's as it stands.
+    pub fn of(o: &Options) -> Option<Preset> {
+        PRESETS.into_iter().find(|p| {
+            let mut as_preset = o.clone();
+            p.apply(&mut as_preset);
+            as_preset == *o
+        })
+    }
+
+    /// The layer's settings file for the title to start with, where it has none.
     pub fn title_settings(self) -> Option<&'static str> {
         match self {
-            Preset::Medium => Some(MEDIUM_SETTINGS),
-            Preset::High => None,
+            Preset::Light | Preset::Balanced => Some(BALANCED_SETTINGS),
+            Preset::Quality => Some(QUALITY_SETTINGS),
+        }
+    }
+
+    /// The game's settings the preset holds, to write over the file's own when the preset is
+    /// chosen by hand.
+    pub fn title_keys(self) -> &'static [(&'static str, &'static str, &'static str)] {
+        match self {
+            Preset::Light => &LIGHT_KEYS,
+            Preset::Balanced => &BALANCED_KEYS,
+            Preset::Quality => &QUALITY_KEYS,
         }
     }
 }
@@ -160,7 +250,35 @@ pub fn seed_title_settings(data: &Path, game_dir: &Path, seed: &str) -> Result<b
 
 /// The layer's settings file for the title of `game_dir`: `settings.ini` in its folder of `data`.
 fn title_settings_file(data: &Path, game_dir: &Path) -> Option<std::path::PathBuf> {
-    Some(data.join(format!("{:08X}", title_id(game_dir)?)).join("settings.ini"))
+    Some(title_file(data, title_id(game_dir)?))
+}
+
+/// The layer's settings file for the title `id`.
+pub fn title_file(data: &Path, id: u32) -> std::path::PathBuf {
+    data.join(format!("{id:08X}")).join("settings.ini")
+}
+
+/// The value of `key` in the settings file of the title `id`; `default` where it holds none.
+pub fn title_value(data: &Path, id: u32, key: &str) -> String {
+    std::fs::read_to_string(title_file(data, id))
+        .ok()
+        .and_then(|text| setting_in(&text, key))
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| "default".to_owned(), |v| v.to_ascii_lowercase())
+}
+
+/// Sets `key` to `value` in `[section]` of the settings file of the title `id`, the rest kept.
+pub fn set_title_value(data: &Path, id: u32, section: &str, key: &str, value: &str) -> Result<(), String> {
+    let file = title_file(data, id);
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    let new = with_setting(&text, section, key, value);
+    if new == text {
+        return Ok(());
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{} could not be made: {e}", dir.display()))?;
+    }
+    std::fs::write(&file, new).map_err(|e| format!("{} could not be written: {e}", file.display()))
 }
 
 /// The value of `key` in the title's settings file, if it holds one.
@@ -310,27 +428,55 @@ mod tests {
         assert_eq!(setting_in("[picture]\n", "frame_generation"), None);
     }
 
-    /// HIGH needs more of both; a card sold as 8 GB or a PC sold with 16 GB gets MEDIUM.
+    /// QUALITY needs more of both; a card sold as 8 GB or a PC sold with 16 GB gets BALANCED, less
+    /// than either LIGHT.
     #[test]
     fn the_pc_picks_the_preset() {
-        assert_eq!(Preset::for_pc(8_000, 15_500), Preset::Medium);
-        assert_eq!(Preset::for_pc(12_000, 15_500), Preset::Medium);
-        assert_eq!(Preset::for_pc(8_000, 32_000), Preset::Medium);
-        assert_eq!(Preset::for_pc(12_000, 32_000), Preset::High);
-        assert_eq!(Preset::for_pc(0, 0), Preset::Medium, "a PC not read is taken as the smallest");
+        assert_eq!(Preset::for_pc(8_000, 15_500), Preset::Balanced);
+        assert_eq!(Preset::for_pc(12_000, 15_500), Preset::Balanced);
+        assert_eq!(Preset::for_pc(8_000, 32_000), Preset::Balanced);
+        assert_eq!(Preset::for_pc(12_000, 32_000), Preset::Quality);
+        assert_eq!(Preset::for_pc(6_000, 32_000), Preset::Light);
+        assert_eq!(Preset::for_pc(8_000, 8_000), Preset::Light);
+        assert_eq!(Preset::for_pc(0, 0), Preset::Balanced, "a PC not read is taken as an average one");
     }
 
     #[test]
     fn a_preset_sets_the_console_rate_and_size() {
         let mut o = Options::default();
-        Preset::Medium.apply(&mut o);
+        Preset::Balanced.apply(&mut o);
         assert!(o.series_s);
         assert_eq!((o.frame_rate, o.resolution.as_deref()), (30, Some("1920x1080")));
-        Preset::High.apply(&mut o);
+        assert_eq!(Preset::of(&o), Some(Preset::Balanced));
+        Preset::Quality.apply(&mut o);
         assert!(!o.series_s);
-        assert_eq!((o.frame_rate, o.resolution), (60, None));
-        assert!(Preset::Medium.title_settings().unwrap().contains("\ntexture_quality = low\n"));
-        assert_eq!(Preset::High.title_settings(), None);
+        assert_eq!((o.frame_rate, o.resolution.clone()), (60, None));
+        assert_eq!(Preset::of(&o), Some(Preset::Quality));
+        o.frame_rate = 40;
+        assert_eq!(Preset::of(&o), None, "changed by hand: no preset's");
+        Preset::Light.apply(&mut o);
+        assert_eq!((o.resolution.as_deref(), o.fast_math), (Some("1664x936"), 1));
+        assert!(Preset::Balanced.title_settings().unwrap().contains("\ntexture_quality = low\n"));
+        assert!(Preset::Quality.title_settings().unwrap().contains("\n[picture]\nupscaler_mode = quality\n"));
+    }
+
+    #[test]
+    fn a_drivers_version_is_its_makers() {
+        let packed = |a: i64, b: i64, c: i64, d: i64| a << 48 | b << 32 | c << 16 | d;
+        assert_eq!(driver_version(NVIDIA, packed(32, 0, 15, 6636)), "566.36");
+        assert_eq!(driver_version(NVIDIA, packed(31, 0, 15, 3713)), "537.13");
+        assert_eq!(driver_version(AMD, packed(32, 0, 21025, 1024)), "32.0.21025.1024");
+        assert_eq!(driver_version(NVIDIA, 0), "");
+    }
+
+    #[test]
+    fn a_titles_setting_is_read_and_written_by_its_id() {
+        let data = std::env::temp_dir().join(format!("launcher-title-{}", std::process::id()));
+        assert_eq!(title_value(&data, 0x1234_ABCD, "upscaler"), "default");
+        set_title_value(&data, 0x1234_ABCD, "picture", "upscaler", "fsr").unwrap();
+        assert_eq!(title_value(&data, 0x1234_ABCD, "upscaler"), "fsr");
+        assert_eq!(std::fs::read_to_string(data.join("1234ABCD").join("settings.ini")).unwrap(), "[picture]\nupscaler = fsr\n");
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]
@@ -347,11 +493,11 @@ mod tests {
         let (game, data) = (dir.join("game"), dir.join("data"));
         std::fs::create_dir_all(&game).unwrap();
         std::fs::write(game.join("MicrosoftGame.config"), "<Game><TitleId>1234ABCD</TitleId></Game>").unwrap();
-        assert_eq!(seed_title_settings(&data, &game, MEDIUM_SETTINGS), Ok(true));
+        assert_eq!(seed_title_settings(&data, &game, BALANCED_SETTINGS), Ok(true));
         let file = data.join("1234ABCD").join("settings.ini");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), MEDIUM_SETTINGS);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), BALANCED_SETTINGS);
         std::fs::write(&file, "[picture]\nresolution = 1280x720\n").unwrap();
-        assert_eq!(seed_title_settings(&data, &game, MEDIUM_SETTINGS), Ok(false));
+        assert_eq!(seed_title_settings(&data, &game, BALANCED_SETTINGS), Ok(false));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "[picture]\nresolution = 1280x720\n");
         let _ = std::fs::remove_dir_all(&dir);
     }

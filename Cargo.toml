@@ -11,16 +11,16 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
-yotikz-core = { path = "crates/yotikz-core" }
-yotikz-pe = { path = "crates/yotikz-pe" }
-yotikz-loader = { path = "crates/yotikz-loader" }
-yotikz-hle = { path = "crates/yotikz-hle" }
-yotikz-gpu = { path = "crates/yotikz-gpu" }
-yotikz-shader = { path = "crates/yotikz-shader" }
-yotikz-formats = { path = "crates/yotikz-formats" }
-yotikz-pipeline = { path = "crates/yotikz-pipeline" }
-yotikz-game = { path = "crates/yotikz-game" }
-yotikz-tracy = { path = "crates/yotikz-tracy" }
+whiskey-core = { path = "crates/whiskey-core" }
+whiskey-pe = { path = "crates/whiskey-pe" }
+whiskey-loader = { path = "crates/whiskey-loader" }
+whiskey-hle = { path = "crates/whiskey-hle" }
+whiskey-gpu = { path = "crates/whiskey-gpu" }
+whiskey-shader = { path = "crates/whiskey-shader" }
+whiskey-formats = { path = "crates/whiskey-formats" }
+whiskey-pipeline = { path = "crates/whiskey-pipeline" }
+whiskey-game = { path = "crates/whiskey-game" }
+whiskey-tracy = { path = "crates/whiskey-tracy" }
 
 # External crates
 anyhow = "1.0.104"
@@ -43,7 +43,7 @@ libdeflater = "1"
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
-# The `yotikz` binary's global allocator (MIT; Microsoft's mimalloc, built from its C source).
+# The `whiskey` binary's global allocator (MIT; Microsoft's mimalloc, built from its C source).
 mimalloc = { version = "0.1.52", default-features = false }
 
 [workspace.lints.rust]
@@ -69,18 +69,18 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-# Across crates: every title call enters `yotikz-hle` and crosses into
-# `yotikz-gpu`, and without this nothing is inlined over that line.
+# Across crates: every title call enters `whiskey-hle` and crosses into
+# `whiskey-gpu`, and without this nothing is inlined over that line.
 lto = "thin"
 
 # The development build: release code generation plus the `diagnostics`
-# feature (`cargo build --profile diag -p yotikz --features diagnostics`),
+# feature (`cargo build --profile diag -p whiskey --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
 
 # The profiling build: release code generation plus the `tracy` feature
-# (`cargo build --profile tracy -p yotikz --features tracy`), in its own
+# (`cargo build --profile tracy -p whiskey --features tracy`), in its own
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"

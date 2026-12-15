@@ -8,7 +8,7 @@
 //! the rest of its line as written. A key left out has its default. Writing a key replaces its
 //! line and keeps every other line and comment; a key the file does not have goes at its end.
 
-/// The output sizes the layer takes (`YOTIKZ_RESOLUTION`): the game's own display modes, then the
+/// The output sizes the layer takes (`WHISKEY_RESOLUTION`): the game's own display modes, then the
 /// wide ones (21:9 and 32:9), which the layer lists for the game in place of 1664x936 and under
 /// which it lays the game's 16:9 interface in the middle.
 pub const RESOLUTIONS: [&str; 9] =
@@ -48,24 +48,132 @@ pub struct Options {
     /// Whether frame generation is on from the start (`crate::play::stream_budget` makes room for
     /// it on an 8 GB card).
     pub frame_generation: bool,
-    /// How far the translated shaders take the host's own arithmetic (`YOTIKZ_FAST_MATH`): 0 not
+    /// How far the translated shaders take the host's own arithmetic (`WHISKEY_FAST_MATH`): 0 not
     /// at all, 1 its products with zero and 16-bit conversions, 2 its plain product everywhere.
     /// Faster each step, not the console's bits everywhere.
     pub fast_math: u8,
-    /// Whether the game's window covers the screen from the start, borderless (`YOTIKZ_FULLSCREEN`);
+    /// Whether the game's window covers the screen from the start, borderless (`WHISKEY_FULLSCREEN`);
     /// Alt+Enter switches in the game either way.
     pub fullscreen: bool,
-    /// Whether the graphics card traces the game's rays (`YOTIKZ_RAY_TRACING=0` when off): off, the
+    /// Whether the graphics card traces the game's rays (`WHISKEY_RAY_TRACING=0` when off): off, the
     /// game's ray-traced effects are not drawn, for a card whose ray tracing stops answering.
     pub ray_tracing: bool,
     /// Whether an AMD card's shaders are made as for NVIDIA's, in waves of 32 lanes
-    /// (`YOTIKZ_HOST_MAX_WAVE`), not in AMD's waves of 64, under which AMD's compiler crashed.
+    /// (`WHISKEY_HOST_MAX_WAVE`), not in AMD's waves of 64, under which AMD's compiler crashed.
     pub amd_compatibility: bool,
     /// Whether the game waits at its start only for the shader pipelines it draws with at first
-    /// (`YOTIKZ_SHADER_WAIT=needed`), the rest made while it plays; by default it waits for every
+    /// (`WHISKEY_SHADER_WAIT=needed`), the rest made while it plays; by default it waits for every
     /// one it creates, so that nothing is made in play.
     pub shader_wait_needed: bool,
+    /// Whether the threads the game records its drawing on run above this PC's other work
+    /// (`WHISKEY_RECORD_PRIORITY=1`): steadier frames in busy scenes on 6- and 8-core processors.
+    pub record_priority: bool,
+    /// Whether the number of those threads follows the processor (`WHISKEY_SUBRENDER_WORKERS=auto`:
+    /// 6 on up to 12 hardware threads, 7 on up to 15, 8 above), not always the most (8).
+    pub recording_threads_auto: bool,
+    /// Whether each picture waits for the screen (`WHISKEY_VSYNC=1`): no tearing on a screen of
+    /// a fixed rate, at the cost of a little delay.
+    pub vsync: bool,
+    /// Whether the layer's clock is kept a little under the screen's rate (`WHISKEY_FRAME_CAP=vrr`),
+    /// so a G-Sync or FreeSync screen stays in its range.
+    pub vrr: bool,
+    /// The textures' sharpness under an upscaler (`WHISKEY_MIP_BIAS`): the title's own, or
+    /// finer levels the smaller the game renders.
+    pub mip_bias: MipBias,
+    /// Anisotropic filtering forced on the title's textures (`WHISKEY_ANISO`): 0 its own, or 2,
+    /// 4, 8 or 16.
+    pub anisotropy: u8,
+    /// DLSS's model (`WHISKEY_DLSS_PRESET`): none is the layer's own choice.
+    pub dlss_preset: Option<char>,
+    /// The symbols the game's button prompts show.
+    pub pad_symbols: PadSymbols,
+    /// A DualSense's adaptive triggers, light bar and the PS5's own rumble.
+    pub adaptive_triggers: bool,
+    /// How strong the triggers' effects are: 0 strong (the game's own), 1 medium, 2 weak.
+    pub trigger_strength: u8,
+    /// A DualSense's haptics (its actuators play the game's own haptic sounds).
+    pub haptics: bool,
+    /// What a PlayStation pad's touchpad does.
+    pub touchpad: Touchpad,
+    /// Whether the mods in the `mods` folder are loaded with the game (`WHISKEY_NO_MODS=1` when
+    /// off).
+    pub mods: bool,
+    /// The layer's performance panel shown from the start, compact (`WHISKEY_PERF_OVERLAY`); F9 goes
+    /// from compact to detailed to hidden in the game either way.
+    pub performance_panel: bool,
+    /// The game's priority among this PC's programs.
+    pub priority: Priority,
+    /// What the launcher does once the game has started.
+    pub after_launch: AfterLaunch,
+    /// The launcher's language.
+    pub language: Language,
+    /// Whether the launcher looks for a new version of itself, and of the mods it installed, when
+    /// it starts.
+    pub check_updates: bool,
+    /// Whether a mod the launcher installed is updated by itself when a new version of it is
+    /// found.
+    pub update_mods: bool,
+    /// More arguments for the game itself, as written, after the launcher's own.
+    pub extra_args: String,
 }
+
+/// The textures' sharpness under an upscaler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MipBias {
+    Off,
+    /// Half of what the render size asks for: less shimmer on fine patterns.
+    Soft,
+    Auto,
+}
+
+/// The symbols the game's button prompts show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PadSymbols {
+    /// Those of the device last used.
+    Auto,
+    Xbox,
+    PlayStation,
+}
+
+/// What a PlayStation pad's touchpad does beside its click.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Touchpad {
+    /// The map's pan and zoom, and swipes for the direction pad in play.
+    On,
+    /// The map's pan and zoom only.
+    Map,
+    /// As `On`, and a click on its right half is Menu.
+    Split,
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Priority {
+    Normal,
+    High,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterLaunch {
+    Minimize,
+    Close,
+    Keep,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Language {
+    /// Windows' own.
+    Auto,
+    English,
+    Portuguese,
+}
+
+/// The anisotropic filtering levels offered; 0 is the title's own.
+pub const ANISOTROPY: [u8; 5] = [0, 2, 4, 8, 16];
+
+/// DLSS's models offered: the layer's own choice, then the two the current DLSS has for a
+/// game's picture (K, the older transformer model; M, the newer one).
+pub const DLSS_PRESETS: [Option<char>; 3] = [None, Some('k'), Some('m')];
 
 impl Default for Options {
     fn default() -> Options {
@@ -84,6 +192,26 @@ impl Default for Options {
             ray_tracing: true,
             amd_compatibility: true,
             shader_wait_needed: false,
+            record_priority: false,
+            recording_threads_auto: false,
+            vsync: false,
+            vrr: false,
+            mip_bias: MipBias::Off,
+            anisotropy: 0,
+            dlss_preset: None,
+            pad_symbols: PadSymbols::Auto,
+            adaptive_triggers: true,
+            trigger_strength: 0,
+            haptics: true,
+            touchpad: Touchpad::On,
+            mods: true,
+            performance_panel: false,
+            priority: Priority::Normal,
+            after_launch: AfterLaunch::Minimize,
+            language: Language::Auto,
+            check_updates: true,
+            update_mods: true,
+            extra_args: String::new(),
         }
     }
 }
@@ -167,6 +295,83 @@ amd_compatibility = on
 ; few thousand it draws with at first, a few minutes on a first start; the rest are prepared
 ; while you play, a late one costing a short pause).
 shader_wait = all
+
+; For busy scenes (traffic, crowds) on a 6- or 8-core processor. record_priority: on runs the
+; threads the game records its drawing on above this PC's other work (off or on).
+; recording_threads: auto sizes their number to the processor (6 on up to 12 hardware threads, 7
+; on up to 15, 8 above), default always uses 8. Try them one at a time, in the same busy place.
+record_priority = off
+recording_threads = default
+
+; Each picture waits for the screen: off or on. On, a screen of a fixed rate shows no tearing, with
+; a little more delay between the pad and the picture. Leave it off on a screen with G-Sync or
+; FreeSync.
+vsync = off
+
+; For a G-Sync or FreeSync screen: on keeps the frame rate a little under the screen's own rate,
+; so the screen stays in the range where it follows the game (no tearing, no VSync delay). Leave
+; vsync off with it.
+vrr = off
+
+; The textures' sharpness when DLSS or FSR renders the game smaller than the screen: off (the
+; game's own), soft, or auto (finer texture levels the smaller the game renders, as the upscalers'
+; makers advise). Sharper ground and walls at a distance; fine patterns can shimmer more.
+mip_bias = off
+
+; Anisotropic filtering forced on the game's textures: off (the game's own), or 2, 4, 8 or 16.
+; Sharper textures seen at a slant (roads, floors), for a little of the graphics card's time.
+anisotropy = off
+
+; DLSS's model: default (the layer's choice), k or m. Both are transformer models; k is the older
+; and lighter on the card, m the newer.
+dlss_preset = default
+
+; The symbols on the game's button prompts: auto (those of the pad last used), xbox or
+; playstation.
+pad_symbols = auto
+
+; A DualSense's adaptive triggers, with its light bar and the PS5's own rumble: on or off.
+adaptive_triggers = on
+
+; How strong the adaptive triggers' effects are: strong (the game's own), medium or weak.
+trigger_strength = strong
+
+; A DualSense's haptics, the game's own haptic sounds on its actuators: on or off. They need the
+; pad on a USB cable.
+haptics = on
+
+; A PlayStation pad's touchpad: on (pan and zoom on the map, swipes for the direction pad), map
+; (the map only), split (as on, and a click on its right half is Menu) or off. Its click is View
+; in every case.
+touchpad = on
+
+; The mods in the mods folder (beside this file), loaded with the game: on or off. Off plays the
+; game as it is without removing them.
+mods = on
+
+; The layer's performance panel shown from the start: off or on. In the game F9 goes from compact to
+; detailed to hidden.
+performance_panel = off
+
+; The game's priority among this PC's programs: normal or high.
+priority = normal
+
+; What the launcher does once the game has started: minimize, close or keep (stay open).
+after_launch = minimize
+
+; The launcher's language: auto (Windows' own), en or pt-br.
+language = auto
+
+; Whether the launcher looks for a new version of itself and of the mods it installed when it
+; starts (it asks GitHub, and sends nothing of yours): on or off.
+check_updates = on
+
+; Whether a mod the launcher installed is updated by itself when its author publishes a new
+; version (found when the launcher looks for updates): on or off.
+update_mods = on
+
+; More arguments for the game itself, as written, after the launcher's own. Empty by default.
+extra_args =
 ";
 
 impl Options {
@@ -185,6 +390,10 @@ impl Options {
             if key == "game_dir" {
                 // The rest of its line as written: a folder's name may hold a ; or a #.
                 o.game_dir = value.trim().trim_matches('"').to_owned();
+                continue;
+            }
+            if key == "extra_args" {
+                o.extra_args = value.trim().to_owned();
                 continue;
             }
             let value = value.split([';', '#']).next().unwrap_or("").trim().to_ascii_lowercase();
@@ -281,7 +490,97 @@ impl Options {
                         _ => return Err(format!("shader_wait is needed or all, not {value}")),
                     }
                 }
-                _ => return Err(format!("not an option: {line}")),
+                "vsync" => o.vsync = on_off("vsync", &value)?,
+                "record_priority" => o.record_priority = on_off("record_priority", &value)?,
+                "recording_threads" => {
+                    o.recording_threads_auto = match value.as_str() {
+                        "auto" => true,
+                        "default" => false,
+                        _ => return Err(format!("recording_threads is default or auto, not {value}")),
+                    }
+                }
+                "vrr" => o.vrr = on_off("vrr", &value)?,
+                "trigger_strength" => {
+                    o.trigger_strength = match value.as_str() {
+                        "strong" => 0,
+                        "medium" => 1,
+                        "weak" => 2,
+                        _ => return Err(format!("trigger_strength is strong, medium or weak, not {value}")),
+                    }
+                }
+                "mip_bias" => {
+                    o.mip_bias = match value.as_str() {
+                        "off" => MipBias::Off,
+                        "soft" => MipBias::Soft,
+                        "auto" => MipBias::Auto,
+                        _ => return Err(format!("mip_bias is off, soft or auto, not {value}")),
+                    }
+                }
+                "anisotropy" => {
+                    o.anisotropy = match value.as_str() {
+                        "off" => 0,
+                        v => v
+                            .parse()
+                            .ok()
+                            .filter(|n| ANISOTROPY.contains(n))
+                            .ok_or_else(|| format!("anisotropy is off, 2, 4, 8 or 16, not {value}"))?,
+                    }
+                }
+                "dlss_preset" => {
+                    o.dlss_preset = match value.as_str() {
+                        "default" => None,
+                        v if v.len() == 1 && DLSS_PRESETS.contains(&v.chars().next()) => v.chars().next(),
+                        _ => return Err(format!("dlss_preset is default, k or m, not {value}")),
+                    }
+                }
+                "pad_symbols" => {
+                    o.pad_symbols = match value.as_str() {
+                        "auto" => PadSymbols::Auto,
+                        "xbox" => PadSymbols::Xbox,
+                        "playstation" => PadSymbols::PlayStation,
+                        _ => return Err(format!("pad_symbols is auto, xbox or playstation, not {value}")),
+                    }
+                }
+                "adaptive_triggers" => o.adaptive_triggers = on_off("adaptive_triggers", &value)?,
+                "haptics" => o.haptics = on_off("haptics", &value)?,
+                "touchpad" => {
+                    o.touchpad = match value.as_str() {
+                        "on" => Touchpad::On,
+                        "map" => Touchpad::Map,
+                        "split" => Touchpad::Split,
+                        "off" => Touchpad::Off,
+                        _ => return Err(format!("touchpad is on, map, split or off, not {value}")),
+                    }
+                }
+                "mods" => o.mods = on_off("mods", &value)?,
+                "performance_panel" => o.performance_panel = on_off("performance_panel", &value)?,
+                "priority" => {
+                    o.priority = match value.as_str() {
+                        "normal" => Priority::Normal,
+                        "high" => Priority::High,
+                        _ => return Err(format!("priority is normal or high, not {value}")),
+                    }
+                }
+                "after_launch" => {
+                    o.after_launch = match value.as_str() {
+                        "minimize" => AfterLaunch::Minimize,
+                        "close" => AfterLaunch::Close,
+                        "keep" => AfterLaunch::Keep,
+                        _ => return Err(format!("after_launch is minimize, close or keep, not {value}")),
+                    }
+                }
+                "language" => {
+                    o.language = match value.as_str() {
+                        "auto" => Language::Auto,
+                        "en" => Language::English,
+                        "pt-br" | "pt" => Language::Portuguese,
+                        _ => return Err(format!("language is auto, en or pt-br, not {value}")),
+                    }
+                }
+                "check_updates" => o.check_updates = on_off("check_updates", &value)?,
+                "update_mods" => o.update_mods = on_off("update_mods", &value)?,
+                // A key of another version of the launcher: its line is kept as it is.
+                _ => {}
             }
         }
         Ok(o)
@@ -304,6 +603,74 @@ impl Options {
             ("ray_tracing", if self.ray_tracing { "on" } else { "off" }.to_owned()),
             ("amd_compatibility", if self.amd_compatibility { "on" } else { "off" }.to_owned()),
             ("shader_wait", if self.shader_wait_needed { "needed" } else { "all" }.to_owned()),
+            ("record_priority", on(self.record_priority)),
+            ("recording_threads", if self.recording_threads_auto { "auto" } else { "default" }.to_owned()),
+            ("vsync", on(self.vsync)),
+            ("vrr", on(self.vrr)),
+            ("trigger_strength", ["strong", "medium", "weak"][usize::from(self.trigger_strength.min(2))].to_owned()),
+            (
+                "mip_bias",
+                match self.mip_bias {
+                    MipBias::Off => "off",
+                    MipBias::Soft => "soft",
+                    MipBias::Auto => "auto",
+                }
+                .to_owned(),
+            ),
+            ("anisotropy", if self.anisotropy == 0 { "off".to_owned() } else { self.anisotropy.to_string() }),
+            ("dlss_preset", self.dlss_preset.map_or_else(|| "default".to_owned(), |p| p.to_string())),
+            (
+                "pad_symbols",
+                match self.pad_symbols {
+                    PadSymbols::Auto => "auto",
+                    PadSymbols::Xbox => "xbox",
+                    PadSymbols::PlayStation => "playstation",
+                }
+                .to_owned(),
+            ),
+            ("adaptive_triggers", on(self.adaptive_triggers)),
+            ("haptics", on(self.haptics)),
+            (
+                "touchpad",
+                match self.touchpad {
+                    Touchpad::On => "on",
+                    Touchpad::Map => "map",
+                    Touchpad::Split => "split",
+                    Touchpad::Off => "off",
+                }
+                .to_owned(),
+            ),
+            ("mods", on(self.mods)),
+            ("performance_panel", on(self.performance_panel)),
+            (
+                "priority",
+                match self.priority {
+                    Priority::Normal => "normal",
+                    Priority::High => "high",
+                }
+                .to_owned(),
+            ),
+            (
+                "after_launch",
+                match self.after_launch {
+                    AfterLaunch::Minimize => "minimize",
+                    AfterLaunch::Close => "close",
+                    AfterLaunch::Keep => "keep",
+                }
+                .to_owned(),
+            ),
+            (
+                "language",
+                match self.language {
+                    Language::Auto => "auto",
+                    Language::English => "en",
+                    Language::Portuguese => "pt-br",
+                }
+                .to_owned(),
+            ),
+            ("check_updates", on(self.check_updates)),
+            ("update_mods", on(self.update_mods)),
+            ("extra_args", self.extra_args.clone()),
         ]
     }
 
@@ -316,9 +683,23 @@ impl Options {
         text
     }
 
-    /// The store ids of the add-ons owned, as `YOTIKZ_OWNED` takes them.
+    /// The store ids of the add-ons owned, as `WHISKEY_OWNED` takes them.
     pub fn owned_ids(&self) -> Vec<&'static str> {
         ADDONS.iter().filter(|(name, _, _)| self.licenses.iter().any(|l| l == name)).map(|&(_, id, _)| id).collect()
+    }
+}
+
+/// A switch's value as the file writes it.
+fn on(yes: bool) -> String {
+    if yes { "on" } else { "off" }.to_owned()
+}
+
+/// A switch's value read: on or off.
+fn on_off(key: &str, value: &str) -> Result<bool, String> {
+    match value {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("{key} is on or off, not {value}")),
     }
 }
 
@@ -412,11 +793,29 @@ mod tests {
             "console = series-z",
             "intro = maybe",
             "mouse_keyboard = yes",
-            "upscaler = dlss",
+            "anisotropy = 3",
+            "dlss_preset = z",
+            "language = klingon",
             "frame_rate",
         ] {
             assert!(Options::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    /// A key this version does not know (another version's) is left alone, its line kept.
+    #[test]
+    fn a_key_of_another_version_is_kept() {
+        let file = "frame_rate = 30\nsomething_new = 7\n";
+        let o = Options::parse(file).unwrap();
+        assert_eq!(o.frame_rate, 30);
+        assert!(o.write_into(file).contains("\nsomething_new = 7\n"));
+    }
+
+    #[test]
+    fn the_games_own_arguments_are_kept_as_written() {
+        let o = Options::parse("extra_args = -foo \"a b\" ; not a comment\n").unwrap();
+        assert_eq!(o.extra_args, "-foo \"a b\" ; not a comment");
+        assert_eq!(Options::parse(&o.write_into("")), Ok(o));
     }
 
     #[test]
@@ -436,6 +835,26 @@ mod tests {
             ray_tracing: false,
             amd_compatibility: false,
             shader_wait_needed: true,
+            record_priority: true,
+            recording_threads_auto: true,
+            vsync: true,
+            vrr: true,
+            trigger_strength: 2,
+            mip_bias: MipBias::Auto,
+            anisotropy: 16,
+            dlss_preset: Some('k'),
+            pad_symbols: PadSymbols::PlayStation,
+            adaptive_triggers: false,
+            haptics: false,
+            touchpad: Touchpad::Split,
+            mods: false,
+            performance_panel: true,
+            priority: Priority::High,
+            after_launch: AfterLaunch::Close,
+            language: Language::Portuguese,
+            check_updates: false,
+            update_mods: false,
+            extra_args: "-benchmark".to_owned(),
         };
         let text = o.write_into("");
         assert_eq!(Options::parse(&text), Ok(o.clone()));

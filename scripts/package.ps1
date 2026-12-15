@@ -1,17 +1,17 @@
 # Makes the package people download, in one folder:
 #
-#   Yotikz.exe                the app (apps\launcher): finds the game, sets the PC up, PLAY
-#   bin\yotikz.exe            the layer
+#   Whiskey.exe               the app (apps\launcher): finds the game, sets the PC up, PLAY
+#   bin\whiskey.exe           the layer
 #   bin\shader-replace\       the replacement shaders, compiled by the layer's build
 #   bin\pipeline-lists\       what the runs it was made from drew with (pipeline-lists\README.md)
 #   bin\D3D12\                Microsoft's Agility SDK runtime, which the layer's device needs
 #   bin\SDL3.dll              SDL, for pads
 #   bin\msvcp140.dll ...      Microsoft's Visual C++ runtime
-#   LICENSE, README.md, CREDITS.md, THIRD-PARTY-NOTICES.md (the redistributables' terms)
+#   LICENSE, README.md, CREDITS.md, CHANGELOG.md, THIRD-PARTY-NOTICES.md (the redistributables' terms)
 #
 # DLSS, Streamline and FSR are not in it: the app downloads them from NVIDIA's and AMD's own
 # repositories when the user agrees. What runs write (cache\, data\, logs\, options.ini,
-# bindings.ini) is made beside Yotikz.exe at the first start.
+# bindings.ini) is made beside Whiskey.exe at the first start.
 #
 #   scripts\package.ps1 -Redist <folder> -Out <folder> [-Target target\release]
 #
@@ -30,8 +30,8 @@ $built = Join-Path $root $Target
 $bin = Join-Path $Out 'bin'
 
 $needed = @(
-    @{ from = Join-Path $built 'yotikz-launcher.exe'; to = Join-Path $Out 'Yotikz.exe' }
-    @{ from = Join-Path $built 'yotikz.exe'; to = Join-Path $bin 'yotikz.exe' }
+    @{ from = Join-Path $built 'whiskey-launcher.exe'; to = Join-Path $Out 'Whiskey.exe' }
+    @{ from = Join-Path $built 'whiskey.exe'; to = Join-Path $bin 'whiskey.exe' }
     @{ from = Join-Path $Redist 'D3D12\D3D12Core.dll'; to = Join-Path $bin 'D3D12\D3D12Core.dll' }
     @{ from = Join-Path $Redist 'D3D12\d3d12SDKLayers.dll'; to = Join-Path $bin 'D3D12\d3d12SDKLayers.dll' }
     @{ from = Join-Path $Redist 'SDL3.dll'; to = Join-Path $bin 'SDL3.dll' }
@@ -41,6 +41,7 @@ $needed = @(
     @{ from = Join-Path $root 'LICENSE'; to = Join-Path $Out 'LICENSE' }
     @{ from = Join-Path $root 'README.md'; to = Join-Path $Out 'README.md' }
     @{ from = Join-Path $root 'CREDITS.md'; to = Join-Path $Out 'CREDITS.md' }
+    @{ from = Join-Path $root 'CHANGELOG.md'; to = Join-Path $Out 'CHANGELOG.md' }
     @{ from = Join-Path $root 'THIRD-PARTY-NOTICES.md'; to = Join-Path $Out 'THIRD-PARTY-NOTICES.md' }
 )
 $absent = @($needed | Where-Object { -not (Test-Path -LiteralPath $_.from) } | ForEach-Object { $_.from })
@@ -57,4 +58,4 @@ $count = @(Get-ChildItem -LiteralPath $replace -Filter '*.dxil').Count
 $lists = Join-Path $bin 'pipeline-lists'
 New-Item -ItemType Directory -Force $lists | Out-Null
 Copy-Item -Path (Join-Path $root 'pipeline-lists\*.txt') -Destination $lists -Force
-Write-Host "package in ${Out}: Yotikz.exe, bin\yotikz.exe, $count replacement shaders, the pipeline lists"
+Write-Host "package in ${Out}: Whiskey.exe, bin\whiskey.exe, $count replacement shaders, the pipeline lists"

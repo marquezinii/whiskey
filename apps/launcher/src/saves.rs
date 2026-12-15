@@ -1,12 +1,12 @@
-//! Saves from another launcher: the game's saves another install of the layer kept (larp's, an
-//! earlier Yotikz's, another fork's), found on this PC or in a folder the user picks, copied into
+//! Saves from another launcher: the game's saves another install of the layer kept (larp's,
+//! VODKA's, Yotikz's, an earlier Whiskey's, another fork's), found on this PC or in a folder the user picks, copied into
 //! this install's so the game goes on where it was left.
 //!
 //! Every install of the layer keeps them alike, in its data folder: `saves\<player>\<service
 //! configuration>\<container>`, the configuration's folder named after the title (as
 //! `00000000-0000-0000-0000-00007952987a`). A container is a folder of versions (`v<N>\`, the
 //! highest the container, its `manifest` holding the container's name) or, from older builds, of
-//! one file per blob, which the layer moves to versions on sight (`yotikz_hle` xgamesave). A
+//! one file per blob, which the layer moves to versions on sight (`whiskey_hle` xgamesave). A
 //! container is the same one in two installs by that name, whatever its folder is called.
 //!
 //! An import puts each container the other install has in place of this one's of the same name,
@@ -19,7 +19,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-/// The layer's player (`yotikz_hle` xuser `XUID`), whose folder the game reads.
+/// The layer's player (`whiskey_hle` xuser `XUID`), whose folder the game reads.
 const PLAYER: &str = "0009000000000001";
 
 /// The game's title id, where its folder's manifest cannot be read (not found yet).
@@ -255,6 +255,18 @@ pub fn import(from: &Found, ours: &Path, stamp: &str) -> Result<Imported, String
     Ok(Imported { containers, aside })
 }
 
+/// Copies this install's whole `saves` folder (the one `ours`, its configuration folder, is in)
+/// beside it as `saves-backup-<stamp>`: the copy's path, or none where there is no save yet.
+pub fn backup(ours: &Path, stamp: &str) -> Result<Option<PathBuf>, String> {
+    let saves = ours.ancestors().nth(2).ok_or("this install's saves folder is not known")?;
+    if newest(saves) == SystemTime::UNIX_EPOCH {
+        return Ok(None);
+    }
+    let to = saves.with_file_name(format!("saves-backup-{stamp}"));
+    copy(saves, &to).map_err(|e| format!("the saves could not be copied to {}: {e}", to.display()))?;
+    Ok(Some(to))
+}
+
 /// Copies folder `from` to `to` with all it holds, but a version the layer had not finished
 /// (`.new`).
 fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -329,7 +341,7 @@ mod tests {
         // The older layout: a folder per container named by its name, a file per blob.
         std::fs::create_dir_all(other.join("Player")).unwrap();
         std::fs::write(other.join("Player").join("blob"), b"player").unwrap();
-        let mine = ours(&root.join("yotikz").join("data"), ID);
+        let mine = ours(&root.join("whiskey").join("data"), ID);
         container(&mine, "SARC0015~f3ad35e1a05a7da0", "SARC0015", 67, b"older");
         container(&mine, "Player~333dc56ddffd8ea0", "Player", 40, b"older player");
         container(&mine, "SARC0016~0000000000000000", "SARC0016", 3, b"a slot the other has not");
@@ -349,6 +361,19 @@ mod tests {
         let aside = done.aside.expect("this install's saves put aside");
         assert!(aside.ends_with("saves-before-import-2026-12-11-0300"));
         assert!(aside.join(PLAYER).join(configuration(ID)).join("SARC0015~f3ad35e1a05a7da0").join("v67").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_backup_is_a_dated_copy_beside_the_saves() {
+        let root = scratch("backup");
+        let mine = ours(&root.join("data"), ID);
+        assert_eq!(backup(&mine, "2026-12-15-1000"), Ok(None), "no save yet");
+        container(&mine, "SARC0015~f3ad35e1a05a7da0", "SARC0015", 4, b"mine");
+        let to = backup(&mine, "2026-12-15-1000").unwrap().expect("a copy");
+        assert!(to.ends_with("saves-backup-2026-12-15-1000"));
+        assert!(to.join(PLAYER).join(configuration(ID)).join("SARC0015~f3ad35e1a05a7da0").join("v4").join("0").is_file());
+        assert!(mine.join("SARC0015~f3ad35e1a05a7da0").join("v4").exists(), "the saves stay");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -6,12 +6,12 @@ body:
       value: |
         **Do not post game files, copyrighted footage, or links to either.**
 
-        Yotikz is made for average PCs (8 GB graphics cards, 16 GB of RAM). Ideas that make it run better on them are the most welcome.
+        Whiskey is made for average PCs (8 GB graphics cards, 16 GB of RAM). Ideas that make it run better on them are the most welcome.
   - type: textarea
     id: idea
     attributes:
       label: The idea
-      description: What should Yotikz do, or do differently?
+      description: What should Whiskey do, or do differently?
     validations:
       required: true
   - type: textarea

@@ -1,6 +1,9 @@
-# The repository is text-only by policy (see docs/asset-policy.md).
+# The repository is text but for the brand's own pictures; nothing of any game is in it.
 * text=auto eol=lf
 *.cmd text eol=crlf
 *.ps1 text eol=crlf
 *.png binary
 *.ico binary
+*.bmp binary
+*.a8 binary
+*.nsi text eol=crlf

@@ -1,6 +1,6 @@
 # Third-party notices
 
-The Yotikz package carries these files, which are not Yotikz's and are not under its licence.
+The Whiskey package carries these files, which are not Whiskey's and are not under its licence.
 Each is distributed unmodified, under its own terms.
 
 ## Microsoft DirectX 12 Agility SDK
@@ -9,7 +9,7 @@ Each is distributed unmodified, under its own terms.
 package (version 1.620.2) on nuget.org. They are Microsoft's software, distributed as the package's
 licence allows for distributable code. Microsoft's licence terms for them apply to you and protect
 Microsoft: see the `LICENSE.txt` of the package at
-https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2. Yotikz is not made, supported or
+https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2. Whiskey is not made, supported or
 endorsed by Microsoft.
 
 ## Microsoft Visual C++ runtime

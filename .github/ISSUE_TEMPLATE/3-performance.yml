@@ -8,13 +8,13 @@ body:
       value: |
         **Do not post game files, copyrighted footage, or links to either.** No attached game data, no gameplay or cutscene videos, no download links. Such posts are removed.
         
-        For low frame rates, stutters and long loads. Press F3 in the game for the frame rate panel.
+        For low frame rates, stutters and long loads. Press F9 in the game for the performance panel.
         Search the [open issues](../issues) first; if yours is there, add your logs to it instead.
   - type: textarea
     id: what
     attributes:
       label: What you see
-      description: "The frame rate (from F3) and where: a menu, a cutscene, indoors, the open world. Whether shaders were preloaded."
+      description: "The frame rate (from F9) and where: a menu, a cutscene, indoors, the open world. Whether shaders were preloaded."
     validations:
       required: true
   - type: input
@@ -34,24 +34,24 @@ body:
   - type: input
     id: release
     attributes:
-      label: Yotikz release or commit
-      description: F3 shows it on the panel (BUILD ...).
-      placeholder: v2026.11.28.03
+      label: Whiskey release or commit
+      description: The launcher shows it at the bottom left, and on its System page.
+      placeholder: v0.1.0
     validations:
       required: true
   - type: textarea
     id: settings
     attributes:
       label: Settings
-      description: Series X or S, resolution, DLSS mode, frame generation, ray tracing, and anything else you changed in F1.
+      description: Series X or S, resolution, DLSS mode, frame generation, ray tracing, and anything else you changed in the launcher or in the game's menu (F10).
   - type: textarea
     id: logs
     attributes:
       label: Logs
       description: |
         Drag both files into this box so they are attached. Please do not paste the text of a log: long pasted logs make the page slow to load for everyone. Paste `%LOCALAPPDATA%` into the address bar of File Explorer to get there.
-        1. The play log: `logs\play.log` in the Yotikz folder (*Open logs* in the app opens the folder). Start the game again only after you saved it: each start writes it anew.
-        2. The crash log, if there is one: `data\<title id>\crashes.log` in the Yotikz folder.
+        1. The play log: `logs\play.log` in the Whiskey folder (*System*, *Logs* in the app opens the folder; *Help*, *Support bundle* packs it without your name). Start the game again only after you saved it: each start writes it anew.
+        2. The crash log, if there is one: `data\<title id>\crashes.log` in the Whiskey folder.
     validations:
       required: true
   - type: dropdown

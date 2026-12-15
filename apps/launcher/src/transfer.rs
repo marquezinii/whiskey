@@ -1,4 +1,4 @@
-//! Transfer from an earlier Yotikz: what an older install of this launcher kept, brought into this
+//! Transfer from an earlier Whiskey: what an older install of this launcher kept, brought into this
 //! one in one go, so a new version unpacked into a folder of its own starts where the old one
 //! was. Its options (`options.ini`), key bindings (`bindings.ini`) and background picture are
 //! copied; its data (the saves, the game's settings, its storage) copied in place of this one's;
@@ -7,8 +7,8 @@
 //! copied, where both folders are on one drive (gigabytes: the translated shaders, the compiled
 //! pipelines and the decompressed game files, which a first start otherwise makes again).
 //!
-//! An earlier install is a folder with the launcher's program (`Yotikz.exe`), the layer's
-//! (`bin\yotikz.exe`) and an `options.ini` or a `data` folder, other than this one. This
+//! An earlier install is a folder with the launcher's program (`Whiskey.exe`, or `Yotikz.exe`, the
+//! launcher Whiskey started from), the layer's (`bin\whiskey.exe`, `bin\yotikz.exe`) and an `options.ini` or a `data` folder, other than this one. This
 //! install's data, where it holds saves already, is copied aside first
 //! (`data-before-transfer-<date>`); a cache of this install's own is kept, the old one left
 //! where it is.
@@ -29,10 +29,13 @@ pub struct Earlier {
     pub used: SystemTime,
 }
 
-/// Whether `dir` is an install of this launcher's.
+/// The launchers whose installs are laid out as this one's, each with its layer's program in
+/// `bin\`: Whiskey, and Yotikz, which Whiskey started from (same options, data and caches).
+const LAUNCHERS: [(&str, &str); 2] = [("Whiskey.exe", "whiskey.exe"), ("Yotikz.exe", "yotikz.exe")];
+
+/// Whether `dir` is an install of this launcher's, or of one laid out as it.
 pub fn is_install(dir: &Path) -> bool {
-    dir.join("Yotikz.exe").is_file()
-        && dir.join("bin").join("yotikz.exe").is_file()
+    LAUNCHERS.iter().any(|(launcher, layer)| dir.join(launcher).is_file() && dir.join("bin").join(layer).is_file())
         && (dir.join("options.ini").is_file() || dir.join("data").is_dir())
 }
 
@@ -261,8 +264,8 @@ mod tests {
 
     fn install(dir: &Path) {
         std::fs::create_dir_all(dir.join("bin")).unwrap();
-        std::fs::write(dir.join("Yotikz.exe"), b"").unwrap();
-        std::fs::write(dir.join("bin").join("yotikz.exe"), b"").unwrap();
+        std::fs::write(dir.join("Whiskey.exe"), b"").unwrap();
+        std::fs::write(dir.join("bin").join("whiskey.exe"), b"").unwrap();
     }
 
     fn write(path: &Path, text: &str) {
@@ -273,7 +276,7 @@ mod tests {
     #[test]
     fn everything_comes_over_and_this_installs_saves_are_put_aside() {
         let root = scratch("all");
-        let (old, new) = (root.join("yotikz-old"), root.join("yotikz-new"));
+        let (old, new) = (root.join("whiskey-old"), root.join("whiskey-new"));
         install(&old);
         install(&new);
         write(&old.join("options.ini"), "; mine\nframe_rate = 30\nfast_math = on\n");
@@ -296,6 +299,19 @@ mod tests {
         assert!(aside.ends_with("data-before-transfer-2026-12-11-1200"));
         assert!(aside.join("7952987A").join("saves").join("u").join("c").join("v1").join("0").is_file());
         assert!(new.join("cache").join("shaders").join("x").is_file() && !old.join("cache").exists(), "the cache moved");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_install_of_the_launcher_whiskey_started_from_is_one_too() {
+        let root = scratch("yotikz");
+        let old = root.join("yotikz-v2.7");
+        std::fs::create_dir_all(old.join("bin")).unwrap();
+        std::fs::write(old.join("Yotikz.exe"), b"").unwrap();
+        std::fs::write(old.join("bin").join("yotikz.exe"), b"").unwrap();
+        assert!(!is_install(&old), "nothing kept yet");
+        write(&old.join("options.ini"), "frame_rate = 30\n");
+        assert!(is_install(&old));
         let _ = std::fs::remove_dir_all(&root);
     }
 

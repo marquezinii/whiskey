@@ -1,6 +1,6 @@
 # Code of conduct
 
-Yotikz is made by volunteers, for players with ordinary PCs. Everyone who takes part, in
+Whiskey is made by volunteers, for players with ordinary PCs. Everyone who takes part, in
 issues, discussions, pull requests or anywhere else the project is present, agrees to this.
 
 ## Expected

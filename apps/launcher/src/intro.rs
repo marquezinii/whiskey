@@ -11,8 +11,8 @@
 use std::path::Path;
 use std::time::Duration;
 
-/// The version whose news [`NEWS`] tells. Changed with the news, at each release.
-pub const RELEASE: &str = "2.7";
+/// The version whose news [`content`] tells: this one.
+pub const RELEASE: &str = crate::update::VERSION;
 
 /// How long the card takes to go once closed.
 pub const OUT: Duration = Duration::from_millis(400);
@@ -32,29 +32,52 @@ pub struct Item {
     pub line: &'static str,
 }
 
-const WELCOME: [Item; 6] = [
-    Item { title: "Finds your game", line: "and PLAY starts it, full screen" },
-    Item { title: "Settings made for your PC", line: "picked from your graphics card and memory" },
-    Item { title: "Shaders prepared once", line: "the first start takes a while, the next ones are quick" },
-    Item { title: "Imports your saves", line: "from another launcher or an earlier Yotikz" },
-    Item { title: "Checks your PC", line: "the card at the bottom right says what to fix" },
-    Item { title: "In the game", line: "F10 for its settings, F9 for performance" },
+/// Each line in English and in Portuguese.
+type Lines = [((&'static str, &'static str), (&'static str, &'static str)); 6];
+
+const WELCOME: Lines = [
+    (("Finds your game", "and PLAY starts it, full screen"), ("Acha o seu jogo", "e o JOGAR abre, em tela cheia")),
+    (("Settings made for your PC", "picked from your graphics card and memory"), ("Ajustes feitos para o seu PC", "escolhidos pela sua placa de vídeo e memória")),
+    (("Shaders prepared once", "the first start takes a while, the next ones are quick"), ("Shaders preparados uma vez", "a primeira abertura demora, as próximas são rápidas")),
+    (("Your pad, as it is", "Xbox, DualSense with its triggers, or mouse and keyboard"), ("Seu controle, do jeito dele", "Xbox, DualSense com os gatilhos, ou mouse e teclado")),
+    (("Brings your saves", "from another launcher or an earlier install"), ("Traz os seus saves", "de outro launcher ou de uma instalação anterior")),
+    (("Stays up to date", "the launcher, the libraries and your mods"), ("Fica atualizado", "o launcher, as bibliotecas e os seus mods")),
 ];
 
-const NEWS: [Item; 6] = [
-    Item { title: "AMD graphics cards", line: "no more freeze in town; textures no longer black" },
-    Item { title: "Still stopping on AMD?", line: "ray_tracing = off in options.ini, and send logs\\play.log" },
-    Item { title: "More fps in town", line: "the game's threads wait less, loading stays out of their way" },
-    Item { title: "No more blocky shadows", line: "the sun's, and shadows and textures on later starts" },
-    Item { title: "fast_math = max", line: "in options.ini: about 2.5% less work for the graphics card" },
-    Item { title: "Low fps with frame generation?", line: "on a busy processor, try it off: F10, Picture" },
+const NEWS: Lines = [
+    (("A launcher of its own", "every option on a page, in English and Portuguese"), ("Um launcher próprio", "cada opção numa página, em português e inglês")),
+    (("PlayStation pads, natively", "symbols, adaptive triggers and haptics"), ("Controles PlayStation nativos", "símbolos, gatilhos adaptáveis e resposta háptica")),
+    (("Sharper picture", "anisotropic filtering, texture sharpness, VSync"), ("Imagem mais nítida", "filtro anisotrópico, nitidez das texturas, VSync")),
+    (("Updates itself", "and any earlier version can be put back"), ("Atualiza sozinho", "e dá para voltar a qualquer versão anterior")),
+    (("Mods, installed for you", "each from its author's own releases"), ("Mods instalados para você", "cada um direto dos lançamentos do autor")),
+    (("Help at hand", "a support bundle, reports and the community"), ("Ajuda por perto", "pacote de suporte, relatos e a comunidade")),
 ];
 
 /// The card's small line on top, its title and the line under it, and its lines.
-pub fn content(kind: Kind) -> (&'static str, &'static str, &'static str, &'static [Item]) {
+pub fn content(kind: Kind) -> (&'static str, &'static str, &'static str, Vec<Item>) {
+    use crate::lang::{Lang, now, tr};
+    let items = |lines: &Lines| {
+        lines
+            .iter()
+            .map(|(en, pt)| {
+                let (title, line) = if now() == Lang::Portuguese { *pt } else { *en };
+                Item { title, line }
+            })
+            .collect()
+    };
     match kind {
-        Kind::Welcome => ("WELCOME", "Welcome to Yotikz", "What this launcher does for you", &WELCOME),
-        Kind::News => ("UPDATED", "What's new in Yotikz", "This version, at a glance", &NEWS),
+        Kind::Welcome => (
+            tr("WELCOME", "BEM-VINDO"),
+            tr("Welcome to Whiskey", "Bem-vindo ao Whiskey"),
+            tr("What this launcher does for you", "O que este launcher faz por você"),
+            items(&WELCOME),
+        ),
+        Kind::News => (
+            tr("UPDATED", "ATUALIZADO"),
+            tr("What's new in Whiskey", "O que há de novo no Whiskey"),
+            tr("This version, at a glance", "Esta versão, num relance"),
+            items(&NEWS),
+        ),
     }
 }
 
@@ -112,16 +135,6 @@ fn eased_in(t: f32) -> f32 {
     t * t * t
 }
 
-/// `from` blended toward `to` (colours as `0x00BBGGRR`) by `k` (0 to 1).
-pub fn mix(from: u32, to: u32, k: f32) -> u32 {
-    let k = k.clamp(0.0, 1.0);
-    let channel = |shift: u32| {
-        let (a, b) = ((from >> shift & 0xFF) as f32, (to >> shift & 0xFF) as f32);
-        ((a + (b - a) * k).round() as u32) << shift
-    };
-    channel(0) | channel(8) | channel(16)
-}
-
 /// The file under `data` that says which version's news were shown last.
 fn file(data: &Path) -> std::path::PathBuf {
     data.join("launcher-version.txt")
@@ -164,14 +177,6 @@ mod tests {
             assert!(gone.dim == 0.0 && gone.card == 0.0 && gone.button == 0.0);
             assert!(gone.items.iter().all(|&k| k == 0.0));
         }
-    }
-
-    #[test]
-    fn a_colour_is_blended_by_channel() {
-        let (black, white) = (0x00_00_00_00, 0x00_FF_FF_FF);
-        assert_eq!(mix(black, white, 0.0), black);
-        assert_eq!(mix(black, white, 1.0), white);
-        assert_eq!(mix(0x00_00_00_FF, 0x00_FF_00_00, 0.5), 0x00_80_00_80);
     }
 
     #[test]

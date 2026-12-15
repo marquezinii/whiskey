@@ -6,10 +6,12 @@
 
 # Build output
 /target/
+/dist/
+/redist/
 /tests/fixtures/*/target/
 
 # Local configuration (contains paths to YOUR files)
-/yotikz.toml
+/whiskey.toml
 
 # Places people tend to drop data into. Keep data outside the repo instead.
 /game/
@@ -43,7 +45,7 @@
 # Typical game data (non-exhaustive on purpose)
 *.bin
 # The one exception: the BCPack format's constant tables.
-!/crates/yotikz-formats/src/bcpack-tables.bin
+!/crates/whiskey-formats/src/bcpack-tables.bin
 *.dat
 *.pak
 *.rpf
@@ -64,6 +66,7 @@
 *.bk2
 *.awc
 *.zip
+*.sha256
 *.7z
 *.rar
 
@@ -79,7 +82,7 @@ Thumbs.db
 # AMD's own files (Get-AMD-FSR.cmd fetches them from AMD; never part of this repository)
 /amd-sdk/
 # What the F1 menu saved
-/yotikz-settings.txt
-/yotikz-settings.*.txt
+/whiskey-settings.txt
+/whiskey-settings.*.txt
 # A mod's overlay settings (DLSS Enabler writes it into the folder the launcher runs from)
 /imgui.ini
