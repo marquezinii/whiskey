@@ -4827,7 +4827,13 @@ impl State {
                 let why = if now != 0 { now } else { host.null_why(index) };
                 crate::nullviews::note(why, u.slot, u.table_offset_dwords, &view);
             }
-            readable(list, u.kind, &view, None);
+            // A sampler has no memory to make readable: `readable` finds no
+            // null view, placed texture, buffer copy or texture side for it
+            // and notes nothing in the list, at this use or any other. Both
+            // callers bind sampler tables, so most entries are samplers.
+            if !matches!(view, View::Sampler(..) | View::ConsoleSampler(..)) {
+                readable(list, u.kind, &view, None);
+            }
             #[cfg(feature = "diagnostics")]
             if crate::descriptor::host::is_texture_view(&view) {
                 crate::texlevels::bind(std::ptr::from_ref(list) as usize, handle);
