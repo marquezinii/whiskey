@@ -5,7 +5,7 @@
 
 use crate::find::GAME_EXE;
 use crate::libraries::{SETS, missing};
-use crate::options::{MipBias, Options, Priority, game_frame_rate};
+use crate::options::{MipBias, Options, Priority, ShaderWait, game_frame_rate};
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::windows::process::CommandExt;
@@ -167,8 +167,11 @@ pub fn env(l: &Layout, o: &Options, amd: bool) -> Vec<(&'static str, OsString)> 
     if amd {
         env.push(("WHISKEY_D3D12_DRED", "1".into()));
     }
-    if o.shader_wait_needed {
-        env.push(("WHISKEY_SHADER_WAIT", "needed".into()));
+    // Automatic is the layer's own choice: nothing passed.
+    match o.shader_wait {
+        ShaderWait::Auto => {}
+        ShaderWait::Every => env.push(("WHISKEY_SHADER_WAIT", "all".into())),
+        ShaderWait::Needed => env.push(("WHISKEY_SHADER_WAIT", "needed".into())),
     }
     if o.record_priority {
         env.push(("WHISKEY_RECORD_PRIORITY", "1".into()));
@@ -471,6 +474,18 @@ mod tests {
         assert_eq!(get("WHISKEY_ANISO"), Some("16"));
         assert_eq!(get("WHISKEY_DLSS_PRESET"), Some("K"));
         assert_eq!(get("WHISKEY_PERF_OVERLAY"), Some("1"));
+    }
+
+    #[test]
+    fn the_shader_wait_is_passed_only_when_chosen() {
+        let l = layout();
+        let wait = |shader_wait: ShaderWait| {
+            let o = Options { shader_wait, ..Options::default() };
+            env(&l, &o, false).into_iter().find(|(k, _)| *k == "WHISKEY_SHADER_WAIT").map(|(_, v)| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(wait(ShaderWait::Auto), None, "the layer's own choice");
+        assert_eq!(wait(ShaderWait::Every).as_deref(), Some("all"));
+        assert_eq!(wait(ShaderWait::Needed).as_deref(), Some("needed"));
     }
 
     #[test]

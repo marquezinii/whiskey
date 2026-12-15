@@ -46,7 +46,7 @@ mod update;
 use canvas::{Canvas, Surface};
 use github::Release;
 use lang::tr;
-use options::{ADDONS, ANISOTROPY, AfterLaunch, DLSS_PRESETS, FRAME_RATES, Language, MipBias, Options, PadSymbols, Priority, RESOLUTIONS, STREAM_BUDGETS, Touchpad};
+use options::{ADDONS, ANISOTROPY, AfterLaunch, DLSS_PRESETS, FRAME_RATES, Language, MipBias, Options, PadSymbols, Priority, RESOLUTIONS, STREAM_BUDGETS, ShaderWait, Touchpad};
 use play::Layout;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -1080,7 +1080,7 @@ fn step(o: &mut Options, id: Id, back: bool) -> bool {
         Id::MipBias => o.mip_bias = around(&[MipBias::Off, MipBias::Soft, MipBias::Auto], &o.mip_bias, back),
         Id::Anisotropy => o.anisotropy = around(&ANISOTROPY, &o.anisotropy, back),
         Id::FastMath => o.fast_math = around(&[0, 1, 2], &o.fast_math.min(2), back),
-        Id::ShaderWait => o.shader_wait_needed = !o.shader_wait_needed,
+        Id::ShaderWait => o.shader_wait = around(&[ShaderWait::Auto, ShaderWait::Every, ShaderWait::Needed], &o.shader_wait, back),
         Id::RecordPriority => o.record_priority = !o.record_priority,
         Id::RecordingThreads => o.recording_threads_auto = !o.recording_threads_auto,
         Id::AmdCompatibility => o.amd_compatibility = !o.amd_compatibility,

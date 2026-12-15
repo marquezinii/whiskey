@@ -16,7 +16,7 @@
 use crate::brand::*;
 use crate::canvas::{Canvas, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_PATH_ELLIPSIS, DT_RIGHT, DT_WORDBREAK, Paint, Rgb};
 use crate::lang::tr;
-use crate::options::{ADDONS, AfterLaunch, Language, MipBias, PadSymbols, Priority, Touchpad};
+use crate::options::{ADDONS, AfterLaunch, Language, MipBias, PadSymbols, Priority, ShaderWait, Touchpad};
 use crate::system::{Driver, Preset};
 use crate::{App, GameState, intro, mods, play, update};
 use std::time::{Duration, Instant};
@@ -390,12 +390,22 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
                 tr("Less work for the card; shaders are prepared again once", "Menos trabalho para a placa; os shaders são refeitos uma vez"),
                 [tr("Off", "Desligada"), tr("On", "Ligada"), tr("Maximum", "Máxima")][usize::from(o.fast_math.min(2))],
             ));
-            all.push(cycle(
-                Id::ShaderWait,
-                tr("Shaders at the start", "Shaders ao abrir"),
-                tr("All: no pause in play. Needed: a shorter first start", "Todos: sem pausas no jogo. Necessários: primeira abertura mais curta"),
-                if o.shader_wait_needed { tr("Needed only", "Só os necessários") } else { tr("All", "Todos") },
-            ));
+            // The value short enough for its control; what it does in the hint.
+            let (wait, what) = match o.shader_wait {
+                ShaderWait::Auto => (
+                    tr("Automatic", "Automático"),
+                    tr("All at the first start, then only those needed", "Todos no 1º início, depois só os necessários"),
+                ),
+                ShaderWait::Every => (
+                    tr("All, every start", "Todos, sempre"),
+                    tr("All at every start: long starts, no pause in play", "Todos em todo início: aberturas longas, sem pausas no jogo"),
+                ),
+                ShaderWait::Needed => (
+                    tr("Needed only", "Só os necessários"),
+                    tr("Only those needed: short starts, a late one pauses briefly", "Só os necessários: aberturas curtas, um atrasado pausa um instante"),
+                ),
+            };
+            all.push(cycle(Id::ShaderWait, tr("Shaders at the start", "Shaders ao abrir"), what, wait));
             all.push(switch(
                 Id::RecordPriority,
                 tr("Busy scenes: drawing first", "Cenas cheias: desenho primeiro"),

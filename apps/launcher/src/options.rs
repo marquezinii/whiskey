@@ -61,10 +61,8 @@ pub struct Options {
     /// Whether an AMD card's shaders are made as for NVIDIA's, in waves of 32 lanes
     /// (`WHISKEY_HOST_MAX_WAVE`), not in AMD's waves of 64, under which AMD's compiler crashed.
     pub amd_compatibility: bool,
-    /// Whether the game waits at its start only for the shader pipelines it draws with at first
-    /// (`WHISKEY_SHADER_WAIT=needed`), the rest made while it plays; by default it waits for every
-    /// one it creates, so that nothing is made in play.
-    pub shader_wait_needed: bool,
+    /// What the game waits for at its start while its shader pipelines are made.
+    pub shader_wait: ShaderWait,
     /// Whether the threads the game records its drawing on run above this PC's other work
     /// (`WHISKEY_RECORD_PRIORITY=1`): steadier frames in busy scenes on 6- and 8-core processors.
     pub record_priority: bool,
@@ -124,6 +122,20 @@ pub enum MipBias {
     /// Half of what the render size asks for: less shimmer on fine patterns.
     Soft,
     Auto,
+}
+
+/// What the game waits for at its start while its shader pipelines are made
+/// (`WHISKEY_SHADER_WAIT`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShaderWait {
+    /// The layer's own choice, nothing passed: every pipeline while the cache's own runs have
+    /// drawn with fewer than a thousand (the first start, in practice), then only those needed.
+    Auto,
+    /// Every pipeline the game creates, at every start (`all`): long starts, no pause in play.
+    Every,
+    /// Only those the game draws with first (`needed`), even at the first start; the rest are
+    /// made while it plays, a late one costing a short pause.
+    Needed,
 }
 
 /// The symbols the game's button prompts show.
@@ -191,7 +203,7 @@ impl Default for Options {
             fullscreen: true,
             ray_tracing: true,
             amd_compatibility: true,
-            shader_wait_needed: false,
+            shader_wait: ShaderWait::Auto,
             record_priority: false,
             recording_threads_auto: false,
             vsync: false,
@@ -290,11 +302,14 @@ ray_tracing = on
 ; the shaders again once, at the next start. Other cards: no effect.
 amd_compatibility = on
 
-; What the game waits for at its start while it prepares its shaders: all (every one it creates,
-; some 100,000: long on a first start, then never a pause for a shader in play) or needed (the
-; few thousand it draws with at first, a few minutes on a first start; the rest are prepared
-; while you play, a late one costing a short pause).
-shader_wait = all
+; What the game waits for at its start while it prepares its shaders. auto: every one it creates
+; (some 100,000) while your own runs have drawn with fewer than a thousand, so the first start is
+; long and has no pause for a shader in play; after that only those it draws with first, the rest
+; prepared while you play. every: every one at every start (long starts, never a pause for a
+; shader in play). needed: only the few thousand it draws with first, even at the first start (a
+; few minutes then); the rest are prepared while you play, a late one costing a short pause.
+; all, as earlier versions wrote it, is read as auto, which is what it did.
+shader_wait = auto
 
 ; For busy scenes (traffic, crowds) on a 6- or 8-core processor. record_priority: on runs the
 ; threads the game records its drawing on above this PC's other work (off or on).
@@ -484,10 +499,13 @@ impl Options {
                     }
                 }
                 "shader_wait" => {
-                    o.shader_wait_needed = match value.as_str() {
-                        "all" => false,
-                        "needed" => true,
-                        _ => return Err(format!("shader_wait is needed or all, not {value}")),
+                    o.shader_wait = match value.as_str() {
+                        // Earlier versions wrote `all` and passed nothing for it, so the layer
+                        // chose: read as what it did, so that no one's starts change.
+                        "auto" | "all" => ShaderWait::Auto,
+                        "every" | "all_starts" => ShaderWait::Every,
+                        "needed" => ShaderWait::Needed,
+                        _ => return Err(format!("shader_wait is auto, every or needed, not {value}")),
                     }
                 }
                 "vsync" => o.vsync = on_off("vsync", &value)?,
@@ -602,7 +620,15 @@ impl Options {
             ("fullscreen", if self.fullscreen { "on" } else { "off" }.to_owned()),
             ("ray_tracing", if self.ray_tracing { "on" } else { "off" }.to_owned()),
             ("amd_compatibility", if self.amd_compatibility { "on" } else { "off" }.to_owned()),
-            ("shader_wait", if self.shader_wait_needed { "needed" } else { "all" }.to_owned()),
+            (
+                "shader_wait",
+                match self.shader_wait {
+                    ShaderWait::Auto => "auto",
+                    ShaderWait::Every => "every",
+                    ShaderWait::Needed => "needed",
+                }
+                .to_owned(),
+            ),
             ("record_priority", on(self.record_priority)),
             ("recording_threads", if self.recording_threads_auto { "auto" } else { "default" }.to_owned()),
             ("vsync", on(self.vsync)),
@@ -795,11 +821,25 @@ mod tests {
             "mouse_keyboard = yes",
             "anisotropy = 3",
             "dlss_preset = z",
+            "shader_wait = some",
             "language = klingon",
             "frame_rate",
         ] {
             assert!(Options::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    /// Earlier versions wrote `all` for the layer's own choice (they passed nothing for it): read
+    /// as that, and written back as `auto`, so a player's starts stay as they were.
+    #[test]
+    fn the_old_all_is_the_automatic_wait_it_always_was() {
+        let o = Options::parse("shader_wait = all\n").unwrap();
+        assert_eq!(o.shader_wait, ShaderWait::Auto);
+        assert!(o.write_into("shader_wait = all\n").contains("shader_wait = auto\n"));
+        for every in ["every", "all_starts", "Every"] {
+            assert_eq!(Options::parse(&format!("shader_wait = {every}")).unwrap().shader_wait, ShaderWait::Every, "{every}");
+        }
+        assert_eq!(Options::parse("shader_wait = needed").unwrap().shader_wait, ShaderWait::Needed);
     }
 
     /// A key this version does not know (another version's) is left alone, its line kept.
@@ -834,7 +874,7 @@ mod tests {
             fullscreen: false,
             ray_tracing: false,
             amd_compatibility: false,
-            shader_wait_needed: true,
+            shader_wait: ShaderWait::Every,
             record_priority: true,
             recording_threads_auto: true,
             vsync: true,

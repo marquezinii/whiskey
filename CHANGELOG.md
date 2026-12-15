@@ -46,6 +46,10 @@ publishes that version's section as the release's notes. The format follows
 - Things move only when you click (a page coming in, a switch going over, the rows gliding to a
   section), for a fifth of a second, and not at all when Windows' animations are off.
 - A background picture is shaded further, so the quieter text reads on a bright one.
+- *Shaders at the start* says what it does. Its default, now named *Automatic*, is what *All*
+  did all along: every shader at the first start, then only those needed. *All, every start*
+  (`shader_wait = every`) is new and really waits for all of them at each start; *Needed only*
+  is as before. An `options.ini` that says `all` reads as *Automatic*, so no one's starts change.
 
 ## [0.1.0] - 2026-12-15
 
