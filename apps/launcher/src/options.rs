@@ -98,8 +98,8 @@ pub struct Options {
     /// Whether the mods in the `mods` folder are loaded with the game (`WHISKEY_NO_MODS=1` when
     /// off).
     pub mods: bool,
-    /// The layer's performance panel shown from the start (`WHISKEY_PERF_OVERLAY`); F9 shows and
-    /// hides it in the game either way.
+    /// The layer's performance panel shown from the start, compact (`WHISKEY_PERF_OVERLAY`); F9 goes
+    /// from compact to detailed to hidden in the game either way.
     pub performance_panel: bool,
     /// The game's priority among this PC's programs.
     pub priority: Priority,
@@ -349,7 +349,8 @@ touchpad = on
 ; game as it is without removing them.
 mods = on
 
-; The layer's performance panel shown from the start: off or on. F9 shows and hides it in the game.
+; The layer's performance panel shown from the start: off or on. In the game F9 goes from compact to
+; detailed to hidden.
 performance_panel = off
 
 ; The game's priority among this PC's programs: normal or high.

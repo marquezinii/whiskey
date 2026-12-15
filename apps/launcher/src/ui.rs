@@ -438,7 +438,7 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
             all.push(switch(
                 Id::PerformancePanel,
                 tr("Performance panel at the start", "Painel de desempenho ao abrir"),
-                tr("F9 shows and hides it in the game", "O F9 mostra e esconde no jogo"),
+                tr("In the game F9 goes compact, detailed, hidden", "No jogo o F9 alterna compacto, detalhado, escondido"),
                 o.performance_panel,
             ));
         }

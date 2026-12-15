@@ -5211,8 +5211,6 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod update_tests {
-    use super::*;
-
     #[test]
     fn batch_needs_barrier_only_on_scratch_or_dest_overlap() {
         use super::batch_needs_barrier;

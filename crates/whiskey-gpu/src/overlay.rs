@@ -53,9 +53,10 @@ pub enum Band {
     /// A thin row with a line across.
     Rule,
     /// A bar graph across the row, oldest bar first, the newest against
-    /// the right margin: each bar's height (255 the row's) and colour.
+    /// the right margin: each bar's height (255 the row's) and colour, and
+    /// a dashed line across it at a height of the same scale (a target).
     /// Its spans are not drawn.
-    Bars(Vec<(u8, Tone)>),
+    Bars(Vec<(u8, Tone)>, Option<u8>),
     /// A row of two lines' height whose first span is drawn at twice the
     /// size (each of its characters takes two columns); the other spans
     /// stand on its baseline.
@@ -67,6 +68,11 @@ pub enum Band {
     /// scale). The row is three pixels higher than the bar. Its spans are
     /// not drawn.
     Meter { parts: Vec<(u16, [u8; 3])>, mark: Option<u16>, thick: u8 },
+    /// A plain row with a gauge across part of it, from grid column `from`
+    /// to `to`: a dim track, `fill` of it (in 65,535ths) in `colour` from
+    /// the left, and a light mark across it at `mark` (the same scale). Its
+    /// spans are drawn as a plain row's, around the gauge.
+    Gauge { from: u16, to: u16, fill: u16, colour: [u8; 3], mark: Option<u16> },
 }
 
 /// The columns Whiskey's mark and name take at the left of a [`Band::Brand`] row.
@@ -230,6 +236,8 @@ const TITLE_LINE: [u8; 3] = [112, 103, 92];
 const SELECTED_BAND: [u8; 3] = [56, 49, 42];
 const RULE: [u8; 3] = [62, 55, 48];
 const MARK: [u8; 3] = [255, 255, 255];
+/// The performance graph's target line: Whiskey's white, over the bars.
+const TARGET: [u8; 3] = [246, 241, 232];
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
@@ -286,9 +294,9 @@ fn row_height(band: &Band, look: &Look) -> u32 {
     match band {
         Band::Title | Band::Brand => TITLE_H,
         Band::Rule => RULE_H,
-        Band::Bars(_) | Band::Head => 2 * look.row,
+        Band::Bars(..) | Band::Head => 2 * look.row,
         Band::Meter { thick, .. } => u32::from(*thick) + 3,
-        Band::Plain | Band::Selected => look.row,
+        Band::Plain | Band::Selected | Band::Gauge { .. } => look.row,
     }
 }
 
@@ -396,7 +404,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                     x += 6;
                 }
             }
-            Band::Bars(bars) => {
+            Band::Bars(bars, line) => {
                 // A baseline, and the bars standing on it in slots of three
                 // (two of bar, one of gap) before scaling.
                 let (left, right) = (look.margin, w - look.margin);
@@ -409,8 +417,29 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                     fill(px(x), px(base - bar), px(x + 2), px(base), tone(tone_of));
                     x += 3;
                 }
+                // The target, over the bars: dashes of three, three apart.
+                if let Some(line) = line {
+                    let at = px(base - u32::from(*line) * (rh - 2) / 255);
+                    let mut x = left;
+                    while x < right {
+                        fill(px(x), at, px((x + 3).min(right)), at + one, TARGET);
+                        x += 6;
+                    }
+                }
                 y += rh;
                 continue;
+            }
+            Band::Gauge { from, to, fill: share, colour, mark } => {
+                // Six high before scaling, in the middle of the row, between the columns.
+                let (left, right) = (px(look.margin + u32::from(*from) * CELL_W), px(look.margin + u32::from(*to) * CELL_W));
+                let (top, bottom) = (px(y + (rh - 6) / 2), px(y + (rh - 6) / 2 + 6));
+                fill(left, top, right, bottom, RULE);
+                let along = |at: u16| left + (u64::from(at) * u64::from(right.saturating_sub(left)) / u64::from(u16::MAX)) as u32;
+                fill(left, top, along(*share), bottom, *colour);
+                if let Some(mark) = mark {
+                    let x = along(*mark).min(right.saturating_sub(one));
+                    fill(x, top.saturating_sub(px(2)), x + one, bottom + px(2), MARK);
+                }
             }
             Band::Meter { parts, mark, thick } => {
                 let (left, right) = (px(look.margin), px(w - look.margin));
@@ -775,7 +804,7 @@ mod copy {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn span(column: u16, text: &str, tone: Tone) -> Span {
@@ -802,7 +831,7 @@ mod tests {
 
     /// Writes `picture` as a BMP into the folder `WHISKEY_OVERLAY_PICTURES` names, if it names one:
     /// for looking at the panels without the game.
-    fn keep(picture: &Picture, name: &str) {
+    pub(super) fn keep(picture: &Picture, name: &str) {
         let Some(dir) = std::env::var_os("WHISKEY_OVERLAY_PICTURES") else { return };
         let (w, h) = (picture.width, picture.height);
         let row = (w * 3).next_multiple_of(4);

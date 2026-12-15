@@ -88,6 +88,12 @@ fn clock_interval() -> Duration {
     clock().as_ref().map_or_else(|| paced(SIXTIETH), |c| c.interval)
 }
 
+/// The time the title's frames are paced at now: the interval it asked for,
+/// or the cap's (the performance panel's target line).
+pub(crate) fn interval() -> Duration {
+    clock_interval()
+}
+
 /// What `WHISKEY_FRAME_CAP` names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cap {
