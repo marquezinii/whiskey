@@ -943,6 +943,9 @@ extern "system" fn submit(this: QueueRef) {
 
 /// The workers a submit of `commands` wakes: one for each, one at least (a
 /// submit of none wakes one as a submit always did), at most [`WAKES_MOST`].
+/// Each command is one read or one status, never cut into more.
+///
+/// The idea from clancy-larp 1e7e961 (GPL-3.0); written anew.
 fn wakes(commands: usize) -> usize {
     commands.clamp(1, WAKES_MOST)
 }

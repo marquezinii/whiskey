@@ -104,6 +104,9 @@ struct Region {
 /// 2 MiB pages are a reservation each ([`SMALL_BLOCKS`]), and a walk of all
 /// of them at every reservation and every counted read grew slower the
 /// longer a session ran.
+///
+/// The idea from VODKA pull request 3089 (GPL-3.0), which measured frame
+/// pacing worsening over long sessions on its own tree; no code taken.
 struct Table {
     /// Every reservation, in the order told: of two the same size that hold
     /// an address, the first told is the one it belongs to.

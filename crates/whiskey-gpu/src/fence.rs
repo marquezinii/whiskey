@@ -84,7 +84,8 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     let fence = fence(this);
     // A value already reached needs no waiter: answered without the lock,
     // which the thread that moves the fence holds while it sets the events
-    // of those waiting.
+    // of those waiting. (The order of the two looks from Palmline 4a19e63,
+    // GPL-3.0; written anew.)
     if fence.value.load(Ordering::Acquire) >= value {
         if !event.is_null() {
             set_event(event as usize);
