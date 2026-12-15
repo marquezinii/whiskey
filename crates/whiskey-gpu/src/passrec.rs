@@ -142,7 +142,7 @@ fn read_config() -> Option<Config> {
         copies: var("WHISKEY_RECORD_COPIES", 64u32),
         consts: var("WHISKEY_RECORD_CONSTANTS", 512u32),
         ring: mb("WHISKEY_RECORD_RING_MB", 2048),
-        flash: std::env::var_os("WHISKEY_RECORD_FLASH").is_some_and(|v| v == "1"),
+        flash: crate::perf_flags::switch("WHISKEY_RECORD_FLASH", false),
         crop,
         depth: var("WHISKEY_RECORD_DEPTH", 1u32) != 0,
         pool: mb("WHISKEY_RECORD_POOL_MB", 1024),

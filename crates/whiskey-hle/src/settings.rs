@@ -181,10 +181,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .filter(|r| (1..=1000).contains(r))
             .map(f64::from),
         // One of the option's own values, by its text, or its number; off
-        // also leaves the title's upscaler unhooked
-        // (`whiskey_gpu::dlss::wanted`).
+        // (`0`, or another word a switch is off for) also leaves the title's
+        // upscaler unhooked (`whiskey_gpu::dlss::wanted`).
         Target::Upscaler | Target::FrameGenerator => match text.trim() {
-            "0" if s.target == Target::Upscaler => Some(0.0),
+            t if s.target == Target::Upscaler && !t.is_empty() && !whiskey_core::switch::switch_on(t) => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),

@@ -224,12 +224,12 @@ pub mod conv {
     }
 
     /// Whether the products are summed with AVX where the processor has it: unless
-    /// `WHISKEY_DSP_SIMD=0` (or `off`), which keeps the plain loop. The two give the same bits
+    /// `WHISKEY_DSP_SIMD=0` (or `off`, `whiskey_core::switch`), which keeps the plain loop. The two give the same bits
     /// (the switch is there to take the new code out of the way if it is ever in doubt). Read once.
     fn simd() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            let wanted = !matches!(std::env::var("WHISKEY_DSP_SIMD").ok().as_deref().map(str::trim), Some("0" | "off"));
+            let wanted = whiskey_core::switch::switch("WHISKEY_DSP_SIMD", true);
             let on = wanted && has_avx();
             tracing::info!(on, wanted, "DSP: the reverb's products summed with AVX (WHISKEY_DSP_SIMD=0 for the plain loop)");
             on

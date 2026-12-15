@@ -620,7 +620,7 @@ fn a_pad_press_hides_the_cursor_until_the_keyboard_or_the_menu() {
 /// was. Called by the poll.
 pub(super) fn update_pad_cursor(pad: bool, keyboard: bool) {
     static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("WHISKEY_HIDE_PAD_CURSOR").map_or(true, |v| flag(&v) != Some(false))) {
+    if !*ON.get_or_init(|| whiskey_core::switch::switch("WHISKEY_HIDE_PAD_CURSOR", true)) {
         return;
     }
     static PAD_HELD: AtomicBool = AtomicBool::new(false);

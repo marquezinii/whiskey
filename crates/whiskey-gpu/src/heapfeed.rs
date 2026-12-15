@@ -263,7 +263,7 @@ pub fn transient_pool(range: (usize, usize)) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn check_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("WHISKEY_HEAP_CHECK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::perf_flags::switch("WHISKEY_HEAP_CHECK", false))
 }
 
 fn feed() -> std::sync::MutexGuard<'static, Feed> {

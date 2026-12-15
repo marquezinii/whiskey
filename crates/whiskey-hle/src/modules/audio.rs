@@ -441,7 +441,7 @@ fn tuning() -> &'static Tuning {
         Tuning {
             lead_ms: millis("WHISKEY_AUDIO_BUFFER_MS", 60, 500),
             hold: std::time::Duration::from_millis(u64::from(millis("WHISKEY_XMA_HOLD_MS", 50, 1000))),
-            refill: !matches!(std::env::var("WHISKEY_XMA_REFILL").ok().as_deref().map(str::trim), Some("0" | "off")),
+            refill: whiskey_core::switch::switch("WHISKEY_XMA_REFILL", true),
         }
     })
 }

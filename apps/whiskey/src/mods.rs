@@ -133,7 +133,7 @@ fn mod_dirs() -> Vec<PathBuf> {
 /// Loads the `.dll` and `.asi` mods ([`mod_dirs`], [`load_folders`]), unless
 /// `WHISKEY_NO_MODS=1`.
 pub fn load_mods() {
-    if std::env::var("WHISKEY_NO_MODS").is_ok_and(|v| v.trim() == "1") {
+    if whiskey_core::switch::switch("WHISKEY_NO_MODS", false) {
         tracing::info!("mods: off (WHISKEY_NO_MODS=1)");
         return;
     }

@@ -53,10 +53,12 @@ use crate::object::This;
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
-/// `WHISKEY_UPSCALER=off` leaves the title's own, unhooked.
+/// `WHISKEY_UPSCALER=off` leaves the title's own, unhooked, as `0`, the
+/// option's off by its number, and the other words a switch is off for
+/// (`crate::perf_flags::switch`).
 pub fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("WHISKEY_UPSCALER").map_or(true, |v| !v.trim().eq_ignore_ascii_case("off")))
+    *ON.get_or_init(|| crate::perf_flags::switch("WHISKEY_UPSCALER", true))
 }
 
 /// The upscalers: the title's own (TAA2), DLSS, FSR.
@@ -676,7 +678,7 @@ pub fn prepare() -> Result<String, String> {
     let paths: &'static [*const u16] = Box::leak(
         model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
     );
-    let log = std::env::var_os("WHISKEY_DLSS_LOG").is_some_and(|v| v == "1");
+    let log = crate::perf_flags::switch("WHISKEY_DLSS_LOG", false);
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
         paths: if paths.is_empty() { std::ptr::null() } else { paths.as_ptr() },
         path_count: paths.len() as u32,
@@ -1579,7 +1581,7 @@ fn usable_pre_exposure(pre_exposure: f32) -> f32 {
 fn reactive_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("WHISKEY_DLSS_REACTIVE").is_ok_and(|v| matches!(v.trim(), "1" | "on"));
+        let on = crate::perf_flags::switch("WHISKEY_DLSS_REACTIVE", false);
         if on {
             tracing::info!("DLSS: the title's reactive mask is its bias towards the current colour (WHISKEY_DLSS_REACTIVE=1)");
         }

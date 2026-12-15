@@ -485,10 +485,10 @@ fn retire_idle_on() -> bool {
     *ON.get_or_init(|| retire_idle_of(std::env::var("WHISKEY_HEAP_RETIRE_IDLE").ok().as_deref()))
 }
 
-/// What a value of `WHISKEY_HEAP_RETIRE_IDLE` (`None`: not set) says: on, but for `0`, `off`
-/// or `false` (`crate::perf_flags::switch_on`).
+/// What a value of `WHISKEY_HEAP_RETIRE_IDLE` (`None`: not set) says: on, but for `0`, `off`,
+/// `false` or `no`; a blank is taken as unset (`whiskey_core::switch::switch_value`).
 fn retire_idle_of(value: Option<&str>) -> bool {
-    value.is_none_or(crate::perf_flags::switch_on)
+    whiskey_core::switch::switch_value(value, true)
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the
@@ -715,14 +715,11 @@ fn fixed_tile_heaps() -> bool {
     }
 }
 
-/// What a value of `WHISKEY_FIXED_TILE_HEAP` (`None`: not set) says: `Some(true)` for `1`,
-/// `Some(false)` for `0`, `None` for the card to decide.
+/// What a value of `WHISKEY_FIXED_TILE_HEAP` (`None`: not set) says: `Some(true)` for `1` or
+/// `on`, `Some(false)` for `0` or `off`, `None` for the card to decide
+/// (`whiskey_core::switch::switch_said`).
 fn fixed_tile_heaps_of(value: Option<&str>) -> Option<bool> {
-    match value.map(str::trim) {
-        Some("1") => Some(true),
-        Some("0") => Some(false),
-        _ => None,
-    }
+    whiskey_core::switch::switch_said(value)
 }
 
 /// For the line of `crate::made`: buffers placed and given back since the

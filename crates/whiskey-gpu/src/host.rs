@@ -221,8 +221,8 @@ enum CopyMode {
 
 fn copy_mode() -> CopyMode {
     static MODE: OnceLock<CopyMode> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("WHISKEY_COPY_WORKER").ok() {
-        Some(v) => copy_mode_of(Some(&v)),
+    *MODE.get_or_init(|| match copy_mode_of(std::env::var("WHISKEY_COPY_WORKER").ok().as_deref()) {
+        Some(mode) => mode,
         // Unasked: the card's wait for a signal still to come was measured on NVIDIA
         // only; another card's host queues wait once the signal is on the copy queue.
         None if host().is_some_and(|h| crate::pipeline::sampler_order::nvidia(&h.device)) => CopyMode::Worker,
@@ -230,12 +230,16 @@ fn copy_mode() -> CopyMode {
     })
 }
 
-/// [`CopyMode`] for a value of `WHISKEY_COPY_WORKER` (`None`: not set).
-fn copy_mode_of(value: Option<&str>) -> CopyMode {
+/// [`CopyMode`] for a value of `WHISKEY_COPY_WORKER` (`None`: not set or
+/// blank, for the card to decide): no worker for the words a switch is off
+/// for (`0`, `off`, `false`, `no`), the worker that waits for `wait`
+/// (`attente`), the worker for any other word.
+fn copy_mode_of(value: Option<&str>) -> Option<CopyMode> {
     match value.map(str::trim) {
-        Some("0") => CopyMode::Inline,
-        Some("attente") | Some("wait") => CopyMode::WorkerWait,
-        _ => CopyMode::Worker,
+        None | Some("") => None,
+        Some("attente" | "wait") => Some(CopyMode::WorkerWait),
+        Some(v) if !crate::perf_flags::switch_on(v) => Some(CopyMode::Inline),
+        Some(_) => Some(CopyMode::Worker),
     }
 }
 
@@ -307,7 +311,7 @@ fn copy_jobs() -> Option<&'static std::sync::mpsc::Sender<CopyJob>> {
 /// on the copy queue's thread all the same.
 pub(crate) fn copy_stream(copy: CopyUp) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("WHISKEY_COPY_STREAM").map_or(true, |v| v.trim() != "0")) {
+    if !*ON.get_or_init(|| crate::perf_flags::switch("WHISKEY_COPY_STREAM", true)) {
         return false;
     }
     let Some(jobs) = copy_jobs() else { return false };
@@ -947,7 +951,7 @@ pub(crate) fn started() -> u64 {
 /// logged as they are made and as they go ([`note_buffer`], [`note_texture`]).
 fn notes_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("WHISKEY_NOTE_BUFFERS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::perf_flags::switch("WHISKEY_NOTE_BUFFERS", false))
 }
 
 /// `WHISKEY_NOTE_BUFFERS=1`: a log line for each host buffer of 1 MiB or
@@ -2116,7 +2120,7 @@ fn create() -> windows::core::Result<Host> {
 /// they ran, 830-950 ms from the moment they stopped. A pipeline keeps the
 /// code the driver first made, which is also what its blob holds.
 fn background_work(device: &ID3D12Device) {
-    if std::env::var_os("WHISKEY_DRIVER_BACKGROUND").is_some_and(|v| v == "1") {
+    if crate::perf_flags::switch("WHISKEY_DRIVER_BACKGROUND", false) {
         tracing::info!("host device: the driver's background work on the shaders left on (WHISKEY_DRIVER_BACKGROUND=1)");
         return;
     }
@@ -2824,10 +2828,11 @@ fn record_twin_copy(
 /// build notes every command for it ([`HostList::note_op`]); a build
 /// without, the program of each of the title's draws and dispatches
 /// ([`HostList::note_program`]), so the report of either names the programs
-/// the card stood in.
+/// the card stood in. Read as the other switches (`crate::perf_flags::switch`):
+/// any value turned it on before, `0` too.
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("WHISKEY_D3D12_DRED").is_some())
+    *ON.get_or_init(|| crate::perf_flags::switch("WHISKEY_D3D12_DRED", false))
 }
 
 /// The D3D12 debug layer (`WHISKEY_D3D12_DEBUG`): on with a value that is
@@ -2867,8 +2872,17 @@ static CLAMP_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 /// builds; the commands are noted with `WHISKEY_D3D12_DRED` on).
 #[cfg(feature = "diagnostics")]
 fn timing() -> bool {
+    timing_asked()
+}
+
+/// Whether `WHISKEY_GPU_TIMING` asks for the timing run, read once: in a
+/// diagnostics build alone, which times the lists ([`timing`]). Another
+/// build has no timing to give, and the switch leaves it as it is; it took
+/// the submissions' flights ([`late`]) away there all the same before, `=0`
+/// too.
+fn timing_asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("WHISKEY_GPU_TIMING").is_some())
+    *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::perf_flags::switch("WHISKEY_GPU_TIMING", false))
 }
 
 /// [`timing`] for the other modules.
@@ -2928,7 +2942,7 @@ fn aftermath_wanted() -> bool {
 pub(crate) fn names_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        dred_on() || aftermath_wanted() || std::env::var_os("WHISKEY_NAME_OBJECTS").is_some()
+        dred_on() || aftermath_wanted() || crate::perf_flags::switch("WHISKEY_NAME_OBJECTS", false)
     })
 }
 
@@ -3152,13 +3166,16 @@ const CARD_CONST_SIZE: u64 = 1 << 20;
 const CARD_CONST_SPARE_MOST: u64 = 64 << 20;
 
 /// What `WHISKEY_CARD_CONST_POOL` asks of the pool of lists' constants buffers:
-/// unset or not a number, the default; a number of MiB, the most the pool keeps
-/// idle; `0`, no pool, each list keeping its own buffer for as long as it
+/// unset, blank or another word (`on`), the default; a number of MiB, the most
+/// the pool keeps idle; `0` or another word a switch is off for (`off`,
+/// `false`, `no`), no pool, each list keeping its own buffer for as long as it
 /// lives, as it did.
 fn card_const_most_of(value: Option<&str>) -> u64 {
-    match value.and_then(|v| v.trim().parse::<u64>().ok()) {
-        Some(mib) => mib.saturating_mul(1 << 20),
-        None => CARD_CONST_SPARE_MOST,
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else { return CARD_CONST_SPARE_MOST };
+    match value.parse::<u64>() {
+        Ok(mib) => mib.saturating_mul(1 << 20),
+        Err(_) if !crate::perf_flags::switch_on(value) => 0,
+        Err(_) => CARD_CONST_SPARE_MOST,
     }
 }
 
@@ -3997,8 +4014,8 @@ impl Drop for Deferred {
 }
 
 /// Whether a queue's submissions go to the card without a wait for each:
-/// always but in the timing run (`WHISKEY_GPU_TIMING`, which waits for
-/// every list on its own).
+/// always but in the timing run (`WHISKEY_GPU_TIMING` in a diagnostics
+/// build, [`timing_asked`], which waits for every list on its own).
 ///
 /// Every submission was prepared, sent, waited for and copied back before
 /// the next one was looked at, so the card stood idle while we prepared
@@ -4096,8 +4113,7 @@ impl Drop for Deferred {
 /// first's shaders (as on the console, where the card reads title memory
 /// when it runs, not when the list is submitted).
 pub(crate) fn late() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("WHISKEY_GPU_TIMING").is_none())
+    !timing_asked()
 }
 
 /// Told when something joins [`LINE`], for the thread that lands flights
@@ -6014,7 +6030,7 @@ const HIGHEST: i32 = windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGH
 /// `f` on this thread at `priority` (a `THREAD_PRIORITY_` value):
 /// `WHISKEY_LATE_PRIORITY=0` leaves the thread as it is.
 fn raised<R>(priority: i32, f: impl FnOnce() -> R) -> R {
-    if std::env::var("WHISKEY_LATE_PRIORITY").map_or(true, |v| v.trim() != "0") {
+    if crate::perf_flags::switch("WHISKEY_LATE_PRIORITY", true) {
         // SAFETY: this thread's own handle.
         unsafe {
             use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
@@ -13993,7 +14009,7 @@ impl Host {
             // Full screen from the start where asked, once a run (a second
             // switch would put the window back).
             static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if std::env::var_os("WHISKEY_FULLSCREEN").is_some_and(|v| v == "1") && !FULL.swap(true, Ordering::Relaxed) {
+            if crate::perf_flags::switch("WHISKEY_FULLSCREEN", false) && !FULL.swap(true, Ordering::Relaxed) {
                 let _ = PostMessageW(Some(hwnd), fullscreen_message(), WPARAM(0), LPARAM(0));
             }
             let copy = self.new_list()?;
@@ -15050,12 +15066,14 @@ mod tests {
 
     #[test]
     fn copy_worker_modes() {
-        assert!(copy_mode_of(None) == CopyMode::Worker);
-        assert!(copy_mode_of(Some("1")) == CopyMode::Worker);
-        assert!(copy_mode_of(Some("0")) == CopyMode::Inline);
-        assert!(copy_mode_of(Some(" 0 ")) == CopyMode::Inline);
-        assert!(copy_mode_of(Some("attente")) == CopyMode::WorkerWait);
-        assert!(copy_mode_of(Some("wait")) == CopyMode::WorkerWait);
+        assert!(copy_mode_of(Some("1")) == Some(CopyMode::Worker));
+        assert!(copy_mode_of(Some("0")) == Some(CopyMode::Inline));
+        assert!(copy_mode_of(Some(" 0 ")) == Some(CopyMode::Inline));
+        assert!(copy_mode_of(Some("Off")) == Some(CopyMode::Inline));
+        assert!(copy_mode_of(Some("false")) == Some(CopyMode::Inline));
+        assert!(copy_mode_of(Some("attente")) == Some(CopyMode::WorkerWait));
+        assert!(copy_mode_of(Some("wait")) == Some(CopyMode::WorkerWait));
+        assert!(copy_mode_of(None).is_none() && copy_mode_of(Some(" ")).is_none(), "for the card to decide");
     }
 
     /// Copies as the heap feed sends them: a few destinations, mostly in
@@ -15221,6 +15239,10 @@ mod card_constants_tests {
     fn the_pool_of_constants_buffers_is_asked_for_in_mib_and_zero_is_none() {
         assert_eq!(card_const_most_of(None), CARD_CONST_SPARE_MOST);
         assert_eq!(card_const_most_of(Some("not a number")), CARD_CONST_SPARE_MOST);
+        assert_eq!(card_const_most_of(Some(" ")),CARD_CONST_SPARE_MOST, "a blank is unset");
+        assert_eq!(card_const_most_of(Some("on")), CARD_CONST_SPARE_MOST);
+        assert_eq!(card_const_most_of(Some("off")), 0, "off is no pool, as 0");
+        assert_eq!(card_const_most_of(Some(" False ")), 0);
         assert_eq!(card_const_most_of(Some("0")), 0);
         assert_eq!(card_const_most_of(Some(" 16 ")), 16 << 20);
         assert_eq!(card_const_most_of(Some("18446744073709551615")), u64::MAX, "no overflow");

@@ -20,7 +20,7 @@ const GB: u64 = 1 << 30;
 /// Raises the working set's minimum to half the PC's memory (2 to 8 GB), or
 /// to the most the system takes under that; `WHISKEY_WORKING_SET=0` leaves it.
 pub fn keep() {
-    if std::env::var("WHISKEY_WORKING_SET").is_ok_and(|v| v.trim() == "0") {
+    if !whiskey_core::switch::switch("WHISKEY_WORKING_SET", true) {
         tracing::info!("memory: the working set's minimum is the system's (WHISKEY_WORKING_SET=0)");
         return;
     }

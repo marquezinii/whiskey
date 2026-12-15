@@ -266,9 +266,10 @@ pub(crate) fn trim_on() -> bool {
     *ON.get_or_init(|| trim_of(std::env::var("WHISKEY_STAGING_TRIM").ok().as_deref()))
 }
 
-/// What a value of `WHISKEY_STAGING_TRIM` (`None`: not set) says: off, but for `1` or `on`.
+/// What a value of `WHISKEY_STAGING_TRIM` (`None`: not set) says: off unless it is on
+/// (`whiskey_core::switch::switch_value`: `1`, `on`, `true` and any word but the off ones).
 fn trim_of(value: Option<&str>) -> bool {
-    matches!(value.map(str::trim), Some("1" | "on"))
+    whiskey_core::switch::switch_value(value, false)
 }
 
 /// Upload memory a [`Staging::cut`] wants made: an arena, or a buffer of

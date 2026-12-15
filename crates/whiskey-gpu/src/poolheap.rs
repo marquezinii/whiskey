@@ -672,7 +672,7 @@ fn room(common: &[Vec<u64>], sizes: &[(u64, u64)]) -> Vec<Vec<u64>> {
 /// overlap limit (skuza-oss/vodka, GPL-3.0-or-later).
 fn bytes_on() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        let on = std::env::var("WHISKEY_ALIAS_BYTES").is_ok_and(|v| matches!(v.trim(), "1" | "on"));
+        let on = crate::perf_flags::switch("WHISKEY_ALIAS_BYTES", false);
         if on {
             tracing::info!(
                 "alias pool: members overlap by no more than the bytes they share on the console (WHISKEY_ALIAS_BYTES=1): \

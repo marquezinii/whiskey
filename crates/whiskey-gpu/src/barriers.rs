@@ -1189,7 +1189,7 @@ const FLAG_DISCARD: u32 = 0x1;
 pub(crate) fn zeros_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("WHISKEY_POOL_ZEROS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "clear"));
+        let on = crate::perf_flags::switch("WHISKEY_POOL_ZEROS", false);
         if on {
             tracing::info!("alias pool: targets the title reads unwritten after a discard are cleared to zeros (WHISKEY_POOL_ZEROS=1)");
         }

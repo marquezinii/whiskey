@@ -286,7 +286,7 @@ fn only_a_new_press_is_taking_up_the_keyboard() {
 fn face_swap() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("WHISKEY_SWAP_FACE_BUTTONS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"));
+        let on = whiskey_core::switch::switch("WHISKEY_SWAP_FACE_BUTTONS", false);
         if on {
             tracing::info!("pads: A and B, and X and Y, change places (WHISKEY_SWAP_FACE_BUTTONS)");
         }

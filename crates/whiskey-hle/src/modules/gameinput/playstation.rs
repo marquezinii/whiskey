@@ -172,14 +172,10 @@ fn word_in<'a>(name: &str, value: Option<&str>, words: &[&'a str]) -> Option<&'a
     found
 }
 
-/// Trimmed boolean flag parser (`1`/`on`/`true`/`yes`).
+/// A switch that is off until asked for: on for `1`, `on`, `true`, `yes` or any
+/// word but the off ones (`whiskey_core::switch::switch_value`).
 pub(super) fn parse_flag(raw: Option<&str>) -> bool {
-    raw.map(str::trim).is_some_and(|v| {
-        v == "1"
-            || v.eq_ignore_ascii_case("on")
-            || v.eq_ignore_ascii_case("true")
-            || v.eq_ignore_ascii_case("yes")
-    })
+    whiskey_core::switch::switch_value(raw, false)
 }
 
 pub(super) fn env_flag(name: &str) -> bool {
@@ -1147,8 +1143,11 @@ pub(super) fn mode() -> Mode {
     *MODE
 }
 
-/// Whether PlayStation capacitive touchpad world-map navigation should keep
-/// the `mapmouse` map camera hooks installed even under `WHISKEY_CONTROLS=pad`.
+/// Whether PlayStation capacitive touchpad world-map navigation is on. In
+/// LarpCity it kept the `mapmouse` map camera hooks installed even when its
+/// `WHISKEY_CONTROLS=pad` left mouse and keyboard out; this layer has no such
+/// hooks and reads no `WHISKEY_CONTROLS` (mouse and keyboard are on with
+/// `WHISKEY_MNK_BINDINGS`, which the launcher sets), so nothing calls it yet.
 #[allow(dead_code)] // live F10 setting in LarpCity; VODKA sets it at start
 pub(crate) fn touchpad_map_enabled() -> bool {
     #[cfg(windows)]

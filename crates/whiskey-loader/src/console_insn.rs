@@ -84,14 +84,11 @@ const PATCH_WAITS: &str = "WHISKEY_PATCH_WAITS";
 
 /// Whether the patch the switch `name` turns off is on: unless the switch
 /// says off (`0`, `off`, `false` or `no`, any case, spaces around it
-/// ignored, as cmd leaves them).
+/// ignored, as cmd leaves them; `whiskey_core::switch`).
 fn patch_on(name: &str) -> bool {
-    !std::env::var(name).is_ok_and(|v| switch_word_off(&v))
+    whiskey_core::switch::switch(name, true)
 }
 
-fn switch_word_off(value: &str) -> bool {
-    ["0", "off", "false", "no"].iter().any(|w| value.trim().eq_ignore_ascii_case(w))
-}
 /// The plain encodings of `monitorx` and `mwaitx`, the only ones patched.
 const MONITORX: [u8; 3] = [0x0f, 0x01, 0xfa];
 const MWAITX: [u8; 3] = [0x0f, 0x01, 0xfb];
@@ -1323,16 +1320,16 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
 
 #[cfg(test)]
 mod switch_tests {
-    use super::switch_word_off;
+    use whiskey_core::switch::switch_value;
 
-    /// The patches are on unless their switch says off.
+    /// The patches are on unless their switch says off (`super::patch_on`).
     #[test]
     fn a_patch_is_off_only_when_its_switch_says_so() {
         for off in ["0", "off", "OFF", "false", " no "] {
-            assert!(switch_word_off(off), "{off:?}");
+            assert!(!switch_value(Some(off), true), "{off:?}");
         }
         for on in ["", "1", "on", "true", "2"] {
-            assert!(!switch_word_off(on), "{on:?}");
+            assert!(switch_value(Some(on), true), "{on:?}");
         }
     }
 }
