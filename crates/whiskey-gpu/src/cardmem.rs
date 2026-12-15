@@ -276,6 +276,19 @@ pub(crate) fn share_pool() -> bool {
     })
 }
 
+/// Whether the card is short of room, the budget being under [`SHARE_UNDER`]: where the changes that
+/// trade a little time for card memory (heaps of 4 MiB of their own for chunks, the smallest-memory
+/// cut of the streamed textures) are made by default. A card with room gains nothing from them and
+/// pays their calls, and even frame times come before using less of the card. Known by the first
+/// figures there are, and then for the run; with none yet, not short.
+pub(crate) fn short_of_room() -> bool {
+    static SHORT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match SHORT.get() {
+        Some(&short) => short,
+        None => figures().is_some_and(|f| *SHORT.get_or_init(|| f.budget < SHARE_UNDER)),
+    }
+}
+
 /// The budget under which the alias pool's host copies share memory
 /// ([`share_pool`]): as a Series S, with a host copy each, the layer held
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's

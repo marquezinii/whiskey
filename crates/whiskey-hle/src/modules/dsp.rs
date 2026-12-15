@@ -9,8 +9,8 @@
 //! the title checks it one block later and treats a late command as an
 //! overrun. A convolution is computed by a worker thread
 //! ([`workers`](super::apu::workers): one or two that the streams share, a stream
-//! always on the same one), off the title's mixer thread, and completes there; with `WHISKEY_AUDIO_ASYNC=0` (and for the streams that are
-//! not convolutions) a command completes when submitted, as it always did.
+//! always on the same one), off the title's mixer thread, and completes there, with `WHISKEY_AUDIO_ASYNC=1`; otherwise, and for the streams that are
+//! not convolutions, a command completes when submitted, as it always did.
 //!
 //! Mono convolutions of 1024-frame blocks are computed on the CPU ([`conv`]):
 //! the only streams the title activates (one wet-only convolution on each
@@ -496,7 +496,7 @@ fn deactivate(stream: *mut Stream, wait: Duration) {
 
 /// Submits one block: a mono 1024-frame convolution is queued for its stream's worker, and
 /// completes there (`submitted` moves at once, `completed` when the block is done); any other
-/// stream's output is silence, written at once. With no workers (`WHISKEY_AUDIO_ASYNC=0`) the
+/// stream's output is silence, written at once. With no workers (`WHISKEY_AUDIO_ASYNC` unset) the
 /// convolution is computed here and the block completes before this returns.
 ///
 /// If the previous block of the stream has not completed when the next is submitted, its worker is

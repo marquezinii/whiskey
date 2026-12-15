@@ -9,7 +9,7 @@
 //! order of the commands, a result being there once its command has run (a
 //! dequeue before that finds none yet, which titles poll for, and the event a
 //! command asked for is set when its result is ready). With
-//! `WHISKEY_AUDIO_ASYNC=0` a command runs where it is queued, and its result is
+//! no `WHISKEY_AUDIO_ASYNC=1` (the default) a command runs where it is queued, and its result is
 //! ready at once.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]

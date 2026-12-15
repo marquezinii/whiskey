@@ -83,17 +83,23 @@ static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 
 /// Whether a piece is cut from the free range of a heap nearest its size (the allocator's
 /// smallest-memory strategy, `d3d12ma/shim.cpp` has why), so that free space is left in large
-/// ranges for the large textures: on, but with `WHISKEY_TEXHEAP_FIT=0` the allocator's own choice.
-/// For a value of that variable (`None`: not set). The idea is DarlingLucia's `texheap_fit`
-/// (Praisser/DarlingLucia, commit b9bae8ef, GPL-3.0).
-fn fit_wanted(value: Option<&str>) -> bool {
-    value.is_none_or(|v| v.trim() != "0")
+/// ranges for the large textures. By default where the card is short of room (`short_of_room`;
+/// the walk of the free ranges is paid for each texture placed, which a card with room need not
+/// pay); `WHISKEY_TEXHEAP_FIT=1` on any card, `0` on none. For a value of that variable (`None`:
+/// not set). The idea is DarlingLucia's `texheap_fit` (Praisser/DarlingLucia, commit b9bae8ef,
+/// GPL-3.0).
+fn fit_wanted(value: Option<&str>, short_of_room: bool) -> bool {
+    match value.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => short_of_room,
+    }
 }
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
-            let fit = fit_wanted(std::env::var("WHISKEY_TEXHEAP_FIT").ok().as_deref());
+            let fit = fit_wanted(std::env::var("WHISKEY_TEXHEAP_FIT").ok().as_deref(), crate::cardmem::short_of_room());
             // SAFETY: plain queries and object creation; the allocator
             // holds the device and the adapter it is given.
             let made = unsafe {
@@ -212,11 +218,12 @@ mod tests {
     use super::fit_wanted;
 
     #[test]
-    fn pieces_are_cut_nearest_their_size_unless_the_switch_says_zero() {
-        assert!(fit_wanted(None));
-        assert!(fit_wanted(Some("1")));
-        assert!(fit_wanted(Some("")));
-        assert!(!fit_wanted(Some("0")));
-        assert!(!fit_wanted(Some(" 0\n")));
+    fn pieces_are_cut_nearest_their_size_where_the_card_is_short_of_room_unless_the_switch_says_otherwise() {
+        assert!(fit_wanted(None, true));
+        assert!(!fit_wanted(None, false));
+        assert!(!fit_wanted(Some(""), false));
+        assert!(fit_wanted(Some("1"), false));
+        assert!(!fit_wanted(Some("0"), true));
+        assert!(!fit_wanted(Some(" 0\n"), true));
     }
 }

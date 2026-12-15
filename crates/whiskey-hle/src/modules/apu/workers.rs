@@ -22,8 +22,8 @@
 //! - **Late is not lost.** A lane that was not settled by its deadline is the caller's to leak or
 //!   cancel (the callers do), never to free under a worker.
 //!
-//! `WHISKEY_AUDIO_ASYNC=0` turns all of it off: [`shared`] gives no pool, and the callers run
-//! each job where it is submitted ([`Lane::run_now`]), as before.
+//! `WHISKEY_AUDIO_ASYNC=1` turns all of it on. Without it (the default) [`shared`] gives no pool, and the
+//! callers run each job where it is submitted ([`Lane::run_now`]), as before.
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -36,12 +36,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// What `WHISKEY_AUDIO_ASYNC` says: on unless it is `0` (or `off`, as the other switches say it).
+/// What `WHISKEY_AUDIO_ASYNC` says: off unless it is `1` (or `on`). The title reads the DSP's status
+/// and the Opus results at moments this layer cannot see, and a result that is late where the plain
+/// path never made one is a change it may not take well; it is for trying until it has been played.
 fn switch_is_on(value: Option<&str>) -> bool {
-    !matches!(value.map(str::trim), Some("0" | "off"))
+    matches!(value.map(str::trim), Some("1" | "on"))
 }
 
-/// Whether the decoder and the DSP use worker threads (`WHISKEY_AUDIO_ASYNC`, on by default). Read
+/// Whether the decoder and the DSP use worker threads (`WHISKEY_AUDIO_ASYNC=1`; off by default). Read
 /// once: a connection or a stream keeps the choice it was made with.
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -49,7 +51,7 @@ pub(crate) fn enabled() -> bool {
         let on = switch_is_on(std::env::var("WHISKEY_AUDIO_ASYNC").ok().as_deref());
         tracing::info!(
             on,
-            "audio: Opus decoding and the DSP's convolution on worker threads (WHISKEY_AUDIO_ASYNC=0 for the title's own thread)"
+            "audio: Opus decoding and the DSP's convolution on worker threads (WHISKEY_AUDIO_ASYNC=1 to use them; off: the title's own thread)"
         );
         on
     })
@@ -393,12 +395,12 @@ mod tests {
     const SOON: Duration = Duration::from_secs(10);
 
     #[test]
-    fn the_switch_is_on_unless_it_says_zero() {
-        assert!(switch_is_on(None));
+    fn the_switch_is_off_unless_it_says_one() {
+        assert!(!switch_is_on(None));
         assert!(switch_is_on(Some("1")));
-        assert!(switch_is_on(Some("")));
+        assert!(switch_is_on(Some(" on ")));
+        assert!(!switch_is_on(Some("")));
         assert!(!switch_is_on(Some("0")));
-        assert!(!switch_is_on(Some(" 0 ")));
         assert!(!switch_is_on(Some("off")));
     }
 

@@ -9,31 +9,33 @@ publishes that version's section as the release's notes. The format follows
 
 ### Audio
 
-- Less crackle when the PC is busy. The game's Opus voices and its reverb are computed on threads
-  of their own instead of the one that mixes (`WHISKEY_AUDIO_ASYNC=0` goes back); the XMA voices
-  decode up to 60 ms ahead, wait 50 ms for the game's next buffer before ending, and the mixer
-  fills a ring itself when the decoder has not had its turn (`WHISKEY_AUDIO_BUFFER_MS`,
-  `WHISKEY_XMA_HOLD_MS`, `WHISKEY_XMA_REFILL`). A sound whose next buffer came late no longer
-  stays silent for good.
-- The XMA transform no longer recomputes its sines and cosines for each frame (same samples), a
-  lock the decoder took is no longer held while the audio memory is zeroed, the controller's
-  haptics never make the mixer wait, and a sample that is not a number no longer lingers in the
-  reverb.
+- The XMA voices decode up to 60 ms ahead of their rings, wait 50 ms for the game's next buffer
+  before they end (and start again if it comes after), and the game's mixer writes the next
+  block of a ring itself when it moves the read position on, trying its locks and never waiting
+  for the decoder (`WHISKEY_AUDIO_BUFFER_MS`, `WHISKEY_XMA_HOLD_MS`, `WHISKEY_XMA_REFILL`, each
+  `0` to go back).
+- New and off by default: the game's Opus voices and its reverb computed on threads of their own
+  instead of the mixer's (`WHISKEY_AUDIO_ASYNC=1`).
+- The XMA transform reads tables instead of computing sines and cosines for each frame (the same
+  samples), the decoder's lock is not held while the audio memory is zeroed, the controller's
+  haptics never make the mixer wait for their ring, a context's fields are written with a
+  compare-exchange, and a sample that is not a number is taken as zero in the reverb.
 
 ### Video memory
 
-- The card's memory holds less in big places: the buffers of constants of the lists go back to a
-  pool (`WHISKEY_CARD_CONST_POOL`), ray tracing's and geometry's chunks sit in heaps of 4 MiB
-  (`WHISKEY_FIXED_TILE_HEAP`), the streamed textures are cut from the free range nearest their
-  size (`WHISKEY_TEXHEAP_FIT`), and DLSS lets go of its old feature before it makes the new one.
-  A heap that ran out of memory is tried again a second later instead of leaving every later
-  buffer committed.
-- Fixes to the upload memory: a thread waiting for room is woken when bytes come back, and copies
-  made at the same time no longer all see the same room on the card.
+- The buffers of constants of the lists on the card go back to a pool when a list is cleared
+  (`WHISKEY_CARD_CONST_POOL`; `0` keeps one for each list as before), and DLSS lets go of its old
+  feature before it makes the new one.
+- On a card whose budget is under 10 GiB: ray tracing's and geometry's chunks are taken from
+  heaps of 4 MiB of their own, and the streamed textures are cut from the free range nearest
+  their size (`WHISKEY_FIXED_TILE_HEAP`, `WHISKEY_TEXHEAP_FIT`; `1` or `0` for any card).
+- A heap of placed buffers that ran out of memory is tried again a second later instead of
+  leaving every later buffer committed. A thread waiting for upload memory is woken when bytes come
+  back, and copies made at the same time no longer all see the same room on the card.
 
-> These were written from the sibling projects' fixes and **not yet played in Whiskey**; each
-> switch above is read by the layer when it is started from `whiskey run`, and by the launcher's
-> own start too.
+> Written from fixes in the projects Whiskey builds on. Built and unit-tested; **not yet played in
+> Whiskey, and no frame rate, video memory or audio underrun was measured**. The switches above
+> reach the game from the launcher's own start as well.
 
 ## [0.1.0] - 2026-12-15
 

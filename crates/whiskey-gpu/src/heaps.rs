@@ -50,7 +50,9 @@
 //! that the heaps kept spare are not shared), where a heap holds a few chunks and is released
 //! when they go. Where such a heap cannot be made, the chunk is taken from the card's buffer
 //! heaps as it was ([`tile_kind`]), so a chunk is refused no more often than before.
-//! `WHISKEY_FIXED_TILE_HEAP=0` takes them all from there again.
+//! That is so where the card is short of room (`crate::cardmem::short_of_room`): a card with room
+//! gains nothing from it and would pay for more heaps made and more mapping calls.
+//! `WHISKEY_FIXED_TILE_HEAP=1` or `0` says it for any card.
 //!
 //! The idea is that of two sibling projects, GPL-3.0: LarpCity pull request 5692 (commit
 //! 15e0c686: heaps of 4 MiB for ray tracing's chunks, as vodka carries it) and vodka pull
@@ -595,16 +597,25 @@ fn tile_kind(kind: Kind, pool: crate::hostmem::Pool, len: u64, fixed: bool) -> K
     }
 }
 
-/// Whether chunks are taken from heaps of their own: on, but with
-/// `WHISKEY_FIXED_TILE_HEAP=0` (read once).
+/// Whether chunks are taken from heaps of their own: by default where the card is short of room
+/// ([`crate::cardmem::short_of_room`]; more heaps made and more mapping calls are the price, which a
+/// card with room need not pay); `WHISKEY_FIXED_TILE_HEAP=1` on any card, `0` on none (read once).
 fn fixed_tile_heaps() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| fixed_tile_heaps_of(std::env::var("WHISKEY_FIXED_TILE_HEAP").ok().as_deref()))
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    match *ASKED.get_or_init(|| fixed_tile_heaps_of(std::env::var("WHISKEY_FIXED_TILE_HEAP").ok().as_deref())) {
+        Some(asked) => asked,
+        None => crate::cardmem::short_of_room(),
+    }
 }
 
-/// [`fixed_tile_heaps`] for a value of `WHISKEY_FIXED_TILE_HEAP` (`None`: not set).
-fn fixed_tile_heaps_of(value: Option<&str>) -> bool {
-    value.is_none_or(|v| v.trim() != "0")
+/// What a value of `WHISKEY_FIXED_TILE_HEAP` (`None`: not set) says: `Some(true)` for `1`,
+/// `Some(false)` for `0`, `None` for the card to decide.
+fn fixed_tile_heaps_of(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
 }
 
 /// For the line of `crate::made`: buffers placed and given back since the
@@ -700,10 +711,11 @@ mod tile_tests {
         for pool in [Pool::RayTracing, Pool::Geometry] {
             assert_eq!(tile_kind(Kind::Card, pool, 64 << 10, false), Kind::Card);
         }
-        assert!(fixed_tile_heaps_of(None));
-        assert!(fixed_tile_heaps_of(Some("1")));
-        assert!(!fixed_tile_heaps_of(Some("0")));
-        assert!(!fixed_tile_heaps_of(Some(" 0 ")));
+        assert_eq!(fixed_tile_heaps_of(None), None, "the card decides");
+        assert_eq!(fixed_tile_heaps_of(Some("1")), Some(true));
+        assert_eq!(fixed_tile_heaps_of(Some("0")), Some(false));
+        assert_eq!(fixed_tile_heaps_of(Some(" 0 ")), Some(false));
+        assert_eq!(fixed_tile_heaps_of(Some("maybe")), None);
     }
 
     #[test]

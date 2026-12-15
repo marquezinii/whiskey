@@ -19,7 +19,7 @@
 // megabytes, leave free space in which no large texture fits, and a heap is then made for one with
 // hundreds of megabytes free (a drive as a Series S: 12 heaps made so with 600 to 870 MB free).
 //
-// Where in a heap a piece is cut (`fit`, `WHISKEY_TEXHEAP_FIT`, on unless it is 0): the allocator's
+// Where in a heap a piece is cut (`fit`, `WHISKEY_TEXHEAP_FIT`: on by default where the card is short of room, 1 or 0 for any card): the allocator's
 // own choice takes the piece from a larger free range first and splits it, the smallest-memory
 // strategy takes the free range nearest the piece's size first, so that a small texture fills the
 // hole a small texture left and the large free ranges stay whole for the large textures. Which heap
