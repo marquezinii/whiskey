@@ -10,6 +10,7 @@ mod heap_events;
 mod hooks;
 mod inspect;
 mod mips;
+mod mods;
 mod pieces;
 mod run;
 mod sampler;
@@ -205,7 +206,13 @@ fn main() -> Result<()> {
             stream_budget,
             card_budget,
             title_args,
-        } => run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args),
+        } => {
+            // Mods load before the title is mapped and started.
+            if execute {
+                mods::load_mods();
+            }
+            run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
+        }
         Command::Config => show_config(),
         Command::Nvprofile => std::process::exit(whiskey_hle::nvprofile::command()),
     }
