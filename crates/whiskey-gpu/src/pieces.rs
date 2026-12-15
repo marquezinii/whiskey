@@ -334,6 +334,30 @@ impl State {
         found
     }
 
+    /// [`meeting`](Self::meeting), for the caller to release every piece it
+    /// gives under the same lock. Where `[a, b)` is whole [`REACH`]es, every
+    /// piece listed in them meets it: their lists are taken at once rather
+    /// than each piece looked up again (a large release had each of
+    /// thousands looked up, and each list filtered again at its release).
+    /// [`release`](Self::release) still takes a piece that crosses into a
+    /// neighbouring reach off that one's list.
+    fn take_for_release(&mut self, a: usize, b: usize) -> Vec<u64> {
+        if !a.is_multiple_of(REACH) || !b.is_multiple_of(REACH) {
+            return self.meeting(a, b);
+        }
+        let mut found = Vec::new();
+        for part in a / REACH..b / REACH {
+            if let Some(there) = self.by_system.remove(&part) {
+                found.extend(there);
+            }
+        }
+        // In address order as `meeting` gives them, and a piece over two
+        // reaches once.
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
     /// What waited for submissions that have now finished is free again.
     fn settle(&mut self) {
         let finished = crate::host::submissions().1;
@@ -887,9 +911,82 @@ pub(crate) fn released(system: usize, len: usize) {
     }
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
-    for address in s.meeting(system, system + len.max(1)) {
+    for address in s.take_for_release(system, system + len.max(1)) {
         s.release(address);
         add(RELEASED, 1);
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    fn insert(s: &mut State, address: u64, system: usize, used: usize) {
+        s.pieces.insert(
+            address,
+            Piece {
+                id: address,
+                slot: 0,
+                offset: address,
+                len: (used as u64).max(1).next_multiple_of(UNIT),
+                system,
+                used,
+                object: address as usize,
+                bind: 0,
+                kind: Kind::Other,
+                written: false,
+                span: None,
+                #[cfg(feature = "diagnostics")]
+                bound: false,
+            },
+        );
+        s.by_object.insert(address as usize, address);
+        for part in system / REACH..=(system + used.max(1) - 1) / REACH {
+            s.by_system.entry(part).or_default().push(address);
+        }
+    }
+
+    #[test]
+    fn whole_reaches_are_taken_once_in_address_order() {
+        let mut s = State::default();
+        insert(&mut s, 3 * UNIT, REACH - 1, 2);
+        insert(&mut s, UNIT, 2 * REACH - 1, 2);
+        insert(&mut s, 2 * UNIT, 2 * REACH, 0);
+        insert(&mut s, 4 * UNIT, 3 * REACH, 1);
+        let expected = s.meeting(REACH, 3 * REACH);
+        assert_eq!(expected, [UNIT, 2 * UNIT, 3 * UNIT]);
+        let taken = s.take_for_release(REACH, 3 * REACH);
+        assert_eq!(taken, expected);
+        assert!(!s.by_system.contains_key(&1));
+        assert!(!s.by_system.contains_key(&2));
+        assert_eq!(s.by_system[&0], [3 * UNIT]);
+        for address in taken {
+            s.release(address);
+        }
+        assert!(!s.by_system.contains_key(&0));
+        assert_eq!(s.by_system[&3], [4 * UNIT]);
+        assert_eq!(s.by_object.len(), 1);
+        let units: Vec<_> = s
+            .resting
+            .iter()
+            .map(|(_, rest)| match rest {
+                Rest::Units(_, first, _, _) => *first,
+                Rest::Own(_) => panic!("a piece of a large buffer"),
+            })
+            .collect();
+        assert_eq!(units, [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_release_of_part_of_a_reach_leaves_the_other_pieces_listed() {
+        let mut s = State::default();
+        insert(&mut s, UNIT, 0, 4096);
+        insert(&mut s, 32 * UNIT, 4096, 4096);
+        insert(&mut s, 64 * UNIT, 8192, 4096);
+        assert_eq!(s.take_for_release(0, 4096), [UNIT]);
+        assert_eq!(s.take_for_release(8192, REACH), [64 * UNIT]);
+        assert_eq!(s.take_for_release(4096, 8192), [32 * UNIT]);
+        assert_eq!(s.by_system[&0], [UNIT, 32 * UNIT, 64 * UNIT]);
     }
 }
 
