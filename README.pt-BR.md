@@ -65,7 +65,9 @@ rodando enquanto você joga além do jogo.
 - **Controle:** os controles conectados agora, os símbolos que o jogo mostra (Xbox ou
   PlayStation), e os gatilhos adaptáveis do DualSense, a força deles, a resposta háptica e o
   touchpad.
-- **Mods:** instalados e atualizados pelo launcher, cada um direto dos lançamentos do autor.
+- **Mods:** Kerosene, Menyoo DX12, Leonida Undead, Spotify Radio e SumoNoir Achievements
+  instalados com um clique e atualizados pelo launcher, cada um direto dos lançamentos do
+  autor; suas configurações ficam numa atualização. Uma chave joga sem eles.
 - **Saves:** traga saves de outro launcher ou tudo de uma instalação anterior; faça backup com
   um clique.
 - **Sistema:** a sua placa de vídeo e o driver, uma verificação da instalação, as bibliotecas,

@@ -64,8 +64,9 @@ the game.
   and keyboard with their bindings.
 - **Controller:** the pads connected now, the button symbols the game shows (Xbox or
   PlayStation), and a DualSense's adaptive triggers, their strength, haptics and touchpad.
-- **Mods:** installed and kept up to date by the launcher, each from its author's own
-  releases.
+- **Mods:** Kerosene, Menyoo DX12, Leonida Undead, Spotify Radio and SumoNoir Achievements
+  installed with one click and kept up to date by the launcher, each from its author's own
+  releases; your settings stay at an update. One switch plays without them.
 - **Saves:** bring saves from another launcher or everything from an earlier install; back
   them up with one click.
 - **System:** your graphics card and its driver, a check of the install, the libraries,
