@@ -48,6 +48,19 @@
 //! Sharing is for a card that has no room for a host copy each
 //! (`crate::cardmem::share_pool`); with room, nothing here is used.
 //!
+//! **Kept apart** (`WHISKEY_ALIAS_GUARDS=0` lays the pool out as before):
+//! the PC's texel layout of a texture is the card's own, not the console's,
+//! so two members laid over each other on the host do not hold each
+//! other's bytes where the console's do, and a member the title reads
+//! across a discard (counting on what its pages held) reads the other's
+//! texels instead. Two kinds are kept from that:
+//! - a member of a format [`own_formats`] names (by default R11G11B10, the
+//!   copy of the scene the water reads in the next frame: shared, it drew
+//!   coloured dots along waterlines) overlaps no other, where the bytes that
+//!   costs fit the card's room ([`fits`]; else the layout is made without);
+//! - the shoreline pair ([`kept_apart`]) overlaps only where the title has
+//!   all of one in the other's pages (in part, a blue fringe at the shore).
+//!
 //! Lock order: [`STATE`] is taken under a texture's own lock
 //! (`crate::resource` `hosted`); a buffer's copy asks for its place with no
 //! lock of `crate::shadow`'s held. Under it only the reservations' lock
@@ -132,7 +145,11 @@ const UNLIKE: usize = 4;
 const BUSY: usize = 5;
 const NO_HEAP: usize = 6;
 const REFUSED: usize = 7;
-const COUNTS: usize = 8;
+/// Members given memory of their own ([`own_formats`]); layouts made without
+/// that because its bytes did not fit the card's room ([`fits`]).
+const ISOLATED: usize = 8;
+const ISOLATION_REFUSED: usize = 9;
+const COUNTS: usize = 10;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// Of the layout made last: members, the bytes of a host copy each, the
 /// heaps' bytes.
@@ -231,6 +248,9 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
         return None;
     }
     let placement = crate::regions::pool_placements();
+    // The card's figures, for a layout to be made here ([`fits`]): asked
+    // with no lock of ours held (`crate::cardmem` takes its own).
+    let figures = crate::cardmem::figures();
     let mut g = state();
     let s = g.as_mut()?;
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
@@ -243,7 +263,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
         if s.refused.contains(&(range.0, range.1, placement)) {
             return None;
         }
-        match lay_out(&s.members, range, placement) {
+        match lay_out(&s.members, range, placement, figures) {
             Ok(layout) => s.layouts.push(layout),
             Err(Why::Busy) => {
                 COUNT[BUSY].fetch_add(1, Relaxed);
@@ -320,14 +340,19 @@ fn keep_resident(host: &crate::host::Host, heap: &ID3D12Heap) {
 }
 
 /// The layout of reservation `range`, the pool's `placement`th, for
-/// `members` (module comment).
-fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
+/// `members` (module comment), with the card's `figures` of the moment.
+fn lay_out(
+    members: &BTreeMap<usize, Member>,
+    range: (usize, usize),
+    placement: u64,
+    figures: Option<crate::cardmem::Figures>,
+) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
-    // (The pages come in address order.)
+    // (The pages come in address order, each with its address.)
     let under = |from: usize, to: usize| {
         let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
-        pages[first..].iter().take_while(move |p| p.0 < to).map(|p| p.1)
+        pages[first..].iter().take_while(move |p| p.0 < to).copied()
     };
     struct One {
         address: usize,
@@ -335,6 +360,11 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         size: u64,
         alignment: u64,
         heap: usize,
+        /// Its bytes of title memory (its host copy's are `size`).
+        bytes: u64,
+        /// Each of the title's pages under it, with the bytes of it the
+        /// member has.
+        spans: Vec<Span>,
     }
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: a plain query into a structure of the size given.
@@ -348,15 +378,11 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     .is_ok()
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
     let mut ones: Vec<One> = Vec::new();
-    let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
+        let spans: Vec<Span> =
+            under(address, m.end).map(|(at, page)| (page, address.max(at) - at, m.end.min(at + PAGE) - at)).collect();
         // One the title gave no pages has no memory of the pool's.
-        let mut any = false;
-        for page in under(address, m.end) {
-            by_page.entry(page).or_default().push(ones.len());
-            any = true;
-        }
-        if !any {
+        if spans.is_empty() {
             continue;
         }
         let (size, alignment) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
@@ -365,7 +391,6 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             // SAFETY: a plain query on a live device.
             let info = unsafe { host.device.GetResourceAllocationInfo(0, &[m.desc]) };
             if info.SizeInBytes == u64::MAX || info.Alignment == 0 {
-                by_page.values_mut().for_each(|v| v.retain(|&i| i != ones.len()));
                 continue;
             }
             // What it takes made castable, where the host says: no less
@@ -376,41 +401,69 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
             )
         };
-        ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        ones.push(One {
+            address,
+            desc: m.desc,
+            size,
+            alignment,
+            heap: if one_heap { 0 } else { kind(&m.desc) },
+            bytes: (m.end - address) as u64,
+            spans,
+        });
     }
-    let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
-    for there in by_page.values() {
-        for &i in there {
-            for &j in there {
-                shares[i][j] = i != j;
-            }
-        }
-    }
+    let spans: Vec<&[Span]> = ones.iter().map(|o| o.spans.as_slice()).collect();
+    let (shares, common) = sharing(&spans);
+    // What is kept apart (module comment): members of their own, and the
+    // shoreline pair where it overlaps in part.
+    let guards = guards_on();
+    let policy = own_formats();
+    let isolated: Vec<bool> = ones.iter().map(|o| guards && policy.formats.contains(&o.desc.Format.0)).collect();
+    let apart = |i: usize, j: usize| {
+        guards && kept_apart((&ones[i].desc, ones[i].bytes), (&ones[j].desc, ones[j].bytes), common[i][j])
+    };
+    let slots: Vec<Slot> =
+        ones.iter().map(|o| Slot { size: o.size, alignment: o.alignment, heap: o.heap, address: o.address }).collect();
+    let heaps_n = if one_heap { 1 } else { 3 };
     // Largest first, each at the lowest offset (0, or the end of one
     // placed) where everything placed that it would overlap shares a page
-    // with it.
-    let mut order: Vec<usize> = (0..ones.len()).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
-    let heaps_n = if one_heap { 1 } else { 3 };
-    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
-    let mut offsets = vec![0u64; ones.len()];
-    for &i in &order {
-        let one = &ones[i];
-        let there = &mut placed[one.heap];
-        let at = ends[one.heap]
-            .iter()
-            .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
-            .unwrap_or(0);
-        offsets[i] = at;
-        there.push((at, at + one.size, i));
-        let end = at + one.size;
-        let ends = &mut ends[one.heap];
-        if let Err(spot) = ends.binary_search(&end) {
-            ends.insert(spot, end);
+    // with it and may overlap it; `isolate`: members of their own overlap
+    // none.
+    let packed = |isolate: bool| {
+        pack(&slots, heaps_n, |i, j, _| {
+            shares[i][j] && !(isolate && (isolated[i] || isolated[j])) && !apart(i, j)
+        })
+    };
+    let total = |placed: &[Vec<(u64, u64, usize)>]| placed.iter().map(|there| heap_size(there, &slots).0).sum::<u64>();
+    let isolated_n = isolated.iter().filter(|&&b| b).count();
+    let mut isolating = isolated_n > 0;
+    let (offsets, placed) = if isolating && !policy.named {
+        // Their own memory costs what the layout grows by: taken where that
+        // fits the card's room, else the layout without it.
+        let with = packed(true);
+        let without = packed(false);
+        let more = total(&with.1).saturating_sub(total(&without.1));
+        if fits(figures, more) {
+            with
+        } else {
+            isolating = false;
+            COUNT[ISOLATION_REFUSED].fetch_add(1, Relaxed);
+            tracing::info!(
+                more_mb = more >> 20,
+                used_mb = figures.map(|f| f.used >> 20),
+                target_mb = figures.map(|f| f.target() >> 20),
+                "alias pool: its members of their own formats share as the others do, the bytes that takes not fitting \
+                 the card's room (the water's copy of the scene may show dots along waterlines)"
+            );
+            without
         }
+    } else {
+        packed(isolating)
+    };
+    if isolating {
+        COUNT[ISOLATED].fetch_add(isolated_n as u64, Relaxed);
     }
+    let pairs_apart =
+        (0..ones.len()).map(|i| (i + 1..ones.len()).filter(|&j| shares[i][j] && apart(i, j)).count()).sum::<usize>();
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
     } else {
@@ -419,10 +472,9 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
     let mut held = 0u64;
     for (n, there) in placed.iter().enumerate() {
-        let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
-        let alignment = there.iter().map(|p| ones[p.2].alignment).max().unwrap_or(PAGE as u64);
+        let (size, alignment) = heap_size(there, &slots);
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: top.next_multiple_of(alignment),
+            SizeInBytes: size,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: alignment,
             Flags: flags[n],
@@ -449,7 +501,13 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     LAST[0].store(ones.len() as u64, Relaxed);
     LAST[1].store(own, Relaxed);
     LAST[2].store(held, Relaxed);
-    tracing::debug!(
+    // (Once a layout, a few a run: what was kept apart is for a reader of
+    // the log to see.)
+    tracing::info!(
+        guards,
+        own_formats = ?policy.formats,
+        members_of_their_own = if isolating { isolated_n } else { 0 },
+        shoreline_pairs_apart = pairs_apart,
         "alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB with memory of its \
          own each, {} MB in {} heap(s), members overlapping only where the title has them share a page",
         range.0,
@@ -466,6 +524,283 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
         .collect();
     Ok(Layout { range, placement, heaps, places })
+}
+
+/// One of the title's pages under a member: the page, and the bytes of it
+/// the member has (from, to).
+type Span = ([usize; 2], usize, usize);
+
+/// Over the title's pages under each member (`spans`), which two share a
+/// page (`[i][j]`), and the bytes they have in common in those pages (where
+/// their ranges of one page meet, summed over the pages): two that share a
+/// page may have none in common.
+fn sharing(spans: &[&[Span]]) -> (Vec<Vec<bool>>, Vec<Vec<u64>>) {
+    let n = spans.len();
+    let mut by_page: HashMap<[usize; 2], Vec<(usize, usize, usize)>> = HashMap::new();
+    for (i, its) in spans.iter().enumerate() {
+        for &(page, from, to) in its.iter() {
+            by_page.entry(page).or_default().push((i, from, to));
+        }
+    }
+    let mut shares = vec![vec![false; n]; n];
+    let mut common = vec![vec![0u64; n]; n];
+    for there in by_page.values() {
+        for &(i, from_i, to_i) in there {
+            for &(j, from_j, to_j) in there {
+                if i != j {
+                    shares[i][j] = true;
+                    common[i][j] += to_i.min(to_j).saturating_sub(from_i.max(from_j)) as u64;
+                }
+            }
+        }
+    }
+    (shares, common)
+}
+
+/// What [`pack`] needs of a member: its host copy's size and alignment, its
+/// heap, and its address (the order among members of one size).
+#[derive(Clone, Copy)]
+struct Slot {
+    size: u64,
+    alignment: u64,
+    heap: usize,
+    address: usize,
+}
+
+/// `slots` packed in `heaps` heaps: largest first (by address among equal
+/// sizes), each at the lowest offset on its alignment, 0 or the end of one
+/// placed, where every member placed that it would overlap lets it
+/// (`allow(i, j, bytes)`, for `bytes` of overlap). Each one's offset, and
+/// each heap's members as (from, to, member).
+fn pack(slots: &[Slot], heaps: usize, allow: impl Fn(usize, usize, u64) -> bool) -> (Vec<u64>, Vec<Vec<(u64, u64, usize)>>) {
+    let mut order: Vec<usize> = (0..slots.len()).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(slots[i].size), slots[i].address));
+    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps];
+    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps];
+    let mut offsets = vec![0u64; slots.len()];
+    for &i in &order {
+        let one = slots[i];
+        let there = &mut placed[one.heap];
+        // (The end of the last one placed always takes it: nothing lies
+        // past that.)
+        let at = ends[one.heap]
+            .iter()
+            .map(|&end| end.next_multiple_of(one.alignment))
+            .find(|&at| {
+                there.iter().all(|&(from, to, j)| {
+                    to <= at || from >= at + one.size || allow(i, j, to.min(at + one.size) - from.max(at))
+                })
+            })
+            .unwrap_or(0);
+        offsets[i] = at;
+        there.push((at, at + one.size, i));
+        let end = at + one.size;
+        let ends = &mut ends[one.heap];
+        if let Err(spot) = ends.binary_search(&end) {
+            ends.insert(spot, end);
+        }
+    }
+    (offsets, placed)
+}
+
+/// The size and alignment of a heap of the members `there` of `slots`
+/// ([`pack`]): to the end of the last, on 64 KiB and on the largest
+/// alignment among them.
+fn heap_size(there: &[(u64, u64, usize)], slots: &[Slot]) -> (u64, u64) {
+    let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
+    let alignment = there.iter().map(|p| slots[p.2].alignment).max().unwrap_or(PAGE as u64);
+    (top.next_multiple_of(alignment), alignment)
+}
+
+/// Whether members are kept apart (module comment): unless
+/// `WHISKEY_ALIAS_GUARDS=0`, which lays the pool out as before.
+fn guards_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = std::env::var("WHISKEY_ALIAS_GUARDS").map_or(true, |v| v.trim() != "0");
+        if !on {
+            tracing::info!("alias pool: nothing kept apart, laid out as before (WHISKEY_ALIAS_GUARDS=0)");
+        }
+        on
+    });
+    *ON
+}
+
+/// The formats whose members overlap no other (module comment).
+struct OwnFormats {
+    formats: Vec<i32>,
+    /// Named by `WHISKEY_ALIAS_OWN`: taken whatever they cost, not only
+    /// where that fits the card's room ([`fits`]).
+    named: bool,
+}
+
+/// The formats `WHISKEY_ALIAS_OWN` names (DXGI format numbers by commas or
+/// spaces; empty, or no number: none), else R11G11B10 (26).
+///
+/// R11G11B10 is the copy of the scene the water reads in the next frame.
+/// Shared with another member, it took that one's texels at its edge:
+/// coloured dots along waterlines. Sharing only where the title shares all
+/// of the smaller one's pages did not take them away on every card (an RX
+/// 9070 XT still showed some); memory of its own did. It costs the copy's
+/// size, about 20 MB at 1440p. From clancy-larp (ka1qux/clancy-larp,
+/// GPL-3.0-or-later) 4a46881 and adae0ed, with the room it must fit from
+/// VODKA (skuza-oss/vodka, GPL-3.0-or-later).
+fn own_formats() -> &'static OwnFormats {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
+    static OWN: std::sync::LazyLock<OwnFormats> = std::sync::LazyLock::new(|| {
+        let named = std::env::var("WHISKEY_ALIAS_OWN").ok();
+        OwnFormats { formats: formats_named(named.as_deref(), &[DXGI_FORMAT_R11G11B10_FLOAT.0]), named: named.is_some() }
+    });
+    &OWN
+}
+
+/// DXGI format numbers by commas or spaces (empty, or no number: none);
+/// `default` where the variable is not set.
+fn formats_named(var: Option<&str>, default: &[i32]) -> Vec<i32> {
+    match var {
+        None => default.to_vec(),
+        Some(v) => v.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|w| w.trim().parse::<i32>().ok()).collect(),
+    }
+}
+
+/// Whether the members of `a` and `b`, each with its bytes of title memory,
+/// `common` of them in common on the title's pages, are kept apart on the
+/// host though they share a page: the shoreline pair ([`shoreline_pair`])
+/// where neither lies whole in what they have in common.
+fn kept_apart((a, bytes_a): (&D3D12_RESOURCE_DESC, u64), (b, bytes_b): (&D3D12_RESOURCE_DESC, u64), common: u64) -> bool {
+    if common >= bytes_a && common >= bytes_b {
+        return false;
+    }
+    shoreline_pair(a, b)
+}
+
+/// The shoreline pair: an RGBA32F texture the title writes as unordered
+/// access and samples later, and an R11G11B10 target it draws into and
+/// writes, of which the console has part in the other's pages. The card's
+/// layout of each is its own: laid over each other on the host even at the
+/// console's offsets, they left a blue fringe along the shore. Told by
+/// format, dimension and use, whatever other uses either allows. From VODKA
+/// (skuza-oss/vodka, GPL-3.0-or-later) pull requests 443 and 2209.
+fn shoreline_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT};
+    let (storage, target) = match (a.Format, b.Format) {
+        (DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT) => (a, b),
+        (DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT) => (b, a),
+        _ => return false,
+    };
+    let unordered = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let drawn = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | unordered;
+    storage.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && target.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && (storage.Flags & unordered) == unordered
+        && (target.Flags & drawn) == drawn
+}
+
+/// Whether `bytes` more of the pool fit the card's room by `figures`: under
+/// the layer's target with the streamed textures' reserve kept
+/// (`crate::cardmem`). No figures: not known to, so they do not. An 8 GB
+/// card that took more of the pool than it had room for went past its
+/// budget and lost the device (VODKA pull request 1596).
+fn fits(figures: Option<crate::cardmem::Figures>, bytes: u64) -> bool {
+    figures.is_some_and(|f| bytes <= f.target().saturating_sub(f.used).saturating_sub(f.reserve()))
+}
+
+#[cfg(test)]
+mod kept_apart_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_FLAG_NONE,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    };
+
+    #[test]
+    fn the_water_copy_has_its_own_memory_by_default_and_the_variable_wins() {
+        assert_eq!(formats_named(None, &[26]), vec![26]);
+        assert_eq!(formats_named(Some(""), &[26]), Vec::<i32>::new());
+        assert_eq!(formats_named(Some("26, 10 24"), &[26]), vec![26, 10, 24]);
+        assert_eq!(formats_named(Some("none"), &[26]), Vec::<i32>::new());
+    }
+
+    #[test]
+    fn pages_shared_and_bytes_in_common_are_told_apart() {
+        // Page A: member 0 all of it, member 1 its first 16 KiB. Page B: member
+        // 1 alone. Page C: member 2 its first half, member 3 its second half.
+        let a = [([0, 1], 0, 0x10000)];
+        let b = [([0, 1], 0, 0x4000), ([0, 2], 0, 0x10000)];
+        let c = [([0, 3], 0, 0x8000)];
+        let d = [([0, 3], 0x8000, 0x10000)];
+        let (shares, common) = sharing(&[&a, &b, &c, &d]);
+        assert!(shares[0][1] && shares[1][0]);
+        assert_eq!((common[0][1], common[1][0]), (0x4000, 0x4000));
+        assert!(!shares[0][2] && !shares[1][3]);
+        // Two of one page with no byte in common share it all the same.
+        assert!(shares[2][3]);
+        assert_eq!(common[2][3], 0);
+        assert!(!shares[0][0]);
+    }
+
+    #[test]
+    fn members_overlap_only_where_they_are_let() {
+        let slot = |size: u64, address: usize| Slot { size, alignment: 1, heap: 0, address };
+        // A (8) may overlap C (4); B (6) none.
+        let slots = [slot(8, 0), slot(6, 1), slot(4, 2)];
+        let a_and_c = |i: usize, j: usize| matches!((i, j), (0, 2) | (2, 0));
+        let (offsets, placed) = pack(&slots, 1, |i, j, _| a_and_c(i, j));
+        assert_eq!(offsets, [0, 8, 0]);
+        assert_eq!(heap_size(&placed[0], &slots), (PAGE as u64, 1));
+        // Let by no more than 2 bytes, C goes past B.
+        let (offsets, _) = pack(&slots, 1, |i, j, bytes| a_and_c(i, j) && bytes <= 2);
+        assert_eq!(offsets, [0, 8, 14]);
+        // In heaps of their own, none meets another.
+        let apart = [Slot { heap: 1, ..slots[0] }, slots[1], Slot { heap: 2, ..slots[2] }];
+        let (offsets, placed) = pack(&apart, 3, |_, _, _| false);
+        assert_eq!(offsets, [0, 0, 0]);
+        assert_eq!(placed.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1, 1]);
+    }
+
+    #[test]
+    fn the_shoreline_pair_is_kept_apart_only_where_it_overlaps_in_part() {
+        let storage = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let target = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            Flags: storage.Flags | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..storage
+        };
+        let (full, part) = (4 << 20, 960 << 10);
+        assert!(kept_apart((&storage, full), (&target, part), part));
+        assert!(kept_apart((&target, part), (&storage, full), part));
+        assert!(!kept_apart((&storage, full), (&target, full), full));
+        // Other uses allowed besides change nothing.
+        let both = D3D12_RESOURCE_DESC { Flags: target.Flags | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, ..target };
+        assert!(kept_apart((&storage, full), (&both, part), part));
+        // Another format, a target only drawn into or only written, or one
+        // that is only sampled, is no shoreline pair.
+        let mask = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8_UNORM, ..target };
+        let drawn = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..target };
+        let sampled = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..target };
+        for other in [mask, drawn, sampled] {
+            assert!(!kept_apart((&storage, full), (&other, part), part));
+        }
+    }
+
+    #[test]
+    fn memory_of_their_own_is_taken_only_where_its_bytes_fit_the_room() {
+        use crate::cardmem::Figures;
+        let f = Figures { budget: 8 << 30, system: 8 << 30, used: 5 << 30 };
+        let room = f.target() - f.used - f.reserve();
+        assert!(fits(Some(f), room));
+        assert!(!fits(Some(f), room + 1));
+        assert!(!fits(Some(Figures { used: 8 << 30, ..f }), 1));
+        assert!(!fits(None, 1));
+    }
 }
 
 /// The size and alignment of a texture of `desc` made castable to `casts`,
@@ -508,7 +843,8 @@ pub(crate) fn report() {
          of {} members, {} MB with memory of its own each, {} MB in its heaps; host copies placed in a heap since the start: \
          {} textures, {} buffers; made with memory of their own: {} not in the layout (made after it), {} of another \
          description than laid out, {} whose placement the host refused (each expected 0); layouts put off because the \
-         pages' table was busy {}, heaps refused {}",
+         pages' table was busy {}, heaps refused {}; members given memory of their own {}, layouts made without that \
+         for want of room {}",
         u8::from(crate::cardmem::share_pool()),
         c[LAID_OUT],
         LAST[0].load(Relaxed),
@@ -521,5 +857,7 @@ pub(crate) fn report() {
         c[REFUSED],
         c[BUSY],
         c[NO_HEAP],
+        c[ISOLATED],
+        c[ISOLATION_REFUSED],
     );
 }
