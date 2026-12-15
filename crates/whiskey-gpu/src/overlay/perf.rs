@@ -554,8 +554,12 @@ mod sampler {
         if enough {
             let median = r.minute[r.minute.len() / 2];
             let hitches = r.minute.iter().filter(|&&ms| hitch(ms, median, target)).count();
+            // As the log's line counts them: past twice the median, whatever
+            // the pace.
+            let past = r.minute.iter().take_while(|&&ms| ms > 2.0 * median).count();
             rows.push(line("longest frame", format!("{:.1} ms", r.minute[0]), Tone::Value));
             rows.push(line("hitches, last minute", hitches.to_string(), if hitches > 0 { Tone::Fixed } else { Tone::Value }));
+            rows.push(line("past twice the median", past.to_string(), if past > 0 { Tone::Fixed } else { Tone::Value }));
         }
         rows.push(line("paced at", format!("{target:.1} ms, {}", fps(target)), Tone::Value));
         if let Some(copied) = r.copied {
@@ -621,6 +625,24 @@ mod tests {
             assert!(says(&compact, what), "{what}");
         }
         assert!(says(&detailed, "pipelines") && !says(&compact, "pipelines"));
+    }
+
+    #[test]
+    fn the_detailed_panel_counts_the_frames_past_twice_the_median() {
+        let past = |minute: &[f32]| {
+            let mut r = reading(true);
+            r.minute = minute.to_vec();
+            r.minute.sort_by(|a, b| b.total_cmp(a));
+            let p = panel(&r);
+            let row = p.rows.iter().find(|r| r.spans.iter().any(|s| s.text == "past twice the median")).expect("the row");
+            row.spans.last().map(|s| s.text.clone())
+        };
+        // One frame in a hundred of 80 ms among frames of 33.4: ten of 1000.
+        let minute: Vec<f32> = (0..1000).map(|i| if i % 100 == 0 { 80.0 } else { 33.4 }).collect();
+        assert_eq!(past(&minute).as_deref(), Some("10"));
+        // 58 ms is a hitch at a pace of 33.3 ms, but not past twice the median.
+        let minute: Vec<f32> = (0..1000).map(|i| if i % 100 == 0 { 58.0 } else { 33.4 }).collect();
+        assert_eq!(past(&minute).as_deref(), Some("0"));
     }
 
     #[test]

@@ -13002,6 +13002,10 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    /// Times between presents of 2 s or more since that line, left out of
+    /// it as `crate::session` leaves them out of the run: a load's, not
+    /// play's.
+    paused: u32,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -13019,6 +13023,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            paused: 0,
             caption: None,
             plots: Plots::new(),
         }
@@ -13030,8 +13035,15 @@ impl Meter {
     /// not say. The title moves its world by the time its frame before took,
     /// so what shows as uneven motion is the change from
     /// one time to the next.
+    ///
+    /// With them the lows as the F9 panel and the run's line give them (the
+    /// mean of the slowest hundredth and thousandth of the frames), the
+    /// frames of more than twice the median, and the run's lows so far: a
+    /// window of a few seconds holds few frames, its thousandth is its
+    /// longest frame alone.
     fn intervals_line(&mut self) {
         let mut times = std::mem::take(&mut self.intervals);
+        let paused = std::mem::take(&mut self.paused);
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();
@@ -13039,15 +13051,28 @@ impl Meter {
             let at = |sorted: &[u32], share: f64| {
                 f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
             };
+            let fps = |ms: f64| 1000.0 / ms.max(0.001);
+            let w = crate::session::window(&times).expect("two times at least");
+            let run = crate::session::figures_now().map_or_else(String::new, |f| {
+                format!("; this run so far: 1% low {:.1} fps, 0.1% low {:.1} fps", fps(f.low_1), fps(f.low_01))
+            });
+            let paused = if paused > 0 { format!(" ({paused} pauses of 2 s or more left out)") } else { String::new() };
             tracing::info!(
-                "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
-                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}",
+                "times between presents over {} frames{paused}: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, \
+                 99th {:.1}, longest {:.1}; slowest 1% {:.1} ms ({:.1} fps), slowest 0.1% {:.1} ms ({:.1} fps), {} \
+                 past twice the median; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest \
+                 {:.1}{run}",
                 times.len(),
                 at(&times, 0.0),
-                at(&times, 0.5),
+                w.median,
                 at(&times, 0.95),
                 at(&times, 0.99),
-                at(&times, 1.0),
+                w.longest,
+                w.low_1,
+                fps(w.low_1),
+                w.low_01,
+                fps(w.low_01),
+                w.past_twice_median,
                 at(&steps, 0.5),
                 at(&steps, 0.95),
                 at(&steps, 1.0),
@@ -13061,7 +13086,12 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            let us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+            if us < 2_000_000 {
+                self.intervals.push(us);
+            } else {
+                self.paused += 1;
+            }
             crate::pipeline::presented(now - before);
             crate::session::frame(now - before);
         }
