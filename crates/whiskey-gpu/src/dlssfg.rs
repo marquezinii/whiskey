@@ -976,8 +976,15 @@ impl Presenting {
 
     fn present(&self) {
         let _zone = whiskey_tracy::zone!("frame generation: swap chain Present");
+        // As the title's own presents: with `WHISKEY_VSYNC=1` each of FSR's
+        // pictures waits for the screen's refresh too (`crate::vsync`), under
+        // the presenting side's lock: the title's present may then wait up to
+        // a refresh for one in progress, and on a screen with fewer refreshes
+        // a second than pictures shown it lets go the generated ones that
+        // still wait ([`Self::catch_up`]).
+        let (interval, flags) = crate::host::present_params();
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        crate::host::presented(unsafe { self.swap_chain.Present(interval, flags) });
         PRESENTED.fetch_add(1, Relaxed);
     }
 

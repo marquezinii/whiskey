@@ -12388,9 +12388,30 @@ fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
     if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 
-/// The flags of a present at interval 0 ([`TEARING`]).
-pub(crate) fn present_flags() -> DXGI_PRESENT {
-    if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
+/// A present's sync interval and flags, for the title's presents and frame
+/// generation's alike: interval 0 and the tearing flag where the swap chain
+/// has it ([`TEARING`]), or with `WHISKEY_VSYNC=1` interval 1 and no flag
+/// (`crate::vsync`, which also says what becomes of it while DLSS generates
+/// frames and Streamline cannot present them waiting for the refresh).
+///
+/// Ported from VODKA (skuza-oss/vodka, commit 9ce1d88), GPL-3.0-or-later.
+pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
+    let vsync = crate::vsync::on();
+    let refused = vsync
+        && crate::streamline::active()
+        && crate::dlssfg::dlss_asked()
+        && crate::streamline::dlssg_vsync_supported() == Some(false);
+    if refused {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "WHISKEY_VSYNC: Streamline says DLSS frame generation cannot present waiting for the refresh on \
+                 this driver and screen; while it generates, presents are at interval 0 without tearing (said once)"
+            );
+        }
+    }
+    let (interval, tearing) = crate::vsync::params(vsync, refused, TEARING.load(Ordering::Relaxed));
+    (interval, if tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) })
 }
 
 struct Presenter {
@@ -13164,7 +13185,8 @@ impl Host {
             {
                 let _zone = whiskey_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
-                presented(p.swap_chain.Present(0, present_flags()));
+                let (interval, flags) = present_params();
+                presented(p.swap_chain.Present(interval, flags));
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
@@ -13252,6 +13274,10 @@ impl Host {
                 tearing = TEARING.load(Ordering::Relaxed),
                 "swap chain: presenting to a window"
             );
+            // How the presents stand to the screen the window is on (variable
+            // refresh), and that screen's rate for `WHISKEY_FRAME_CAP=vrr`: as
+            // of here, not followed when the window moves to another screen.
+            crate::frame::screen_refresh(crate::vsync::said(hwnd, TEARING.load(Ordering::Relaxed), present_params().0));
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,

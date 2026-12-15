@@ -161,6 +161,20 @@ pub fn ask_scale(scale: f64) {
 /// its request is the byte at `request`.
 pub fn reset_hooked(request: usize) {
     RESET_REQUEST.store(request, Relaxed);
+    // The title has not started: the samplers it makes before its first
+    // frame reset take the scale asked for.
+    mip_bias_scale(asked_for(), None);
+}
+
+/// Tells `crate::mip_bias` (`WHISKEY_MIP_BIAS=auto`) the scene's width over
+/// the output's for what is `taken` (or asked): `measured` where the sizes
+/// are known, else the scale asked for; none while the title's own upscaler
+/// answers.
+///
+/// Ported from VODKA (skuza-oss/vodka, commit ad61e45), GPL-3.0-or-later.
+fn mip_bias_scale(taken: u64, measured: Option<f32>) {
+    let answers = wanted() && NOT_USED.get().is_none() && upscaler_of(taken) != OWN;
+    crate::mip_bias::set_scale(answers.then(|| measured.unwrap_or(f32::from_bits(taken as u32))));
 }
 
 /// The begin of the render thread's frames is hooked
@@ -252,6 +266,7 @@ pub(crate) fn on() -> bool {
 pub fn resetting() {
     crate::slotfree::frame_reset();
     let asked = asked_for();
+    mip_bias_scale(asked, None);
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
         tracing::info!(
@@ -272,12 +287,18 @@ pub fn answers() -> bool {
 /// `height`: each side the scale taken of the output's, to the nearest
 /// line of the title's grid ([`GRID`]) that is not past the output's.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    let taken = taken();
+    let scale = f64::from(f32::from_bits(taken as u32));
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
     };
-    (side(width), side(height))
+    let render = (side(width), side(height));
+    // The scale as the grid gives it.
+    if width > 0 {
+        mip_bias_scale(taken, Some(render.0 as f32 / width as f32));
+    }
+    render
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
@@ -1235,6 +1256,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     }
     for (i, v) in render.iter().chain(&upscale).enumerate() {
         SIZES[i].store(*v, Relaxed);
+    }
+    // The scale DLSS or FSR is given (`WHISKEY_MIP_BIAS=auto`).
+    if upscale[0] > 0 && render[0] > 0 {
+        crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
     }
     {
         let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());

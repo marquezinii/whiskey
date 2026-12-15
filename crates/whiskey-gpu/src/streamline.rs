@@ -819,6 +819,25 @@ fn roomy() -> bool {
     crate::host::host().and_then(|h| h.video_memory_groups()).is_some_and(|g| g[0][0] >= ROOMY)
 }
 
+/// What DLSS-G's state last said of presents that wait for the screen's
+/// refresh (`is_vsync_support_available`): 0 not asked yet, 1 it cannot, 2 it
+/// can.
+static VSYNC_SUPPORTED: AtomicU32 = AtomicU32::new(0);
+
+/// Whether DLSS-G can present waiting for the screen's refresh on this
+/// driver and screen, as its state last said ([`dlssg_state`], asked at each
+/// frame it generates to); `None` before it said anything. For
+/// `WHISKEY_VSYNC` (`crate::vsync`).
+///
+/// Ported from VODKA (skuza-oss/vodka, commit 9ce1d88), GPL-3.0-or-later.
+pub(crate) fn dlssg_vsync_supported() -> Option<bool> {
+    match VSYNC_SUPPORTED.load(Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
 /// DLSS-G's state: its status bits (`DLSSGStatus`, 0 fine), the frames it
 /// presented to each of the title's since the last ask, and the most it
 /// can generate to one.
@@ -841,5 +860,13 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
     // SAFETY: a state of the SDK's layout for it to write; no options.
     let result = unsafe { (api.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) };
     said("slDLSSGGetState", result);
+    if went_through(result) {
+        let can = state.is_vsync_support_available != 0;
+        let now = if can { 2 } else { 1 };
+        // Said where the switch asks for it, when it changes.
+        if VSYNC_SUPPORTED.swap(now, Relaxed) != now && crate::vsync::on() {
+            tracing::info!(can, "Streamline: whether DLSS-G can present waiting for the screen's refresh (WHISKEY_VSYNC)");
+        }
+    }
     went_through(result).then_some((state.status, state.num_frames_actually_presented, state.num_frames_to_generate_max))
 }

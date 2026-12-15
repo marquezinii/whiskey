@@ -3144,6 +3144,18 @@ fn constant_bytes(size: u32) -> u32 {
     size.min(LARGEST).next_multiple_of(256)
 }
 
+/// A sampler the title makes, as the host is given it: with the layer's
+/// opt-in changes to its LOD bias (`WHISKEY_MIP_BIAS`, `crate::mip_bias`) and
+/// its filter (`WHISKEY_ANISO`, `crate::aniso`); with neither set, as it
+/// came. The two do not meet: the bias leaves the filter alone, and the
+/// filter is changed for what it was, whatever the bias. Only the samplers
+/// of descriptor heaps come through here, when their host descriptors are
+/// made: static samplers (`crate::pipeline`) stay the title's, and none is
+/// made again because the render scale changed.
+fn title_sampler(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    crate::aniso::adjust(crate::mip_bias::adjust(desc))
+}
+
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, and for a raw buffer view the bytes by which it begins before
 /// the title's view (`raw_window`; 0 for any other view), which the slot's
@@ -3290,17 +3302,17 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = unsafe {
+            let desc = title_sampler(unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
-            };
+            });
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words);
+            let desc = title_sampler(crate::sampler::console(words));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
