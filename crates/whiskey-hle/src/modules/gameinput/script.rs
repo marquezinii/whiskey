@@ -251,6 +251,9 @@ impl Source for Scripted {
         self.advance();
         Some(self.over(host.unwrap_or_default()))
     }
+    fn pad_is_playstation(&self, slot: usize) -> bool {
+        self.host.pad_is_playstation(slot)
+    }
     fn keys(&mut self) -> Vec<super::KeyState> {
         self.host.keys()
     }

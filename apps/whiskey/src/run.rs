@@ -121,6 +121,20 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    prompts(&hash, &image);
+    // DualSense adaptive triggers, R2 notch, PS5 rumble curve, light bar and
+    // USB haptics (ported from VODKA, skuza-oss/vodka commit 926b76c, there
+    // from larpcity/larp #1525/#1380/#1672): hooks into the title before it
+    // runs, in the build they are for and each checked against the title's
+    // code where it is placed, and their release when `run` returns.
+    whiskey_hle::modules::gameinput::install_dualsense_triggers(&hash);
+    struct PadReleaseGuard;
+    impl Drop for PadReleaseGuard {
+        fn drop(&mut self) {
+            whiskey_hle::modules::gameinput::shutdown();
+        }
+    }
+    let _pad_release = PadReleaseGuard;
     // Which processors title threads run on, before anything starts one.
     whiskey_hle::modules::placement::start();
     // `WHISKEY_SAMPLE`: where the threads spend their time.
@@ -288,6 +302,56 @@ fn dlss(hash: &str, image: &whiskey_loader::LoadedImage) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// On-screen button prompts: a PlayStation pad's symbols in place of the
+/// title's Xbox button pictures (`whiskey_game::prompts`, ported from VODKA,
+/// skuza-oss/vodka commit 926b76c, GPL-3.0-or-later; the choice below is
+/// VODKA's without its key caps, which follow its own keyboard bindings).
+/// `WHISKEY_PROMPTS`: `playstation` (`ps`, `dualsense`) always; `xbox` (`0`,
+/// `off`, `none`) never; else `auto`: when a PlayStation pad is connected at
+/// the start, its symbols, then those of whichever kind of pad was used last
+/// (the keyboard and mouse change nothing). Without one at the start `auto`
+/// places no hook (VODKA's always does, to follow a pad that comes later):
+/// the title then loads its own icon movie, untouched, as before. Only in a
+/// build the hook has offsets for, each checked in the image before it is
+/// used.
+fn prompts(hash: &str, image: &whiskey_loader::LoadedImage) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use whiskey_game::prompts::{Style, hook, hook_offsets};
+    use whiskey_hle::modules::gameinput::{self, LastInput};
+    let asked = std::env::var("WHISKEY_PROMPTS").ok().map(|s| s.trim().to_ascii_lowercase());
+    let fixed = match asked.as_deref() {
+        Some("0" | "off" | "xbox" | "none") => return,
+        Some("playstation" | "ps" | "dualsense") => true,
+        _ => false,
+    };
+    if !fixed && !gameinput::playstation::connected() {
+        return;
+    }
+    let Some(offsets) = hook_offsets(hash) else {
+        return;
+    };
+    let (label, pick): (_, hook::Pick) = if fixed {
+        ("PlayStation symbols", Box::new(|| Some(Style::PlayStation)))
+    } else {
+        let playstation = AtomicBool::new(true);
+        let pick = move || {
+            match gameinput::last_input() {
+                Some(LastInput::PlayStationPad) => playstation.store(true, Ordering::Relaxed),
+                Some(LastInput::Pad) => playstation.store(false, Ordering::Relaxed),
+                Some(LastInput::KeyboardMouse) | None => {}
+            }
+            playstation.load(Ordering::Relaxed).then_some(Style::PlayStation)
+        };
+        ("live auto (PlayStation / Xbox)", Box::new(pick))
+    };
+    // SAFETY: the image is mapped and bound, its build is the offsets', and
+    // no title thread runs yet.
+    match unsafe { hook::install(image, offsets, vec![Style::PlayStation], pick) } {
+        Ok(()) => println!("prompts        {label}: hook placed"),
+        Err(refused) => println!("prompts        {label}: {refused}"),
+    }
 }
 
 /// The debugging aids (README): scheduled stack dumps.

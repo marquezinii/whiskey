@@ -584,6 +584,13 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
 pub unsafe fn applying(block: *mut u8) {
+    // Vibration & Haptics Strength, confirmed at all 11 positions in
+    // 1.0.2.1. The title copies this u32 at +0x1d708fe. Observe it even
+    // when no launcher settings override is active. (Ported from VODKA,
+    // skuza-oss/vodka commit 926b76c, GPL-3.0-or-later.)
+    // SAFETY: block is BLOCK_SIZE bytes and contains this field at +0x230.
+    let strength = unsafe { block.add(0x230).cast::<u32>().read_unaligned() };
+    crate::modules::gameinput::title_feedback_strength(strength);
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;

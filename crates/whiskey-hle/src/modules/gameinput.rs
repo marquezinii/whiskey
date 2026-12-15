@@ -2,8 +2,11 @@
 //! gamepad and the keyboard, both connected from the start to the end.
 //!
 //! The host's pads (host slots 0-3) come from SDL3 when its DLL is there
-//! and starts (`sdl`: XInput's pads and the DualShock 4 and DualSense
-//! too), else from XInput (`host`). Every poll they are joined into the one
+//! and starts (`sdl`), else from XInput (`host`). A DualSense, DualSense
+//! Edge or DualShock 4 is read straight from HID beside them
+//! (`playstation`, with the title's adaptive-trigger effects, light bar and
+//! PS5 rumble; `autohid` says which pads a poll joins and which get the
+//! motors). Every poll they are joined into the one
 //! gamepad ([`merged`]), with the keyboard's and mouse's stand-in presses
 //! on top (`FALLBACK_BUTTONS`, or `mnk` with a bindings file). The title
 //! is one player's: which host slot a pad sits in, what else the host lists
@@ -31,8 +34,16 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod autohid;
+mod feedback;
+mod haptics;
 pub(crate) mod menumouse;
 pub(crate) mod mnk;
+pub mod playstation;
+mod ps5_trigger;
+mod touchpad;
+use autohid::{AutoHid, MotorTarget, host_activity, joined_input, motor_updates, select_host_pads};
+use feedback::{Feedback, Motors};
 pub(crate) use mnk::aim_settings;
 
 /// The F10 settings menu has the input.
@@ -126,6 +137,104 @@ impl PadState {
     }
 }
 
+// From here to `last_input`: ported from VODKA (skuza-oss/vodka, commit
+// 926b76c), GPL-3.0-or-later.
+
+/// The kind of device the player used last, for the button prompts that
+/// follow it (`WHISKEY_PROMPTS=auto`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastInput {
+    /// A key, or a mouse button bound to the pad.
+    KeyboardMouse,
+    /// An Xbox / generic host pad read through XInput or SDL.
+    Pad,
+    /// A DualSense / DualSense Edge / DualShock 4 read over native HID or SDL.
+    PlayStationPad,
+}
+
+/// [`LastInput`] encoded as a u8; 0 until any input is seen.
+static LAST_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+impl LastInput {
+    const fn code(self) -> u8 {
+        match self {
+            Self::KeyboardMouse => 1,
+            Self::Pad => 2,
+            Self::PlayStationPad => 3,
+        }
+    }
+
+    const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::KeyboardMouse),
+            2 => Some(Self::Pad),
+            3 => Some(Self::PlayStationPad),
+            _ => None,
+        }
+    }
+}
+
+/// The build whose image the DualSense hooks' offsets are in (Series X
+/// 1.0.2.1), by the BLAKE3 of its original executable.
+const DUALSENSE_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+/// Installs the DualSense adaptive-trigger, R2 vehicle notch, PS5 rumble curve,
+/// dynamic light bar and USB PadHaptics hooks (ported from larpcity/larp
+/// #1525/#1380/#1672). Call once the title is mapped, before it runs.
+/// Whiskey: only in the image of [`DUALSENSE_BUILD`] (`blake3_hex` the
+/// mapped one's); each hook still checks the code or pointer it replaces.
+/// In another build the pads are read and rumble all the same.
+pub fn install_dualsense_triggers(blake3_hex: &str) {
+    if !blake3_hex.eq_ignore_ascii_case(DUALSENSE_BUILD) {
+        tracing::debug!("adaptive triggers: no hooks for this build");
+        return;
+    }
+    playstation::install_hook();
+    haptics::install();
+}
+
+/// Stops rumble and releases DualSense adaptive triggers on all open
+/// PlayStation pads (larpcity/larp#875); `true` when a pad was told to.
+pub fn stop_playstation_rumble() -> bool {
+    playstation::stop_rumble()
+}
+
+/// Releases DualSense adaptive triggers, stops rumble on PlayStation pads and
+/// stops USB PadHaptics. Safe from any exit path, more than once.
+pub fn shutdown() {
+    haptics::stop();
+    playstation::stop_rumble();
+}
+
+pub(crate) fn note_input(input: LastInput) {
+    LAST_INPUT.store(input.code(), Ordering::Relaxed);
+}
+
+/// The kind of device the player used last; `None` until any input is seen.
+pub fn last_input() -> Option<LastInput> {
+    LastInput::from_code(LAST_INPUT.load(Ordering::Relaxed))
+}
+
+/// The title's Vibration & Haptics Strength (0 to 10) as its settings last
+/// had it; full until they say.
+static TITLE_STRENGTH: AtomicU32 = AtomicU32::new(10);
+
+/// The strength in the title's settings, each time it applies them
+/// (`crate::settings::applying`).
+pub(crate) fn title_feedback_strength(strength: u32) {
+    TITLE_STRENGTH.store(strength, Ordering::Relaxed);
+    sync_feedback();
+}
+
+/// Mutes the pads' feedback (`feedback`) at strength 0, where the title
+/// still sends levels, trigger effects and haptics. Only while a PlayStation
+/// pad is open over HID: without one the host's pads get what the title
+/// sends, as they did before that reader. Called on each change of either.
+fn sync_feedback() {
+    let strength = if playstation::connected_now() { TITLE_STRENGTH.load(Ordering::Relaxed) } else { 10 };
+    feedback::set_feedback_strength(strength);
+}
+
 /// A pad of the host's (not the script, not the keyboard) has pressed
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -202,6 +311,10 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
+    /// Whether the pad in host slot `slot` is a PlayStation controller.
+    fn pad_is_playstation(&self, _slot: usize) -> bool {
+        false
+    }
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
     /// What sets a pad's motor speeds on the host (slot; low frequency,
@@ -210,7 +323,7 @@ trait Source: Send {
     fn rumbler(&self) -> Rumbler;
 }
 
-type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
+type Rumbler = Box<dyn FnMut(usize, Motors) + Send>;
 
 fn fallback(keys: &[KeyState]) -> PadState {
     let on = |vk: u8| {
@@ -238,7 +351,7 @@ fn fallback(keys: &[KeyState]) -> PadState {
 /// its furthest press, each stick the one pushed furthest. It is how the
 /// title itself joins the devices of one player, so a second pad in the
 /// player's hands, or lying on the desk, acts as it would there.
-fn merged(pads: &[Option<PadState>; PADS]) -> PadState {
+fn merged(pads: &[Option<PadState>]) -> PadState {
     let reach = |x: f32, y: f32| x * x + y * y;
     let mut all = PadState::default();
     for pad in pads.iter().flatten() {
@@ -426,8 +539,17 @@ impl Device {
             id,
             root_id: id,
             supported_input: kind(index),
-            // Low and high frequency.
-            rumble_motors: if index == PAD { 0x3 } else { 0 },
+            // Low and high frequency, plus the trigger motors while a
+            // PlayStation pad's effects are forwarded (their levels drive
+            // the trigger rumble fallback; larpcity/larp#1525). Not without
+            // one (VODKA lists them whenever its hooks are placed): the
+            // title may send a pad with trigger motors other levels, and
+            // the host's pads have nowhere to play the triggers' share.
+            rumble_motors: if index == PAD {
+                if playstation::enabled() { 0xF } else { 0x3 }
+            } else {
+                0
+            },
             ..Default::default()
         };
         Device {
@@ -560,8 +682,11 @@ pub struct Hub {
     source: Mutex<Box<dyn Source>>,
     /// Sets motor speeds on the host; taken by the rumble thread alone.
     rumbler: Mutex<Rumbler>,
+    /// What the motor levels go to (host slots, PlayStation pads over
+    /// HID), as the last poll found it.
+    motor_targets: Mutex<Vec<MotorTarget>>,
     /// The motor levels the title asked for last and the rumble thread has
-    /// not set yet: [`RUMBLE_SET`], the low motor's level << 16, the high's.
+    /// not set yet, packed by [`Feedback::motors`]; 0 for none.
     rumble: AtomicU64,
     state: Mutex<State>,
     /// A device callback returned.
@@ -594,6 +719,7 @@ impl Hub {
             },
             devices: std::array::from_fn(Device::new),
             rumbler: Mutex::new(source.rumbler()),
+            motor_targets: Mutex::new(Vec::new()),
             rumble: AtomicU64::new(0),
             source: Mutex::new(source),
             state: Mutex::new(State {
@@ -619,34 +745,52 @@ impl Hub {
         let hub = Hub::new(source);
         whiskey_gpu::on_every_report(stats::report);
         whiskey_gpu::queue::on_present(stats::presented);
-        hub.poll();
+        let mut auto = AutoHid::default();
+        let mut reports = Vec::new();
+        hub.poll(&mut auto, &mut reports);
         std::thread::spawn(move || {
             whiskey_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
             loop {
                 std::thread::sleep(POLL);
-                hub.poll();
+                hub.poll(&mut auto, &mut reports);
             }
         });
         std::thread::spawn(move || {
             whiskey_tracy::thread_name("gameinput: rumble");
+            let mut last = Feedback::default();
+            let mut previous = Vec::new();
             loop {
                 std::thread::sleep(POLL);
-                hub.rumble();
+                hub.rumble(&mut last, &mut previous);
             }
         });
         hub
     }
 
-    /// Sets on the host the newest motor levels the title asked for since
-    /// the last time, on every host pad: they are all the one pad's.
-    fn rumble(&self) {
-        let wanted = self.rumble.swap(0, Ordering::Relaxed);
-        if wanted & RUMBLE_SET != 0 {
-            let mut rumbler = lock(&self.rumbler);
-            for slot in 0..PADS {
-                rumbler(slot, (wanted >> 16) as u16, wanted as u16);
-            }
+    /// Sets the newest motor levels the title asked for since the last
+    /// time on the pads they go to ([`Hub::motor_targets`]): every host
+    /// pad while no PlayStation pad reports over HID (they are all the one
+    /// pad's). A pad that stops being one of them is stopped first.
+    fn rumble(&self, last: &mut Feedback, previous: &mut Vec<MotorTarget>) {
+        let wanted = Motors(self.rumble.swap(0, Ordering::Relaxed));
+        let send = wanted.needs_send(last, Feedback::current());
+        // Snapshot changes only. Never hold up a poll on slow host I/O.
+        let changed = {
+            let targets = lock(&self.motor_targets);
+            (*targets != *previous).then(|| targets.clone())
+        };
+        if !send && changed.is_none() {
+            return;
+        }
+        let current = changed.as_ref().unwrap_or(previous);
+        let mut rumbler = lock(&self.rumbler);
+        motor_updates(previous, current, send.then_some(wanted), |target, output| match target {
+            MotorTarget::Host(slot) => rumbler(slot, output),
+            MotorTarget::Hid(id) => playstation::rumble(id, output),
+        });
+        if let Some(targets) = changed {
+            *previous = targets;
         }
     }
 
@@ -655,22 +799,50 @@ impl Hub {
     }
 
     /// Reads the host once; device callbacks run on the calling thread.
-    fn poll(&self) {
+    /// `auto` and `reports` are the poll thread's own: the routing between
+    /// the host's pads and the PlayStation pads read over HID, and those
+    /// pads' reports of this poll.
+    fn poll(&self, auto: &mut AutoHid, reports: &mut Vec<(u64, PadState)>) {
         stats::poll_begins();
-        let (pads, keys) = {
+        let mode = playstation::mode();
+        let (mut pads, ps_slots, keys) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            let ps_slots: [bool; PADS] = std::array::from_fn(|slot| source.pad_is_playstation(slot));
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
-            (pads, keys)
+            (pads, ps_slots, keys)
         };
+        auto.sample_into(mode, &pads, &ps_slots, reports, playstation::pads_into);
+        {
+            let mut targets = lock(&self.motor_targets);
+            if mode == playstation::Mode::Native {
+                let was_native = matches!(targets.first(), Some(MotorTarget::Hid(_)));
+                let active = !reports.is_empty();
+                if was_native != active {
+                    tracing::info!(active, "native PlayStation input");
+                }
+            }
+            auto.motor_targets(mode, &pads, reports, &mut targets);
+        }
+        let activity = host_activity(&pads, &ps_slots);
+        let hid = reports.first().map(|&(_, pad)| pad);
+        if let Some(input) = select_host_pads(mode, &mut pads, activity, hid) {
+            note_input(input);
+        }
+        // A pad read over HID is a pad in the user's hands as much as one
+        // of the host's (`Packets::read`).
+        if hid.is_some_and(|pad| pad.pressed()) && !HOST_PAD_USED.load(Ordering::Relaxed) {
+            HOST_PAD_USED.store(true, Ordering::Relaxed);
+            tracing::debug!("input: a PlayStation pad is in use, the keyboard no longer presses the pads");
+        }
         stats::host_pads(&pads, now());
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let (pad, keys) = held_at_menu(menu_input(merged(&pads), perf_key(keys)));
+        let (pad, keys) = held_at_menu(menu_input(joined_input(mode, &pads, hid), perf_key(keys)));
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
         self.deliver(events);
@@ -726,6 +898,9 @@ impl State {
             None if HOST_PAD_USED.load(Ordering::Relaxed) => PadState::default(),
             None => fallback(&keys),
         };
+        if !pad.pressed() && (!keys.is_empty() || typed.pressed()) {
+            note_input(LastInput::KeyboardMouse);
+        }
         self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1199,33 +1374,40 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-// shortcut: trigger motors are dropped. XInput has none; SDL drives them
-// (`SDL_RumbleGamepadTriggers`) on pads that have them, and is not asked to.
-// The title sends trigger levels in slot 0x50.
+// shortcut: on the host's pads trigger motors are dropped. XInput has
+// none; SDL drives them (`SDL_RumbleGamepadTriggers`) on pads that have
+// them, and is not asked to. The title sends trigger levels in slot 0x50; a
+// DualSense read over HID plays them on its triggers (`playstation`).
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
     if device.index != PAD {
         return;
     }
-    let [low, high, ..] = if params.is_null() {
+    let feedback = Feedback::current();
+    if !feedback.enabled() {
+        return;
+    }
+    let [low, high, left_trigger, right_trigger] = if params.is_null() {
         [0.0; 4]
     } else {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
+    if playstation::enabled() {
+        playstation::set_levels(feedback, left_trigger, right_trigger);
+    }
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     // The call returns at once, as the API's does: the levels are left for
     // the rumble thread, which sets the newest on the host. The title calls
     // this from its input update; the host's call can block, and under the
     // source's lock it held up the readings as well.
     let asked = Instant::now();
-    let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
-    device.hub().rumble.store(wanted, Ordering::Relaxed);
+    let wanted = feedback.motors(speed(low), speed(high));
+    device.hub().rumble.store(wanted.0, Ordering::Relaxed);
     stats::rumble(asked.elapsed());
 }
 
-const RUMBLE_SET: u64 = 1 << 32;
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
     tracing::warn!(
         slot = format_args!("{SLOT:#x}"),
@@ -1497,11 +1679,12 @@ mod host {
         }
 
         fn rumbler(&self) -> Rumbler {
-            Box::new(|slot, low, high| {
+            Box::new(|slot, request| {
                 // Every slot is asked to rumble; XInput is slow on an empty one.
                 if !CONNECTED[slot].load(Ordering::Relaxed) {
                     return;
                 }
+                let (low, high) = request.speeds();
                 let speeds = XINPUT_VIBRATION {
                     wLeftMotorSpeed: low,
                     wRightMotorSpeed: high,

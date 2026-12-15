@@ -27,6 +27,7 @@ mod crash;
 mod detour;
 mod hooks;
 pub mod prepare;
+pub mod ps5_rumble;
 mod after;
 mod relocate;
 mod replay;
@@ -37,6 +38,7 @@ mod thunks;
 mod tls;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
+pub mod vehicle_notch;
 mod windows;
 
 pub use crash::{
@@ -56,7 +58,8 @@ pub use tls::title_tls_index;
 #[cfg(feature = "diagnostics")]
 pub use tls_watch::{TlsWatchCounts, tls_watch_counts};
 pub use windows::{
-    BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll, load_title_dlls,
+    BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, load, load_title_dll,
+    load_title_dlls,
 };
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.

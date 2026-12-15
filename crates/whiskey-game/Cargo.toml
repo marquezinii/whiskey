@@ -9,7 +9,17 @@ publish.workspace = true
 
 [dependencies]
 memchr.workspace = true
+# The keyboard's stand-in gamepad, for the button prompts (`prompts`).
+whiskey-core.workspace = true
 zlib-rs.workspace = true
+
+# The button prompts' hook (`prompts/hook.rs`) and the host's fonts
+# (`prompts/font.rs`).
+[target.'cfg(windows)'.dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+whiskey-loader.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
 
 [lints]
 workspace = true
