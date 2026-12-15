@@ -38,6 +38,13 @@ Each ported file says where it came from, at its top.
   the relay, and others); each commit names its origin.
 - **[Beer-by-Foxhound](https://github.com/readmet3xt-lab/Beer-by-Foxhound)** by readmet3xt-lab
   (GPL-3.0), through VODKA: DXGI's Alt+Enter turned off on every factory, and undone.
+- **[DarlingLucia](https://github.com/Praisser/DarlingLucia)** by Praisser and its contributors
+  (GPL-3.0): the placed buffers' heaps that try to grow again after running out of memory
+  (commit ffa230a, written there with Claude).
+- **[larp-amd](https://github.com/iceboerg00/larp-amd)** by iceboerg00 and its contributors
+  (GPL-3.0): ideas written anew here: a sample that is not a number kept out of the reverb
+  (#1258), the XMA context's fields written with a compare-exchange (#1399, from VODKA's
+  issue 416), and the placed copies' budget taken in one step (TibixDev's commit b53f699).
 - **[larp](https://github.com/larpcity/larp)** by larpcity and its contributors (GPL-3.0): the
   recording threads' priority and the per-thread cache of the tracked cells; the game saves'
   recovery and checks, the async calls' race fixes, the title memory's fixes and its low 4 GiB

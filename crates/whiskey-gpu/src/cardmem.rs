@@ -241,11 +241,18 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
-    }
-    may
+    reserve(&PLACED_SINCE, f.used, bytes, f.budget / 10 * 8)
+}
+
+/// Adds `bytes` to `placed` if `used`, `placed` and `bytes` together stay at or under `cap`, in
+/// one step: the title's threads make copies at the same time, and a check followed by an add
+/// let every one of them see room that only one of them could have.
+fn reserve(placed: &AtomicU64, used: u64, bytes: u64, cap: u64) -> bool {
+    placed
+        .fetch_update(Relaxed, Relaxed, |since| {
+            (used.saturating_add(since).saturating_add(bytes) <= cap).then(|| since.saturating_add(bytes))
+        })
+        .is_ok()
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -351,4 +358,40 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copies_made_at_the_same_time_do_not_all_see_the_same_room() {
+        const MIB: u64 = 1 << 20;
+        // Room for exactly 100 copies of 1 MiB under the cap, asked for by eight threads at once.
+        let placed = AtomicU64::new(0);
+        let allowed = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..1000 {
+                        if reserve(&placed, 900 * MIB, MIB, 1000 * MIB) {
+                            allowed.fetch_add(1, Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(allowed.load(Relaxed), 100);
+        assert_eq!(placed.load(Relaxed), 100 * MIB);
+    }
+
+    #[test]
+    fn a_copy_past_the_cap_is_refused_and_counts_for_nothing() {
+        let placed = AtomicU64::new(10);
+        assert!(!reserve(&placed, 95, 10, 100));
+        assert_eq!(placed.load(Relaxed), 10);
+        assert!(reserve(&placed, 80, 10, 100));
+        assert_eq!(placed.load(Relaxed), 20);
+        assert!(!reserve(&placed, u64::MAX, 1, u64::MAX - 1));
+    }
 }
