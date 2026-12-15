@@ -1,11 +1,17 @@
 //! The launcher's pages: where everything is, what a click there does, and how it is drawn.
 //!
-//! The window is one picture ([`crate::canvas`]): a bar along the top with the brand's mark and
-//! the window's own buttons, a rail of pages down the left, and the page. The home page is the
-//! background picture with the name, PLAY and this PC's state over it; every other page is a
-//! panel of rows, each one option with what it does and a control at its right, that scrolls
-//! where the window is short. Every place is worked out from the window's size at 96 dots an
-//! inch ([`App::size`]), so the window can be any size from [`LEAST_SIZE`] up.
+//! The window is one picture ([`crate::canvas`]) and, in the brand's terms, a glass: a bar along
+//! the top with the mark, the pages as tabs (the one shown underlined in amber, as whiskey meets
+//! the air) and the window's own buttons; under it the page. The home page holds the whiskey: its
+//! lower part is filled amber, and PLAY and the quick options stand in it, with the name and this
+//! PC's state above. Every other page is a column of rows, each one option with what it does and
+//! a control at its right, grouped in sections that an index at its left jumps to; the rows scroll
+//! where the window is short. Every place is worked out from the window's size at 96 dots an inch
+//! ([`App::size`]), so the window can be any size from [`LEAST_SIZE`] up.
+//!
+//! Things move only in answer to a click (a page coming in, a switch going over, the rows gliding
+//! to a section), each for a fifth of a second or so, and not at all where Windows' animations are
+//! off ([`motion_on`]); once still, nothing is painted until something changes.
 
 use crate::brand::*;
 use crate::canvas::{Canvas, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_PATH_ELLIPSIS, DT_RIGHT, DT_WORDBREAK, Paint, Rgb};
@@ -13,33 +19,27 @@ use crate::lang::tr;
 use crate::options::{ADDONS, AfterLaunch, Language, MipBias, PadSymbols, Priority, Touchpad};
 use crate::system::{Driver, Preset};
 use crate::{App, GameState, intro, mods, play, update};
+use std::time::{Duration, Instant};
 
 /// The window's client area at its first showing, and the least it can be made.
 pub const FIRST_SIZE: (i32, i32) = (1180, 730);
 pub const LEAST_SIZE: (i32, i32) = (960, 620);
-/// The bar along the top, and the rail of pages.
-pub const BAR_H: i32 = 46;
-pub const RAIL_W: i32 = 208;
+/// The bar along the top: the mark, the pages and the window's buttons.
+pub const BAR_H: i32 = 56;
 /// A window button's width.
 const BUTTON_W: i32 = 46;
+/// The space at the left and right of everything under the bar.
+const MARGIN: i32 = 56;
 
 /// Windows' symbols used (Segoe MDL2 Assets).
 mod symbol {
-    pub const HOME: char = '\u{E80F}';
-    pub const PICTURE: char = '\u{E7F4}';
-    pub const BOLT: char = '\u{E945}';
-    pub const PAD: char = '\u{E7FC}';
-    pub const PUZZLE: char = '\u{EA86}';
-    pub const SAVE: char = '\u{E74E}';
-    pub const GEAR: char = '\u{E713}';
-    pub const HELP: char = '\u{E897}';
     pub const MINIMIZE: char = '\u{E921}';
     pub const MAXIMIZE: char = '\u{E922}';
     pub const RESTORE: char = '\u{E923}';
     pub const CLOSE: char = '\u{E8BB}';
     pub const LEFT: char = '\u{E76B}';
     pub const RIGHT: char = '\u{E76C}';
-    pub const PLAY: char = '\u{E768}';
+    pub const PLAY: char = '\u{F5B0}';
     pub const UP: char = '\u{E896}';
 }
 
@@ -95,19 +95,6 @@ impl Page {
             Page::Saves => tr("Bring your saves from another launcher, and keep copies.", "Traga seus saves de outro launcher e guarde cópias."),
             Page::System => tr("This PC, the libraries, versions and the launcher itself.", "Este PC, as bibliotecas, versões e o próprio launcher."),
             Page::Help => tr("Something wrong, or an idea? The community is here.", "Algo errado, ou uma ideia? A comunidade está aqui."),
-        }
-    }
-
-    fn symbol(self) -> char {
-        match self {
-            Page::Home => symbol::HOME,
-            Page::Graphics => symbol::PICTURE,
-            Page::Game => symbol::BOLT,
-            Page::Controller => symbol::PAD,
-            Page::Mods => symbol::PUZZLE,
-            Page::Saves => symbol::SAVE,
-            Page::System => symbol::GEAR,
-            Page::Help => symbol::HELP,
         }
     }
 }
@@ -855,13 +842,15 @@ pub enum Hit {
     Maximize,
     Close,
     Play,
-    /// A quick option under PLAY.
+    /// A quick option beside PLAY.
     Chip(usize),
-    /// A line of the home page's card.
+    /// A line of the home page's state.
     Status(usize),
-    /// The line under the rail that says a new version is there.
+    /// The offer of a newer version, on the bar.
     Update,
     Row(Id, Part),
+    /// An entry of a page's index: the rows glide to that section.
+    Section(usize),
     /// The animation's button ([`intro`]): closes it.
     CloseIntro,
 }
@@ -872,125 +861,238 @@ fn inside(at: [i32; 4], x: i32, y: i32) -> bool {
 
 /// The window's own buttons, right to left: close, maximize, minimize.
 fn window_buttons(w: i32) -> [(Hit, [i32; 4]); 3] {
-    let at = |i: i32| [w - BUTTON_W * (i + 1), 0, w - BUTTON_W * i, BAR_H - 10];
+    let at = |i: i32| [w - BUTTON_W * (i + 1), 0, w - BUTTON_W * i, BAR_H - 16];
     [(Hit::Close, at(0)), (Hit::Maximize, at(1)), (Hit::Minimize, at(2))]
 }
 
-/// Whether `(x, y)` is on the bar where the window is dragged by: not on its buttons.
-pub fn on_caption(a: &App, x: i32, y: i32) -> bool {
-    y < BAR_H && x < a.size.0 - 3 * BUTTON_W
+/// The glass on the bar.
+fn mark_place() -> [i32; 4] {
+    [22, 16, 22 + Canvas::mark_width(&MARK, 24), 40]
 }
 
-fn rail_item(i: usize) -> [i32; 4] {
-    let y = BAR_H + 18 + i as i32 * 44;
-    [12, y, RAIL_W - 12, y + 40]
+/// A page's count of things to do, shown on its tab.
+fn badge(a: &App, page: Page) -> usize {
+    match page {
+        Page::Mods => a.mods.updates(),
+        Page::System => usize::from(a.updates.newer().is_some()) + a.checks.as_ref().map_or(0, |p| p.iter().filter(|p| p.blocking).count()),
+        _ => 0,
+    }
+}
+
+fn badges(a: &App) -> [usize; PAGES.len()] {
+    PAGES.map(|page| badge(a, page))
+}
+
+/// The space either side of a tab's name.
+const TAB_PAD: i32 = 11;
+
+/// Each page's tab along the bar, as wide as its name (and its count, where it has one).
+fn tabs(c: &Canvas, badges: &[usize; PAGES.len()]) -> Vec<(Page, [i32; 4])> {
+    let mut x = mark_place()[2] + 18;
+    PAGES
+        .iter()
+        .zip(badges)
+        .map(|(&page, &n)| {
+            let count = if n > 0 { c.text_width(&n.to_string(), 11, 700).max(8) + 18 } else { 0 };
+            let w = c.text_width(page.name(), 14, 600) + 2 * TAB_PAD + count;
+            let at = [x, 0, x + w, BAR_H];
+            x += w + 2;
+            (page, at)
+        })
+        .collect()
+}
+
+/// What the bar's right side says, and where: the version, or an offer (`true`) of the newer one,
+/// `tag`, said whole where the tabs leave room and by its name alone where they do not.
+fn version_line(c: &Canvas, w: i32, tabs_end: i32, tag: Option<&str>) -> (String, bool, [i32; 4]) {
+    match tag {
+        Some(tag) => {
+            let whole = format!("{} {tag}", tr("Update to", "Atualizar para"));
+            let at = version_place(c, w, &whole, true);
+            if at[0] >= tabs_end + 12 { (whole, true, at) } else { (tag.to_owned(), true, version_place(c, w, tag, true)) }
+        }
+        None => {
+            let text = format!("Whiskey {}", update::VERSION);
+            let at = version_place(c, w, &text, false);
+            (text, false, at)
+        }
+    }
+}
+
+/// [`version_line`] for the window as it is.
+fn version_now(c: &Canvas, a: &App, tabs: &[(Page, [i32; 4])]) -> (String, bool, [i32; 4]) {
+    version_line(c, a.size.0, tabs.last().map_or(0, |(_, at)| at[2]), a.updates.newer().map(|r| r.tag.as_str()))
+}
+
+/// Where that is, left of the window's buttons.
+fn version_place(c: &Canvas, w: i32, text: &str, offer: bool) -> [i32; 4] {
+    let right = w - 3 * BUTTON_W - 14;
+    let wide = if offer { c.text_width(text, 12, 600) + 42 } else { c.text_width(text, 12, 400) };
+    [right - wide, 13, right, 43]
+}
+
+/// Whether `(x, y)` is on the bar where the window is dragged by: not on a tab or a button.
+pub fn on_caption(c: &Canvas, a: &App, x: i32, y: i32) -> bool {
+    if y >= BAR_H || x >= a.size.0 - 3 * BUTTON_W {
+        return false;
+    }
+    let tabs = tabs(c, &badges(a));
+    let (_, offer, at) = version_now(c, a, &tabs);
+    !tabs.iter().any(|(_, at)| inside(*at, x, y)) && !(offer && inside(at, x, y))
 }
 
 /// Where things are on the home page.
 struct Home {
     wordmark: [i32; 4],
     tagline: [i32; 4],
-    play: [i32; 4],
-    chips: [i32; 4],
-    note: [i32; 4],
-    card: [i32; 4],
-    rows: [[i32; 4]; 5],
     played: [i32; 4],
+    /// The state's heading and its lines.
+    state: [i32; 4],
+    rows: [[i32; 4]; 5],
+    /// Where the whiskey's surface is.
+    liquid: i32,
+    play: [i32; 4],
+    quick: [[i32; 4]; 4],
+    note: [i32; 4],
 }
+
+const STATE_LINE: i32 = 42;
 
 fn home(w: i32, h: i32) -> Home {
-    let x = RAIL_W + 44;
-    let bottom = h - 30;
-    let card_w = 420.min((w - RAIL_W) / 2 - 40);
-    let card = [w - 30 - card_w, bottom - 196, w - 30, bottom];
-    let rows = std::array::from_fn(|i| {
-        let y = card[1] + 13 + i as i32 * 34;
-        [card[0] + 18, y, card[2] - 18, y + 34]
-    });
-    let right = card[0] - 24;
-    let note = [x, bottom - 22, right, bottom];
-    let chips = [x, note[1] - 44, right, note[1] - 14];
     // The name and PLAY grow with the window, so a large screen is not a small corner of type.
-    let big = (h - FIRST_SIZE.1).max(0) as f32 / (2160 - FIRST_SIZE.1) as f32;
-    let grow = |v: i32, by: f32| (v as f32 * (1.0 + by * big.min(1.0))).round() as i32;
-    let play = [x, chips[1] - 18 - grow(64, 0.5), x + grow(286, 0.6).min(right - x), chips[1] - 18];
-    let tagline = [x, play[1] - 48, right, play[1] - 24];
-    let wordmark = [x - 2, tagline[1] - 10 - grow(60, 1.2), right, tagline[1] - 10];
-    Home { wordmark, tagline, play, chips, note, card, rows, played: [RAIL_W + 44, BAR_H + 14, w - 30, BAR_H + 40] }
+    let big = ((h - FIRST_SIZE.1).max(0) as f32 / (2160 - FIRST_SIZE.1) as f32).min(1.0);
+    let grow = |v: i32, by: f32| (v as f32 * (1.0 + by * big)).round() as i32;
+    // Two fingers of whiskey: about a third of the window, never less than PLAY and its line need.
+    // PLAY gives the quick options room in a narrow window.
+    let (play_h, play_w) = (grow(72, 0.6), grow(292, 0.5).min((w - 2 * MARGIN) * 3 / 10));
+    // On a wide screen the page keeps together at the left, and the glass has the right.
+    let right = (w - MARGIN).min(MARGIN + grow(1240, 0.6));
+    let held = play_h + 20 + 22;
+    let liquid_h = (h * 32 / 100).max(held + 84);
+    let liquid = h - liquid_h;
+    let top = liquid + ((liquid_h - held) / 2).max(36) - 6;
+    let play = [MARGIN, top, MARGIN + play_w, top + play_h];
+    let left = play[2] + 32;
+    let column = (right - left) / 4;
+    let quick = std::array::from_fn(|i| [left + column * i as i32, play[1], left + column * (i as i32 + 1), play[3]]);
+    let note = [MARGIN, play[3] + 20, right, play[3] + 42];
+    // Above it: the name at the left, this PC's state at the right, both in the middle of the air.
+    let state_w = grow(430, 0.4).min((right - MARGIN) / 2 - 24);
+    let sx = right - state_w;
+    let state_h = 30 + 5 * STATE_LINE;
+    let sy = BAR_H + ((liquid - BAR_H - state_h) / 2).max(16);
+    let state = [sx, sy, right, sy + 24];
+    let rows = std::array::from_fn(|i| {
+        let y = sy + 30 + i as i32 * STATE_LINE;
+        [sx, y, right, y + STATE_LINE]
+    });
+    let word_h = grow(84, 1.0);
+    let title_h = word_h + 14 + 26 + 22 + 32;
+    let ty = BAR_H + ((liquid - BAR_H - title_h) / 2).max(16);
+    let text_right = sx - 24;
+    let wordmark = [MARGIN - 2, ty, text_right, ty + word_h];
+    let tagline = [MARGIN, wordmark[3] + 14, text_right, wordmark[3] + 40];
+    let played = [MARGIN, tagline[3] + 22, text_right, tagline[3] + 54];
+    Home { wordmark, tagline, played, state, rows, liquid, play, quick, note }
 }
 
-/// The quick options under PLAY: each one's text.
-fn chips(a: &App) -> Vec<String> {
+/// The quick options beside PLAY: what each is, and what it is now.
+fn chips(a: &App) -> [(&'static str, String); 4] {
     let o = &a.options;
-    vec![
-        o.resolution.clone().unwrap_or_else(|| tr("Game's size", "Resolução do jogo").to_owned()),
-        format!("{} fps", o.frame_rate),
-        if o.fullscreen { tr("Full screen", "Tela cheia") } else { tr("Window", "Janela") }.to_owned(),
-        Preset::of(o).map_or_else(|| tr("Custom", "Personalizado").to_owned(), |p| p.name().to_owned()),
+    [
+        (tr("Resolution", "Resolução"), o.resolution.clone().unwrap_or_else(|| tr("Game's own", "A do jogo").to_owned())),
+        (tr("Frame-rate cap", "Limite de fps"), format!("{} fps", o.frame_rate)),
+        (tr("Display", "Exibição"), if o.fullscreen { tr("Full screen", "Tela cheia") } else { tr("Window", "Janela") }.to_owned()),
+        (tr("Preset", "Predefinição"), Preset::of(o).map_or_else(|| tr("Custom", "Personalizado").to_owned(), |p| p.name().to_owned())),
     ]
 }
 
-/// What a chip changes: the row it stands for.
+/// What a quick option changes: the row it stands for.
 pub const CHIP_ROWS: [Id; 4] = [Id::Resolution, Id::FrameRate, Id::Display, Id::Preset];
 
-/// Each chip's place, as wide as its text, as many as fit.
-fn chip_places(c: &Canvas, a: &App) -> Vec<(usize, String, [i32; 4])> {
-    let g = home(a.size.0, a.size.1);
-    let mut x = g.chips[0];
-    let mut all = Vec::new();
-    for (i, text) in chips(a).into_iter().enumerate() {
-        let w = c.text_width(&text, 12, 600) + 26;
-        if x + w > g.chips[2] {
-            break;
-        }
-        all.push((i, text, [x, g.chips[1], x + w, g.chips[3]]));
-        x += w + 8;
+/// Where things are on a page of rows: its title and what it is for, the index of its sections,
+/// and the part the rows scroll in. The rows keep to a width the eye can follow from a row's name
+/// to its control, and on a wide screen the whole stands in the middle.
+struct Column {
+    title: [i32; 4],
+    about: [i32; 4],
+    index: [i32; 4],
+    view: [i32; 4],
+}
+
+const INDEX_W: i32 = 168;
+const INDEX_LINE: i32 = 38;
+const ROWS_W: i32 = 880;
+
+fn column(w: i32, h: i32) -> Column {
+    let left = MARGIN.max((w - (INDEX_W + 32 + ROWS_W)) / 2);
+    let top = BAR_H + 116;
+    let x = left + INDEX_W + 32;
+    Column {
+        title: [left, BAR_H + 20, w - MARGIN, BAR_H + 72],
+        about: [left, BAR_H + 74, w - MARGIN, BAR_H + 98],
+        index: [left, top, left + INDEX_W, h - 24],
+        view: [x, top, (w - MARGIN - 8).min(x + ROWS_W), h - 10],
     }
-    all
 }
 
-/// The column of a page of rows (its title, and under it the rows), and the part of it the rows
-/// scroll in. The column keeps to a width the eye can follow from a row's name to its control.
-fn panel(w: i32, h: i32) -> ([i32; 4], [i32; 4]) {
-    let left = RAIL_W + 44;
-    let p = [left, BAR_H + 6, (w - 44).min(left + 920), h - 12];
-    (p, [p[0], p[1] + 104, p[2], p[3]])
-}
-
-const HEADING_H: i32 = 58;
-const ROW_H: i32 = 62;
-/// A control's width, and height.
-const CONTROL_W: i32 = 236;
+const HEADING_H: i32 = 60;
+const ROW_H: i32 = 64;
+/// A cycle's width (its two arrows and its value between), and a control's height.
+const CONTROL_W: i32 = 248;
 const CONTROL_H: i32 = 34;
+const ARROW_W: i32 = 32;
 
-/// An item of a page of rows where it is drawn (already scrolled), and its control's parts.
+/// An item of a page of rows where it is drawn (already scrolled).
 struct Laid {
     item: Item,
     at: [i32; 4],
 }
 
-/// The rows of the page shown, each where it is, and how tall they are in all.
-fn laid(c: &Canvas, a: &App) -> (Vec<Laid>, i32) {
-    let (_, view) = panel(a.size.0, a.size.1);
+/// The items of the page shown, a section's heading in front where it starts without one, each
+/// with its place from the top of all of them and its height, and their height in all.
+fn stack(c: &Canvas, a: &App) -> (Vec<(Item, i32, i32)>, i32) {
+    let view = column(a.size.0, a.size.1).view;
+    let mut list = items(a, a.page);
+    if !matches!(list.first(), Some(Item::Heading(_))) {
+        list.insert(0, Item::Heading(tr("General", "Geral")));
+    }
     let mut y = 0;
-    let mut all = Vec::new();
-    for item in items(a, a.page) {
+    let mut all = Vec::with_capacity(list.len());
+    for item in list {
         let height = match &item {
             // The first heading sits at the top, the others well below the group before them.
-            Item::Heading(_) if y == 0 => HEADING_H - 18,
+            Item::Heading(_) if y == 0 => HEADING_H - 24,
             Item::Heading(_) => HEADING_H,
             Item::Row(_) => ROW_H,
-            Item::Text(text) => c.text_height(text, view[2] - view[0] - 8, 13, 400) + 26,
+            Item::Text(text) => c.text_height(text, (view[2] - view[0] - 8).min(720), 13, 400) + 30,
         };
         all.push((item, y, height));
         y += height;
     }
-    let scroll = a.scroll[a.page.index()].clamp(0, (y - (view[3] - view[1])).max(0));
-    let laid = all
-        .into_iter()
-        .map(|(item, top, height)| Laid { item, at: [view[0], view[1] + top - scroll, view[2], view[1] + top + height - scroll] })
-        .collect();
-    (laid, y)
+    (all, y)
+}
+
+/// How far the rows of the page shown are scrolled now: where they were asked to be, or on their
+/// way there from a section chosen in the index.
+fn shown_scroll(a: &App, room: i32) -> i32 {
+    let to = a.scroll[a.page.index()].clamp(0, room);
+    match a.glide {
+        Some((from, since)) => {
+            let k = eased(a, since, GLIDE);
+            (from as f32 + (to - from) as f32 * k).round() as i32
+        }
+        None => to,
+    }
+}
+
+/// The rows of the page shown, each where it is, and how tall they are in all.
+fn laid(c: &Canvas, a: &App) -> (Vec<Laid>, i32) {
+    let view = column(a.size.0, a.size.1).view;
+    let (all, tall) = stack(c, a);
+    let scroll = shown_scroll(a, (tall - (view[3] - view[1])).max(0));
+    let laid = all.into_iter().map(|(item, top, height)| Laid { item, at: [view[0], view[1] + top - scroll, view[2], view[1] + top + height - scroll] }).collect();
+    (laid, tall)
 }
 
 /// How far the page shown can scroll: its rows' height past the view's.
@@ -998,25 +1100,60 @@ pub fn scroll_room(c: &Canvas, a: &App) -> i32 {
     if a.page == Page::Home {
         return 0;
     }
-    let (_, view) = panel(a.size.0, a.size.1);
-    (laid(c, a).1 - (view[3] - view[1])).max(0)
+    let view = column(a.size.0, a.size.1).view;
+    (stack(c, a).1 - (view[3] - view[1])).max(0)
 }
 
-/// A row's control: its whole place, and each part a click can be on.
+/// The sections of the page shown: each one's name and where it starts among the rows.
+fn sections(c: &Canvas, a: &App) -> Vec<(&'static str, i32)> {
+    stack(c, a)
+        .0
+        .into_iter()
+        .filter_map(|(item, top, _)| match item {
+            Item::Heading(name) => Some((name, top)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Where the rows scroll to for section `i`: its heading at the top, or as near as they go.
+pub fn section_scroll(c: &Canvas, a: &App, i: usize) -> i32 {
+    sections(c, a).get(i).map_or(0, |(_, top)| *top).min(scroll_room(c, a))
+}
+
+/// The section the reader is in: the last one begun above the top of the view, or, scrolled to
+/// the end, the last one that shows.
+fn section_now(c: &Canvas, a: &App) -> usize {
+    let view = column(a.size.0, a.size.1).view;
+    let room = scroll_room(c, a);
+    let scroll = shown_scroll(a, room);
+    let all = sections(c, a);
+    let reach = if room > 0 && scroll >= room { scroll + (view[3] - view[1]) - HEADING_H } else { scroll + 24 };
+    all.iter().rposition(|(_, top)| *top <= reach).unwrap_or(0)
+}
+
+fn index_place(column: &Column, i: usize) -> [i32; 4] {
+    // Level with the first heading's letters.
+    let y = column.index[1] - 6 + i as i32 * INDEX_LINE;
+    [column.index[0], y, column.index[2], y + INDEX_LINE]
+}
+
+/// A row's control: each part a click can be on.
 fn control_places(c: &Canvas, row: &Row, at: [i32; 4]) -> Vec<(Part, [i32; 4])> {
     let right = at[2] - 18;
     let mid = (at[1] + at[3]) / 2;
     let (top, bottom) = (mid - CONTROL_H / 2, mid + CONTROL_H / 2);
     let button = |label: &str, right: i32| {
-        let w = (c.text_width(label, 13, 600) + 34).max(96);
+        let w = (c.text_width(label, 13, 600) + 36).max(98);
         [right - w, top, right, bottom]
     };
     match &row.control {
+        // Either half of it: the left goes back one, the right on one, as its arrows say.
         Control::Cycle(_) => {
             let left = right - CONTROL_W;
             vec![(Part::Back, [left, top, left + CONTROL_W / 2, bottom]), (Part::Next, [left + CONTROL_W / 2, top, right, bottom])]
         }
-        Control::Switch(_) => vec![(Part::Next, [right - 150, top, right, bottom])],
+        Control::Switch(_) => vec![(Part::Next, [right - 150, top - 4, right, bottom + 4])],
         Control::Button(label) => vec![(Part::Next, button(label, right))],
         Control::Buttons(quiet, main) => {
             let main = button(main, right);
@@ -1030,17 +1167,19 @@ fn control_places(c: &Canvas, row: &Row, at: [i32; 4]) -> Vec<(Part, [i32; 4])> 
 fn targets(c: &Canvas, a: &App) -> Vec<(Hit, [i32; 4])> {
     let (w, h) = a.size;
     let mut t: Vec<(Hit, [i32; 4])> = window_buttons(w).to_vec();
-    for (i, page) in PAGES.iter().enumerate() {
-        t.push((Hit::Nav(*page), rail_item(i)));
+    let tabs = tabs(c, &badges(a));
+    let (_, offer, at) = version_now(c, a, &tabs);
+    for (page, at) in tabs {
+        t.push((Hit::Nav(page), at));
     }
-    if a.updates.newer().is_some() {
-        t.push((Hit::Update, [10, h - 86, RAIL_W - 10, h - 46]));
+    if offer {
+        t.push((Hit::Update, at));
     }
     if a.page == Page::Home {
         let g = home(w, h);
         t.push((Hit::Play, g.play));
-        for (i, _, at) in chip_places(c, a) {
-            t.push((Hit::Chip(i), at));
+        for (i, at) in g.quick.iter().enumerate() {
+            t.push((Hit::Chip(i), *at));
         }
         for (i, r) in g.rows.iter().enumerate() {
             if home_row_acts(a, i) {
@@ -1048,7 +1187,11 @@ fn targets(c: &Canvas, a: &App) -> Vec<(Hit, [i32; 4])> {
             }
         }
     } else {
-        let (_, view) = panel(w, h);
+        let col = column(w, h);
+        for i in 0..sections(c, a).len() {
+            t.push((Hit::Section(i), index_place(&col, i)));
+        }
+        let view = col.view;
         for l in laid(c, a).0 {
             let Item::Row(row) = &l.item else { continue };
             if !row.enabled || l.at[3] <= view[1] || l.at[1] >= view[3] {
@@ -1066,7 +1209,7 @@ fn targets(c: &Canvas, a: &App) -> Vec<(Hit, [i32; 4])> {
     t
 }
 
-/// Whether a click on line `i` of the home page's card does something now.
+/// Whether a click on line `i` of the home page's state does something now.
 fn home_row_acts(a: &App, i: usize) -> bool {
     match i {
         0 => a.game != GameState::Searching && !a.running,
@@ -1089,45 +1232,44 @@ pub fn hit_at(c: &Canvas, a: &App, x: i32, y: i32) -> Option<Hit> {
     targets(c, a).into_iter().find(|(_, at)| inside(*at, x, y)).map(|(hit, _)| hit)
 }
 
-// --- Drawing --------------------------------------------------------------------------------
+// --- Motion ---------------------------------------------------------------------------------
 
-/// The background at one size, drawn once and copied at each paint: the user's picture (or the
-/// brand's dark field with its amber light) under the shades that keep text legible.
-pub struct Backdrop {
-    pub key: (u64, i32, i32),
-    pub pixels: Vec<u32>,
+/// How long a thing takes to light up under the pointer.
+pub const HOVER: Duration = Duration::from_millis(130);
+/// A page coming in: the line under the tabs slides to its tab, and the page shows through.
+pub const PAGE_IN: Duration = Duration::from_millis(220);
+/// A switch's knob going over, a value giving way to the next.
+pub const TOGGLE: Duration = Duration::from_millis(160);
+/// The rows gliding to a section chosen in the index.
+pub const GLIDE: Duration = Duration::from_millis(280);
+
+/// How far a movement begun at `since` and lasting `length` has gone, eased out (quick, then
+/// settling, as a thing set down does): 1 once it is over, and at once where Windows' own
+/// animations are off.
+fn eased(a: &App, since: Instant, length: Duration) -> f32 {
+    if !a.motion {
+        return 1.0;
+    }
+    let t = (since.elapsed().as_secs_f32() / length.as_secs_f32()).clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(4)
 }
 
-/// Draws the background into `c` (the whole canvas) for a window of `size` units.
-pub fn draw_backdrop(c: &mut Canvas, size: (i32, i32), picture: Option<&crate::picture::Picture>) {
-    let (w, h) = size;
-    match picture {
-        Some(p) => {
-            c.stretch(&p.bgra, p.width, p.height, crate::picture::cover(p.width, p.height, c.w as u32, c.h as u32));
-            // A picture is shaded more: any may be bright where the text stands.
-            c.fade([0, 0, w, h], BLACK, 70, 70, true);
-            c.fade([RAIL_W, h * 2 / 5, w, h], BLACK, 0, 215, true);
-            c.fade([RAIL_W, BAR_H, RAIL_W + (w - RAIL_W) * 3 / 5, h], BLACK, 130, 0, false);
-        }
-        None => {
-            c.fill([0, 0, w, h], 0, Paint::Down(INK_HIGH, INK), 255);
-            c.light(RAIL_W + 150, h + 40, (w / 2).max(520), COPPER, 58);
-            c.light(w + 60, -80, w / 2, AMBER, 20);
-            // The glass, large, held up to a warm light: the amber glows where the whiskey would
-            // stand in it, and the glass itself is a faint line of cream around that light.
-            let tall = (h * 3 / 4).min(600);
-            let wide = Canvas::mark_width(&MARK, tall);
-            let (gx, gy) = (w - wide + wide / 7, BAR_H + (h - BAR_H - tall) / 3);
-            c.light(gx + wide * 9 / 20, gy + tall * 5 / 8, wide * 7 / 10, AMBER, 40);
-            c.light(gx + wide * 9 / 20, gy + tall * 5 / 8, wide * 3 / 8, AMBER_HOT, 14);
-            c.mark(&MARK, gx, gy, tall, CREAM, 15);
-            c.grain(2);
-        }
-    }
-    // The bar and the rail are darker, whatever is behind them.
-    c.fade([0, 0, w, BAR_H + 30], BLACK, 150, 0, true);
-    c.fill([0, 0, RAIL_W, h], 0, BLACK, if picture.is_some() { 150 } else { 70 });
-    c.fill([RAIL_W, BAR_H, RAIL_W + 1, h], 0, CREAM, 12);
+/// Whether something is still on its way: while it is the window is painted at each frame, and
+/// once it is not, no more.
+pub fn moving(a: &App) -> bool {
+    a.motion
+        && (a.page_from.is_some_and(|(_, since)| since.elapsed() < PAGE_IN)
+            || a.changed.is_some_and(|(_, _, since)| since.elapsed() < TOGGLE)
+            || a.glide.is_some_and(|(_, since)| since.elapsed() < GLIDE))
+}
+
+/// Whether Windows' own animations are on (Accessibility, Visual effects, Animation effects).
+pub fn motion_on() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
+    let mut on: i32 = 1;
+    // SAFETY: a plain query that writes one BOOL into ours.
+    let read = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0) };
+    read == 0 || on != 0
 }
 
 /// How much a thing under the pointer is lit: 0 to 1, rising over a moment from when the
@@ -1136,23 +1278,138 @@ fn lit(a: &App, hit: Hit) -> f32 {
     if a.hover != Some(hit) {
         return 0.0;
     }
+    if !a.motion {
+        return 1.0;
+    }
     let t = (a.hover_since.elapsed().as_secs_f32() / HOVER.as_secs_f32()).clamp(0.0, 1.0);
     1.0 - (1.0 - t) * (1.0 - t)
 }
 
-/// How long a thing takes to light up under the pointer.
-pub const HOVER: std::time::Duration = std::time::Duration::from_millis(130);
-
 fn alpha(from: u8, to: u8, k: f32) -> u8 {
-    (f32::from(from) + (f32::from(to) - f32::from(from)) * k).round() as u8
+    (f32::from(from) + (f32::from(to) - f32::from(from)) * k.clamp(0.0, 1.0)).round() as u8
 }
 
-/// Draws the page into `c`, over the background already there.
-pub fn paint(c: &mut Canvas, a: &App) {
+fn lerp(from: i32, to: i32, k: f32) -> i32 {
+    (from as f32 + (to - from) as f32 * k).round() as i32
+}
+
+// --- Drawing --------------------------------------------------------------------------------
+
+/// The background at one size, drawn once and copied at each paint: the user's picture (or the
+/// brand's dark field with the glass held up to a warm light) under the shades that keep text
+/// legible, and on the home page the whiskey.
+pub struct Backdrop {
+    pub key: (u64, i32, i32, bool),
+    pub pixels: Vec<u32>,
+}
+
+/// Draws the background into `c` (the whole canvas) for a window of `size` units; `home`, with
+/// the home page's whiskey.
+pub fn draw_backdrop(c: &mut Canvas, size: (i32, i32), picture: Option<&crate::picture::Picture>, home_page: bool) {
+    let (w, h) = size;
+    match picture {
+        Some(p) => {
+            c.stretch(&p.bgra, p.width, p.height, crate::picture::cover(p.width, p.height, c.w as u32, c.h as u32));
+            // A picture is shaded more: any may be bright where the text stands.
+            c.fade([0, 0, w, h], BLACK, 90, 90, true);
+            c.fade([0, BAR_H, w * 3 / 5, h], BLACK, 150, 0, false);
+        }
+        None => {
+            c.fill([0, 0, w, h], 0, Paint::Down(INK_HIGH, INK), 255);
+            // The glass, large, at the right, held up to a warm light behind it.
+            let tall = ((h - BAR_H) * 4 / 5).min(620);
+            let wide = Canvas::mark_width(&MARK, tall);
+            let (gx, gy) = (w - wide + wide / 6, BAR_H + 10);
+            c.light(gx + wide / 2, gy + tall / 2, wide * 3 / 4, AMBER, 26);
+            c.light(-w / 6, h, w * 2 / 3, COPPER, 30);
+            c.mark(&MARK, gx, gy, tall, CREAM, 11);
+        }
+    }
+    // The bar is darker, whatever is behind it.
+    c.fade([0, 0, w, BAR_H + 24], BLACK, 150, 0, true);
+    if home_page {
+        let surface = home(w, h).liquid;
+        let opaque = if picture.is_some() { 236 } else { 255 };
+        // Lighter just under its surface, darker toward the foot of the glass.
+        let bend = surface + (h - surface) * 2 / 5;
+        c.fill([0, surface, w, bend], 0, Paint::Down(LIQUID_TOP, LIQUID_MID), opaque);
+        c.fill([0, bend, w, h], 0, Paint::Down(LIQUID_MID, LIQUID_FOOT), opaque);
+        // Light through the glass, caught where PLAY stands.
+        c.clip([0, surface, w, h]);
+        c.light(w / 5, surface, w * 2 / 5, AMBER_HOT, 46);
+        c.unclip();
+        // The surface: a bright line with a glow above it.
+        c.fade([0, surface - 18, w, surface], AMBER, 0, 46, true);
+        c.fill([0, surface - 1, w, surface + 1], 0, AMBER_HOT, 235);
+    }
+    if picture.is_none() {
+        c.grain(2);
+    }
+}
+
+/// Draws the page into `c`, over the background already there; `backdrop` is that background,
+/// shown through a page as it comes in.
+pub fn paint(c: &mut Canvas, a: &App, backdrop: &[u32]) {
     let (w, h) = a.size;
-    // The bar: the mark, the name, and the window's buttons.
-    let wide = c.mark(&MARK, 18, 12, 22, CREAM, 255);
-    c.mark(&WORDMARK, 18 + wide + 9, 14, 18, CREAM, 255);
+    if a.page == Page::Home {
+        paint_home(c, a);
+    } else {
+        paint_rows(c, a);
+    }
+    // A page coming in: the background shows through it less and less.
+    if let Some((_, since)) = a.page_from {
+        let k = eased(a, since, PAGE_IN);
+        if k < 1.0 {
+            c.veil(backdrop, [0, BAR_H, w, h], alpha(255, 0, k));
+        }
+    }
+    paint_bar(c, a);
+    if let Some(showing) = &a.intro {
+        paint_intro(c, a, showing);
+    }
+}
+
+/// The bar: the glass, the pages, the version (or a newer one) and the window's buttons.
+fn paint_bar(c: &mut Canvas, a: &App) {
+    let w = a.size.0;
+    let m = mark_place();
+    c.mark(&MARK, m[0], m[1], m[3] - m[1], CREAM, 240);
+    let counts = badges(a);
+    let tabs = tabs(c, &counts);
+    for (i, (page, at)) in tabs.iter().enumerate() {
+        let (here, k) = (a.page == *page, lit(a, Hit::Nav(*page)));
+        let colour = if here { CREAM } else { DIM.mix(CREAM, 0.35 + 0.65 * k) };
+        let count = counts[i];
+        let text_right = if count > 0 { at[2] - TAB_PAD - (c.text_width(&count.to_string(), 11, 700).max(8) + 12) - 6 } else { at[2] - TAB_PAD };
+        c.text(page.name(), [at[0] + TAB_PAD, at[1], text_right, at[3] - 2], 14, if here { 600 } else { 400 }, colour, DT_LEFT);
+        if count > 0 {
+            let text = count.to_string();
+            let bw = c.text_width(&text, 11, 700).max(8) + 12;
+            let pill = [at[2] - TAB_PAD - bw, BAR_H / 2 - 10, at[2] - TAB_PAD, BAR_H / 2 + 8];
+            c.fill(pill, 9, AMBER, 255);
+            c.text(&text, pill, 11, 700, ON_AMBER, DT_CENTER);
+        }
+    }
+    // The line under the page shown: whiskey's surface, sliding from the tab left as a page comes.
+    if let Some(&(_, to)) = tabs.iter().find(|(p, _)| *p == a.page) {
+        let from = a.page_from.and_then(|(from, _)| tabs.iter().find(|(p, _)| *p == from)).map_or(to, |(_, at)| *at);
+        let k = a.page_from.map_or(1.0, |(_, since)| eased(a, since, PAGE_IN));
+        let (left, right) = (lerp(from[0], to[0], k) + TAB_PAD, lerp(from[2], to[2], k) - TAB_PAD);
+        let line = [left, BAR_H - 12, right, BAR_H - 9];
+        c.shadow(line, 2, 10, 0, AMBER, 70);
+        c.fill(line, 2, Paint::Down(AMBER_HOT, AMBER), 255);
+    }
+    let (text, offer, at) = version_now(c, a, &tabs);
+    let end = tabs.last().map_or(0, |(_, t)| t[2]);
+    if offer {
+        let k = lit(a, Hit::Update);
+        c.fill(at, 15, AMBER, alpha(36, 70, k));
+        c.outline(at, 15, 1.0, AMBER, 150);
+        c.icon(symbol::UP, [at[0] + 8, at[1], at[0] + 30, at[3]], 12, AMBER_HOT);
+        c.text(&text, [at[0] + 30, at[1], at[2] - 12, at[3]], 12, 600, CREAM, DT_LEFT | DT_END_ELLIPSIS);
+    } else if at[0] > end + 16 {
+        c.text(&text, at, 12, 400, DIM, DT_RIGHT);
+    }
     for (hit, at) in window_buttons(w) {
         let k = lit(a, hit);
         let (colour, symbol) = match hit {
@@ -1161,71 +1418,15 @@ pub fn paint(c: &mut Canvas, a: &App) {
             _ => (CREAM, symbol::MINIMIZE),
         };
         if k > 0.0 {
-            c.fill(at, 0, colour, alpha(0, if hit == Hit::Close { 230 } else { 34 }, k));
+            c.fill(at, 0, colour, alpha(0, if hit == Hit::Close { 230 } else { 30 }, k));
         }
         c.icon(symbol, at, 10, if hit == Hit::Close && k > 0.5 { WHITE } else { SOFT });
     }
-    // The rail.
-    for (i, page) in PAGES.iter().enumerate() {
-        let at = rail_item(i);
-        let (here, k) = (a.page == *page, lit(a, Hit::Nav(*page)));
-        if here {
-            c.fill(at, 10, Paint::Down(RAISED.mix(AMBER, 0.10), RAISED), 255);
-            c.outline(at, 10, 1.0, AMBER, 46);
-        } else if k > 0.0 {
-            c.fill(at, 10, CREAM, alpha(0, 14, k));
-        }
-        let colour = if here { CREAM } else { SOFT.mix(CREAM, k) };
-        c.icon(page.symbol(), [at[0] + 12, at[1], at[0] + 40, at[3]], 15, if here { AMBER } else { colour });
-        c.text(page.name(), [at[0] + 48, at[1], at[2] - 8, at[3]], 14, if here { 600 } else { 400 }, colour, DT_LEFT);
-        let badge = match page {
-            Page::Mods => a.mods.updates(),
-            Page::System => usize::from(a.updates.newer().is_some()) + a.checks.as_ref().map_or(0, |p| p.iter().filter(|p| p.blocking).count()),
-            _ => 0,
-        };
-        if badge > 0 {
-            c.fill([at[2] - 30, at[1] + 11, at[2] - 10, at[3] - 11], 9, AMBER, 255);
-            c.text(&badge.to_string(), [at[2] - 30, at[1] + 11, at[2] - 10, at[3] - 11], 11, 700, ON_AMBER, DT_CENTER);
-        }
-    }
-    if let Some(release) = a.updates.newer() {
-        let at = [10, h - 86, RAIL_W - 10, h - 46];
-        let k = lit(a, Hit::Update);
-        c.fill(at, 9, AMBER, alpha(30, 56, k));
-        c.outline(at, 9, 1.0, AMBER, 120);
-        c.icon(symbol::UP, [at[0] + 8, at[1], at[0] + 36, at[3]], 13, AMBER);
-        let text = format!("{} {}", tr("Update to", "Atualizar para"), release.tag);
-        c.text(&text, [at[0] + 38, at[1], at[2] - 8, at[3]], 12, 600, CREAM, DT_LEFT | DT_END_ELLIPSIS);
-    }
-    c.text(&format!("Whiskey {}", update::VERSION), [24, h - 38, RAIL_W - 12, h - 16], 12, 400, DIM, DT_LEFT);
-
-    if a.page == Page::Home {
-        paint_home(c, a);
-    } else {
-        paint_rows(c, a);
-    }
-    if let Some(showing) = &a.intro {
-        paint_intro(c, a, showing);
-    }
 }
 
-fn paint_home(c: &mut Canvas, a: &App) {
-    let (w, h) = a.size;
-    let g = home(w, h);
-    c.mark(&WORDMARK, g.wordmark[0], g.wordmark[1], g.wordmark[3] - g.wordmark[1], CREAM, 255);
-    c.text(
-        tr("Play it your way, on the PC you have.", "Jogue do seu jeito, no PC que você tem."),
-        g.tagline,
-        17,
-        400,
-        SOFT,
-        DT_LEFT | DT_END_ELLIPSIS,
-    );
-    if let Some(played) = a.stats.played() {
-        let text = format!("{} {played}", tr("Played", "Jogado"));
-        c.text(&text, g.played, 12, 400, DIM, DT_RIGHT);
-    }
-    let (label, ready) = if a.running {
+/// What PLAY says, and whether it can be pressed.
+fn play_label(a: &App) -> (&'static str, bool) {
+    if a.running {
         (tr("RUNNING", "EM JOGO"), false)
     } else if a.updates.working.is_some() {
         (tr("UPDATING...", "ATUALIZANDO..."), false)
@@ -1237,46 +1438,14 @@ fn paint_home(c: &mut Canvas, a: &App) {
             GameState::NotFound => (tr("GAME NOT FOUND", "JOGO NÃO ENCONTRADO"), false),
             GameState::Found => (tr("PLAY", "JOGAR"), true),
         }
-    };
-    if ready {
-        let k = lit(a, Hit::Play);
-        c.shadow(g.play, 16, 34, 6, AMBER, alpha(46, 96, k));
-        c.fill(g.play, 16, Paint::Down(AMBER_HOT.mix(WHITE, 0.10 * k), AMBER.mix(COPPER, 0.45 - 0.2 * k)), 255);
-        c.outline(g.play, 16, 1.0, WHITE, 60);
-        let mid = (g.play[0] + g.play[2]) / 2;
-        let size = (g.play[3] - g.play[1]) * 25 / 64;
-        let text_w = c.text_width(label, size, 800);
-        c.icon(symbol::PLAY, [mid - text_w / 2 - size - 9, g.play[1], mid - text_w / 2 - 4, g.play[3]], size * 2 / 3, ON_AMBER);
-        c.text(label, [mid - text_w / 2 + 4, g.play[1], g.play[2], g.play[3]], size, 800, ON_AMBER, DT_LEFT);
-    } else {
-        c.fill(g.play, 16, RAISED, 215);
-        c.outline(g.play, 16, 1.0, CREAM, 26);
-        c.text(label, g.play, 18, 700, SOFT, DT_CENTER);
     }
-    for (i, text, at) in chip_places(c, a) {
-        let k = lit(a, Hit::Chip(i));
-        c.fill(at, 15, BLACK, 120);
-        c.fill(at, 15, CREAM, alpha(14, 40, k));
-        c.outline(at, 15, 1.0, CREAM, alpha(26, 70, k));
-        c.text(&text, at, 12, 600, SOFT.mix(CREAM, k), DT_CENTER);
-    }
-    let note = if !a.note.is_empty() {
-        a.note.as_str()
-    } else if ready {
-        tr(
-            "Ready. The first start prepares the game's shaders; later ones are quick.",
-            "Pronto. A primeira abertura prepara os shaders do jogo; as próximas são rápidas.",
-        )
-    } else {
-        ""
-    };
-    c.text(note, g.note, 13, 400, SOFT, DT_LEFT | DT_END_ELLIPSIS);
+}
 
-    // This PC's state, on a card.
-    c.shadow(g.card, 14, 36, 10, BLACK, 140);
-    c.fill(g.card, 14, Paint::Down(RAISED, PANEL), 238);
+/// The home page's state: each line's name, what it says, its colour and whether it asks for
+/// something.
+fn home_rows(a: &App) -> [(&'static str, String, Rgb, bool); 5] {
     let pc = a.pc.as_ref();
-    let rows: [(&str, String, Rgb, bool); 5] = [
+    [
         (
             tr("Game", "Jogo"),
             match a.game {
@@ -1301,7 +1470,13 @@ fn paint_home(c: &mut Canvas, a: &App) {
                         .iter()
                         .find_map(|maker| p.card.strip_prefix(maker))
                         .unwrap_or(if p.card.is_empty() { tr("Graphics card", "Placa de vídeo") } else { &p.card });
-                    format!("{card} \u{b7} {:.0} GB \u{b7} {:.0} GB RAM", p.vram_mb as f64 / 1024.0, p.ram_mb as f64 / 1024.0)
+                    format!(
+                        "{card}, {:.0} GB {}, {:.0} GB {}",
+                        p.vram_mb as f64 / 1024.0,
+                        tr("of video memory", "de vídeo"),
+                        p.ram_mb as f64 / 1024.0,
+                        tr("of RAM", "de RAM")
+                    )
                 },
             ),
             if pc.is_some() { GOOD } else { DIM },
@@ -1343,30 +1518,127 @@ fn paint_home(c: &mut Canvas, a: &App) {
             },
             a.checks.as_ref().is_some_and(|p| !p.is_empty()),
         ),
-    ];
-    for (i, (label, text, dot, alert)) in rows.iter().enumerate() {
+    ]
+}
+
+fn paint_home(c: &mut Canvas, a: &App) {
+    let (w, h) = a.size;
+    let g = home(w, h);
+    // The name, and what Whiskey is for.
+    c.mark(&WORDMARK, g.wordmark[0], g.wordmark[1], g.wordmark[3] - g.wordmark[1], CREAM, 255);
+    c.text(tr("Play it your way, on the PC you have.", "Jogue do seu jeito, no PC que você tem."), g.tagline, 18, 400, SOFT, DT_LEFT | DT_END_ELLIPSIS);
+    if let Some(played) = a.stats.played() {
+        let size = 24;
+        let wide = c.display_width(&played, size);
+        c.display(&played, [g.played[0], g.played[1], g.played[0] + wide + 2, g.played[3]], size, CREAM, DT_LEFT);
+        c.text(tr("played", "de jogo"), [g.played[0] + wide + 8, g.played[1] + 3, g.played[2], g.played[3]], 13, 400, DIM, DT_LEFT);
+    }
+
+    // This PC's state: a line each, its mark coloured as it stands.
+    c.text(tr("This PC now", "Este PC agora"), g.state, 13, 600, DIM, DT_LEFT);
+    for (i, (label, text, mark, alert)) in home_rows(a).iter().enumerate() {
         let r = g.rows[i];
         let k = lit(a, Hit::Status(i));
+        c.fill([r[0], r[1], r[2], r[1] + 1], 0, CREAM, 18);
+        if i == 4 {
+            c.fill([r[0], r[3] - 1, r[2], r[3]], 0, CREAM, 18);
+        }
         if k > 0.0 {
-            c.fill([r[0] - 8, r[1] + 2, r[2] + 8, r[3] - 2], 8, CREAM, alpha(0, 18, k));
+            c.fill([r[0] - 10, r[1] + 3, r[2] + 10, r[3] - 3], 8, CREAM, alpha(0, 16, k));
         }
         let mid = (r[1] + r[3]) / 2;
-        c.fill([r[0], mid - 4, r[0] + 8, mid + 4], 4, *dot, 255);
-        c.text(label, [r[0] + 18, r[1], r[0] + 104, r[3]], 12, 700, DIM, DT_LEFT);
+        c.fill([r[0] + 1, mid - 4, r[0] + 9, mid + 4], 2, *mark, 255);
+        c.text(label, [r[0] + 22, r[1], r[0] + 118, r[3]], 12, 600, DIM, DT_LEFT | DT_END_ELLIPSIS);
+        let acts = home_row_acts(a, i);
+        let right = if acts { r[2] - 24 } else { r[2] };
         let format = if i == 0 { DT_LEFT | DT_PATH_ELLIPSIS } else { DT_LEFT | DT_END_ELLIPSIS };
-        let colour = if *alert { CREAM.mix(AMBER, 0.5 + 0.5 * k) } else { CREAM };
-        c.text(text, [r[0] + 108, r[1], r[2], r[3]], 13, 400, colour, format);
+        let colour = if *alert { AMBER_HOT.mix(CREAM, 0.15 * (1.0 - k)) } else { CREAM };
+        c.text(text, [r[0] + 122, r[1], right, r[3]], 13, 400, colour, format);
+        if acts {
+            c.icon(symbol::RIGHT, [r[2] - 20, r[1], r[2], r[3]], 9, DIM.mix(AMBER_HOT, k));
+        }
     }
+
+    // In the whiskey: PLAY, dark as the glass's foot, and the quick options.
+    let (label, ready) = play_label(a);
+    let k = if ready { lit(a, Hit::Play) } else { 0.0 };
+    let tall = g.play[3] - g.play[1];
+    c.shadow(g.play, 16, 28, 10, Rgb(24, 10, 0), alpha(120, 160, k));
+    c.fill(g.play, 16, Paint::Down(INK_HIGH.mix(RAISED, k), INK), if ready { 255 } else { 190 });
+    c.outline(g.play, 16, 1.0, CREAM, alpha(16, 40, k));
+    let room = g.play[2] - g.play[0] - 40;
+    // The label as large as PLAY allows, smaller where a long one has to fit.
+    let mut size = tall * 38 / 72;
+    while size > 14 && c.display_width(label, size) + if ready { size + 14 } else { 0 } > room {
+        size -= 1;
+    }
+    let text_w = c.display_width(label, size);
+    if ready {
+        let mid = (g.play[0] + g.play[2] + size * 2 / 3 + 14) / 2;
+        let icon = [mid - text_w / 2 - size - 10, g.play[1], mid - text_w / 2 - 8, g.play[3]];
+        c.icon(symbol::PLAY, icon, size * 3 / 5, AMBER.mix(AMBER_HOT, k));
+        c.display(label, [mid - text_w / 2, g.play[1], g.play[2], g.play[3]], size, CREAM, DT_LEFT);
+    } else {
+        c.display(label, g.play, size, SOFT, DT_CENTER);
+    }
+    let on_liquid = CREAM.mix(LIQUID_TOP, 0.22);
+    for (i, ((name, value), at)) in chips(a).iter().zip(g.quick).enumerate() {
+        let k = lit(a, Hit::Chip(i));
+        if k > 0.0 {
+            c.fill([at[0] + 4, at[1], at[2] - 4, at[3]], 12, CREAM, alpha(0, 26, k));
+        }
+        c.fill([at[0], at[1] + 8, at[0] + 1, at[3] - 8], 0, CREAM, 56);
+        let tall = at[3] - at[1];
+        // As large as the column lets the value be read whole.
+        let mut value_size = (tall * 26 / 72).max(20);
+        while value_size > 16 && c.display_width(value, value_size) > at[2] - at[0] - 26 {
+            value_size -= 1;
+        }
+        let block = 18 + value_size + 6;
+        let top = at[1] + (tall - block) / 2;
+        c.text(name, [at[0] + 18, top, at[2] - 8, top + 18], 12, 600, on_liquid, DT_LEFT | DT_END_ELLIPSIS);
+        c.display(value, [at[0] + 18, top + 18, at[2] - 8, top + 18 + value_size + 8], value_size, CREAM, DT_LEFT | DT_END_ELLIPSIS);
+    }
+    let note = if !a.note.is_empty() {
+        a.note.as_str()
+    } else if ready {
+        tr(
+            "Ready. The first start prepares the game's shaders; later ones are quick.",
+            "Pronto. A primeira abertura prepara os shaders do jogo; as próximas são rápidas.",
+        )
+    } else {
+        ""
+    };
+    c.text(note, g.note, 13, 400, on_liquid, DT_LEFT | DT_END_ELLIPSIS);
 }
 
 fn paint_rows(c: &mut Canvas, a: &App) {
     let (w, h) = a.size;
-    let (p, view) = panel(w, h);
-    c.text(a.page.name(), [p[0], p[1] + 20, p[2], p[1] + 58], 30, 700, CREAM, DT_LEFT);
-    c.text(a.page.about(), [p[0], p[1] + 58, p[2], p[1] + 80], 14, 400, SOFT, DT_LEFT | DT_END_ELLIPSIS);
+    let col = column(w, h);
+    let view = col.view;
+    c.display(a.page.name(), col.title, 40, CREAM, DT_LEFT);
+    c.text(a.page.about(), col.about, 14, 400, SOFT, DT_LEFT | DT_END_ELLIPSIS);
+
+    // The index: each section, the one read now marked by the amber line.
+    let now = section_now(c, a);
+    let all = sections(c, a);
+    if let (Some(first), Some(last)) = (all.first().map(|_| index_place(&col, 0)), all.len().checked_sub(1).map(|i| index_place(&col, i))) {
+        c.fill([first[0], first[1] + 6, first[0] + 2, last[3] - 6], 0, CREAM, 22);
+    }
+    for (i, (name, _)) in all.iter().enumerate() {
+        let at = index_place(&col, i);
+        let k = lit(a, Hit::Section(i));
+        let here = i == now;
+        if here {
+            c.fill([at[0], at[1] + 6, at[0] + 2, at[3] - 6], 1, AMBER, 255);
+        }
+        let colour = if here { CREAM } else { DIM.mix(CREAM, k) };
+        c.text(name, [at[0] + 16, at[1], at[2], at[3]], 14, if here { 600 } else { 400 }, colour, DT_LEFT | DT_END_ELLIPSIS);
+    }
 
     let (laid, tall) = laid(c, a);
-    let scroll = a.scroll[a.page.index()];
+    let room = (tall - (view[3] - view[1])).max(0);
+    let scroll = shown_scroll(a, room);
     c.clip(view);
     // The rows of a section stand together on one surface, a hairline between each two.
     let mut i = 0;
@@ -1383,11 +1655,11 @@ fn paint_rows(c: &mut Canvas, a: &App) {
         if bottom <= view[1] || top >= view[3] {
             continue;
         }
-        let group = [p[0], top, p[2], bottom];
-        c.fill(group, 12, PANEL, 236);
-        c.outline(group, 12, 1.0, CREAM, 17);
+        let group = [view[0], top, view[2], bottom];
+        c.fill(group, 14, PANEL, 226);
+        c.outline(group, 14, 1.0, CREAM, 16);
         for l in &laid[first + 1..i] {
-            c.fill([p[0] + 20, l.at[1], p[2] - 20, l.at[1] + 1], 0, CREAM, 13);
+            c.fill([view[0] + 20, l.at[1], view[2] - 20, l.at[1] + 1], 0, CREAM, 13);
         }
     }
     for l in &laid {
@@ -1397,35 +1669,42 @@ fn paint_rows(c: &mut Canvas, a: &App) {
         let at = l.at;
         match &l.item {
             Item::Heading(text) => {
-                c.text(text, [at[0] + 2, at[3] - 32, at[2], at[3] - 8], 16, 600, CREAM, DT_LEFT);
+                c.display(text, [at[0] + 2, at[3] - 36, at[2], at[3] - 10], 21, CREAM, DT_LEFT);
             }
             Item::Text(text) => {
-                c.text(text, [at[0] + 2, at[1] + 12, at[2] - 4, at[3]], 13, 400, SOFT, DT_LEFT | DT_WORDBREAK);
+                let right = (at[2] - 4).min(at[0] + 2 + 720);
+                c.text(text, [at[0] + 2, at[1] + 14, right, at[3]], 13, 400, SOFT, DT_LEFT | DT_WORDBREAK);
             }
             Item::Row(row) => paint_row(c, a, row, at),
         }
     }
     c.unclip();
-    // Once the rows are scrolled, a shade under the title shows there is more above.
+    // Scrolled, the rows go under a shade below the title, and under one at the foot where more follow.
     if scroll > 0 {
-        c.fade([p[0] - 8, view[1], p[2] + 8, view[1] + 18], BLACK, 120, 0, true);
+        c.fade([view[0] - 2, view[1], view[2] + 2, view[1] + 18], INK, 150, 0, true);
     }
-    // How far down the rows are, where they do not all fit.
-    let room = view[3] - view[1];
-    if tall > room {
-        let scroll = scroll.clamp(0, tall - room);
-        let thumb = (room * room / tall).max(28);
-        let top = view[1] + (room - thumb) * scroll / (tall - room);
-        c.fill([p[2] + 14, top, p[2] + 18, top + thumb], 2, CREAM, 56);
+    if scroll < room {
+        c.fade([0, view[3] - 30, w, view[3]], INK, 0, 220, true);
+    }
+    // How far down the rows are: a narrow glass, the amber in it where the view is.
+    if tall > view[3] - view[1] {
+        let length = view[3] - view[1] - 16;
+        let tube = [view[2] + 14, view[1], view[2] + 19, view[1] + length];
+        c.fill(tube, 3, CREAM, 16);
+        let thumb = (length * (view[3] - view[1]) / tall).max(30);
+        let top = tube[1] + (length - thumb) * scroll / room.max(1);
+        c.fill([tube[0], top, tube[2], top + thumb], 3, Paint::Down(AMBER_HOT, COPPER), 235);
     }
     // What was just done, at the foot of the page.
     if !a.note.is_empty() {
-        let text_w = c.text_width(&a.note, 13, 600).min(p[2] - p[0] - 80);
-        let mid = (p[0] + p[2]) / 2;
-        let at = [mid - text_w / 2 - 20, p[3] - 54, mid + text_w / 2 + 20, p[3] - 18];
-        c.shadow(at, 18, 22, 6, BLACK, 170);
-        c.fill(at, 18, RAISED, 252);
-        c.text(&a.note, [at[0] + 16, at[1], at[2] - 16, at[3]], 13, 600, CREAM, DT_CENTER | DT_END_ELLIPSIS);
+        let text_w = c.text_width(&a.note, 13, 600).min(view[2] - view[0] - 80);
+        let mid = (view[0] + view[2]) / 2;
+        let at = [mid - text_w / 2 - 34, h - 62, mid + text_w / 2 + 22, h - 24];
+        c.shadow(at, 19, 22, 8, BLACK, 170);
+        c.fill(at, 19, RAISED, 252);
+        c.outline(at, 19, 1.0, AMBER, 70);
+        c.fill([at[0] + 16, (at[1] + at[3]) / 2 - 4, at[0] + 24, (at[1] + at[3]) / 2 + 4], 2, AMBER, 255);
+        c.text(&a.note, [at[0] + 34, at[1], at[2] - 16, at[3]], 13, 600, CREAM, DT_LEFT | DT_END_ELLIPSIS);
     }
 }
 
@@ -1433,70 +1712,87 @@ fn paint_row(c: &mut Canvas, a: &App, row: &Row, at: [i32; 4]) {
     let places = control_places(c, row, at);
     let over = places.iter().any(|(part, _)| a.hover == Some(Hit::Row(row.id, *part)));
     if over {
-        c.fill([at[0] + 5, at[1] + 4, at[2] - 5, at[3] - 4], 9, CREAM, 9);
+        c.fill([at[0] + 6, at[1] + 5, at[2] - 6, at[3] - 5], 10, CREAM, 8);
     }
     let left = places.iter().map(|(_, p)| p[0]).min().unwrap_or(at[2] - 18);
     let text_right = match &row.control {
         Control::Value(v) if !v.is_empty() => at[2] - 18 - c.text_width(v, 13, 600) - 16,
+        Control::Value(_) => at[2] - 18,
         _ => left - 18,
     };
     let (name, hint) = if row.enabled { (CREAM, DIM) } else { (DIM, FAINT) };
     if row.alert {
         let mid = (at[1] + at[3]) / 2;
-        c.fill([at[0] + 8, mid - 3, at[0] + 14, mid + 3], 3, AMBER, 255);
+        c.fill([at[0] + 7, mid - 3, at[0] + 13, mid + 3], 2, AMBER, 255);
     }
     if row.hint.is_empty() {
         c.text(&row.name, [at[0] + 20, at[1], text_right, at[3]], 14, 600, name, DT_LEFT | DT_END_ELLIPSIS);
     } else {
-        c.text(&row.name, [at[0] + 20, at[1] + 10, text_right, at[1] + 32], 14, 600, name, DT_LEFT | DT_END_ELLIPSIS);
+        c.text(&row.name, [at[0] + 20, at[1] + 11, text_right, at[1] + 33], 14, 600, name, DT_LEFT | DT_END_ELLIPSIS);
         let format = if matches!(row.id, Id::GameFolder | Id::OpenFolder) { DT_PATH_ELLIPSIS } else { DT_END_ELLIPSIS };
-        c.text(&row.hint, [at[0] + 20, at[1] + 32, text_right, at[1] + 52], 12, 400, hint, DT_LEFT | format);
+        c.text(&row.hint, [at[0] + 20, at[1] + 33, text_right, at[1] + 53], 12, 400, hint, DT_LEFT | format);
     }
     let k = |part: Part| lit(a, Hit::Row(row.id, part));
     let place = |part: Part| places.iter().find(|(p, _)| *p == part).map(|(_, at)| *at);
+    // A value just changed: which way, and how far it has come.
+    let change = a.changed.filter(|(id, ..)| *id == row.id).map(|(_, part, since)| (part, eased(a, since, TOGGLE)));
     let draw_button = |c: &mut Canvas, label: &str, at: [i32; 4], k: f32, main: bool| {
-        if main {
-            c.fill(at, 10, AMBER, alpha(if row.alert { 200 } else { 22 }, if row.alert { 255 } else { 60 }, k));
-            c.outline(at, 10, 1.0, AMBER, if row.enabled { 170 } else { 50 });
-            let colour = if !row.enabled {
-                FAINT
-            } else if row.alert {
-                ON_AMBER
-            } else {
-                AMBER.mix(AMBER_HOT, k)
-            };
-            c.text(label, at, 13, 600, colour, DT_CENTER);
+        if main && row.alert && row.enabled {
+            c.fill(at, 10, Paint::Down(AMBER_HOT.mix(WHITE, 0.08 * k), AMBER), 255);
+            c.text(label, at, 13, 600, ON_AMBER, DT_CENTER);
+        } else if main {
+            c.fill(at, 10, AMBER, if row.enabled { alpha(24, 56, k) } else { 10 });
+            c.outline(at, 10, 1.0, AMBER, if row.enabled { 150 } else { 50 });
+            c.text(label, at, 13, 600, if row.enabled { AMBER.mix(AMBER_HOT, k) } else { FAINT }, DT_CENTER);
         } else {
-            c.fill(at, 10, CREAM, alpha(8, 26, k));
+            c.fill(at, 10, CREAM, alpha(8, 24, k));
             c.outline(at, 10, 1.0, CREAM, 30);
-            c.text(label, at, 13, 600, if row.enabled { SOFT } else { FAINT }, DT_CENTER);
+            c.text(label, at, 13, 600, if row.enabled { SOFT.mix(CREAM, k) } else { FAINT }, DT_CENTER);
         }
     };
     match &row.control {
         Control::Cycle(value) => {
             let (Some(back), Some(next)) = (place(Part::Back), place(Part::Next)) else { return };
-            let whole = [back[0], back[1], next[2], next[3]];
-            c.fill(whole, 10, BLACK, 90);
-            c.fill(whole, 10, CREAM, if over { 20 } else { 10 });
-            c.outline(whole, 10, 1.0, CREAM, 24);
-            let colour = |k: f32| if row.enabled { DIM.mix(AMBER, k) } else { FAINT };
-            c.icon(symbol::LEFT, [back[0] + 4, back[1], back[0] + 30, back[3]], 9, colour(k(Part::Back)));
-            c.icon(symbol::RIGHT, [next[2] - 30, next[1], next[2] - 4, next[3]], 9, colour(k(Part::Next)));
-            c.text(value, [whole[0] + 30, whole[1], whole[2] - 30, whole[3]], 13, 600, if row.enabled { CREAM } else { DIM }, DT_CENTER | DT_END_ELLIPSIS);
+            let (l, r) = (back[0], next[2]);
+            let (t, b) = (back[1], back[3]);
+            let arrows = [(Part::Back, [l, t, l + ARROW_W, b], symbol::LEFT), (Part::Next, [r - ARROW_W, t, r, b], symbol::RIGHT)];
+            for (part, at, symbol) in arrows {
+                let k = if row.enabled { k(part) } else { 0.0 };
+                c.fill(at, 9, CREAM, alpha(10, 30, k));
+                c.icon(symbol, at, 9, if row.enabled { SOFT.mix(AMBER_HOT, k) } else { FAINT });
+            }
+            let field = [l + ARROW_W + 6, t, r - ARROW_W - 6, b];
+            c.fill(field, 9, BLACK, 80);
+            c.outline(field, 9, 1.0, CREAM, if over { 34 } else { 22 });
+            // The new value comes in from the side its arrow points to.
+            let shift = change.map_or(0, |(part, k)| ((1.0 - k) * if part == Part::Back { -12.0 } else { 12.0 }).round() as i32);
+            let view = column(a.size.0, a.size.1).view;
+            c.clip([field[0], field[1].max(view[1]), field[2], field[3].min(view[3])]);
+            c.text(value, [field[0] + 8 + shift, t, field[2] - 8 + shift, b], 13, 600, if row.enabled { CREAM } else { DIM }, DT_CENTER | DT_END_ELLIPSIS);
+            c.clip(view);
         }
         Control::Switch(on) => {
             let Some(whole) = place(Part::Next) else { return };
             let mid = (whole[1] + whole[3]) / 2;
-            let track = [whole[2] - 46, mid - 12, whole[2], mid + 12];
-            if *on {
-                c.fill(track, 12, Paint::Down(AMBER_HOT, AMBER), if row.enabled { 255 } else { 110 });
-                c.fill([track[2] - 21, mid - 9, track[2] - 3, mid + 9], 9, ON_AMBER, 255);
-            } else {
-                c.fill(track, 12, BLACK, 110);
-                c.outline(track, 12, 1.0, CREAM, alpha(50, 110, k(Part::Next)));
-                c.fill([track[0] + 3, mid - 9, track[0] + 21, mid + 9], 9, DIM, 255);
+            let track = [whole[2] - 46, mid - 13, whole[2], mid + 13];
+            // How far over the knob is: 1 at on, sliding there from where it was.
+            let at_on = match change {
+                Some((_, k)) if *on => k,
+                Some((_, k)) => 1.0 - k,
+                None if *on => 1.0,
+                None => 0.0,
+            };
+            let hover = k(Part::Next);
+            let lit_track: u8 = if row.enabled { 255 } else { 110 };
+            c.fill(track, 13, BLACK, 100);
+            c.outline(track, 13, 1.0, CREAM, alpha(44, 90, hover));
+            if at_on > 0.0 {
+                c.fill(track, 13, Paint::Down(AMBER_HOT, AMBER), (f32::from(lit_track) * at_on) as u8);
             }
-            c.text(on_off(*on), [whole[0], whole[1], track[0] - 12, whole[3]], 12, 600, if *on && row.enabled { CREAM } else { DIM }, DT_RIGHT);
+            let x = lerp(track[0] + 4, track[2] - 22, at_on);
+            c.fill([x, mid - 9, x + 18, mid + 9], 9, DIM.mix(ON_AMBER, at_on), 255);
+            let colour = if *on && row.enabled { CREAM } else { DIM };
+            c.text(on_off(*on), [whole[0], whole[1], track[0] - 12, whole[3]], 12, 600, colour, DT_RIGHT);
         }
         Control::Button(label) => {
             if let Some(at) = place(Part::Next) {
@@ -1517,103 +1813,142 @@ fn paint_row(c: &mut Canvas, a: &App, row: &Row, at: [i32; 4]) {
     }
 }
 
-/// The height of a line of the animation's card.
-const INTRO_ROW: i32 = 52;
+/// The height of a line of the animation's card, and of its foot.
+const INTRO_ROW: i32 = 50;
+const INTRO_FOOT: i32 = 84;
 
 /// Where the animation's card sits once risen, and its button.
 pub fn intro_place(a: &App, showing: &crate::Showing) -> ([i32; 4], [i32; 4]) {
     let (pw, ph) = a.size;
     let lines = intro::content(showing.kind).3.len() as i32;
-    let w = 620.min(pw - 96);
-    let h = 190 + lines * INTRO_ROW;
+    let w = 640.min(pw - 96);
+    let h = 132 + lines * INTRO_ROW + 16 + INTRO_FOOT;
     let (x, y) = ((pw - w) / 2, (ph - h) / 2);
-    let foot = y + h - 22;
-    ([x, y, x + w, y + h], [x + w - 32 - 150, foot - 40, x + w - 32, foot])
+    let foot = y + h - INTRO_FOOT;
+    ([x, y, x + w, y + h], [x + w - 32 - 168, foot + 18, x + w - 32, foot + INTRO_FOOT - 18])
 }
 
 /// The animation over the page ([`intro`]) where it is now: the page dimmed, the card risen into
-/// place, its heading, its lines coming in one after the other, and its button.
+/// place with whiskey in its foot, its heading, its lines coming in one after the other, and its
+/// button standing in the whiskey.
 fn paint_intro(c: &mut Canvas, a: &App, showing: &crate::Showing) {
     let (pw, ph) = a.size;
     let (_, title, subtitle, items) = intro::content(showing.kind);
     // The version it is about, beside the title, in place of a label above it.
     let kicker = format!("v{}", update::VERSION);
-    let ms = |since: std::time::Instant| since.elapsed().as_secs_f32() * 1000.0;
+    let ms = |since: Instant| since.elapsed().as_secs_f32() * 1000.0;
     let k = intro::look(ms(showing.began), items.len(), showing.closing.map(ms));
     if k.dim <= 0.0 {
         return;
     }
     let ink = |colour: Rgb, share: f32| PANEL.mix(colour, share);
-    // The card rises 28 into place.
-    let rise = ((1.0 - k.card) * 28.0).round() as i32;
+    // The card rises 24 into place.
+    let rise = ((1.0 - k.card) * 24.0).round() as i32;
     let ([x, y, right, bottom], button) = intro_place(a, showing);
     let (w, h, y) = (right - x, bottom - y, y + rise);
     let button = [button[0], button[1] + rise, button[2], button[3] + rise];
-    c.fill([0, 0, pw, ph], 0, BLACK, (k.dim * 175.0) as u8);
+    c.fill([0, 0, pw, ph], 0, BLACK, (k.dim * 180.0) as u8);
     let card = [x, y, x + w, y + h];
-    c.shadow(card, 18, 40, 12, BLACK, (k.card * 150.0) as u8);
-    c.fill(card, 18, PANEL, (k.card * 250.0) as u8);
-    c.outline(card, 18, 1.0, CREAM, (k.card * 26.0) as u8);
+    let opaque = |v: f32| (k.card * v) as u8;
+    c.shadow(card, 18, 44, 14, BLACK, opaque(160.0));
+    c.fill(card, 18, PANEL, opaque(252.0));
+    // The foot: whiskey, with its bright surface, filling the card's lower corners.
+    let surface = y + h - INTRO_FOOT;
+    c.fill([x, surface, x + w, y + h], 18, Paint::Down(LIQUID_TOP, LIQUID_FOOT), opaque(255.0));
+    // Its top corners square, in the same blend.
+    let corner = LIQUID_TOP.mix(LIQUID_FOOT, 18.0 / (INTRO_FOOT - 1) as f32);
+    c.fill([x, surface, x + w, surface + 18], 0, Paint::Down(LIQUID_TOP, corner), opaque(255.0));
+    c.fade([x, surface - 12, x + w, surface], AMBER, 0, opaque(40.0), true);
+    c.fill([x, surface - 1, x + w, surface + 1], 0, AMBER_HOT, opaque(230.0));
+    c.outline(card, 18, 1.0, CREAM, opaque(22.0));
     // The heading settles 10 down into place.
     let lift = ((1.0 - k.heading) * 10.0).round() as i32;
     let left = DT_LEFT | DT_END_ELLIPSIS;
     let chip_w = c.text_width(&kicker, 12, 600) + 22;
-    let chip = [x + w - 32 - chip_w, y + 34 + lift, x + w - 32, y + 58 + lift];
-    c.fill(chip, 12, ink(AMBER, k.heading * 0.16), 255);
+    let chip = [x + w - 32 - chip_w, y + 36 + lift, x + w - 32, y + 60 + lift];
+    c.outline(chip, 12, 1.0, ink(AMBER, k.heading * 0.8), 255);
     c.text(&kicker, chip, 12, 600, ink(AMBER, k.heading), DT_CENTER);
-    c.text(title, [x + 32, y + 28 + lift, chip[0] - 12, y + 66 + lift], 26, 700, ink(CREAM, k.heading), left);
-    c.text(subtitle, [x + 32, y + 72 + lift, x + w - 32, y + 94 + lift], 14, 400, ink(SOFT, k.heading), left);
+    c.display(title, [x + 34, y + 26 + lift, chip[0] - 12, y + 70 + lift], 32, ink(CREAM, k.heading), left);
+    c.text(subtitle, [x + 34, y + 74 + lift, x + w - 32, y + 96 + lift], 14, 400, ink(SOFT, k.heading), left);
     for (i, (item, &share)) in items.iter().zip(&k.items).enumerate() {
         if share <= 0.0 {
             continue;
         }
-        let top = y + 122 + i as i32 * INTRO_ROW;
-        // Each line slides 18 in from the left as it comes.
-        let dx = ((1.0 - share) * 18.0).round() as i32;
-        c.fill([x + 34 + dx, top + 11, x + 42 + dx, top + 19], 4, ink(AMBER, share), 255);
-        c.text(item.title, [x + 54 + dx, top, x + w - 32, top + 24], 15, 700, ink(CREAM, share), left);
-        c.text(item.line, [x + 54 + dx, top + 23, x + w - 32, top + 43], 13, 400, ink(SOFT, share), left);
+        let top = y + 124 + i as i32 * INTRO_ROW;
+        // Each line slides 16 in from the left as it comes.
+        let dx = ((1.0 - share) * 16.0).round() as i32;
+        c.fill([x + 35 + dx, top + 8, x + 43 + dx, top + 16], 2, ink(AMBER, share), 255);
+        c.text(item.title, [x + 56 + dx, top, x + w - 32, top + 24], 15, 600, ink(CREAM, share), left);
+        c.text(item.line, [x + 56 + dx, top + 23, x + w - 32, top + 43], 13, 400, ink(SOFT, share), left);
     }
-    // The button that closes it, last, once the lines are in.
+    // The button that closes it, last, once the lines are in: dark in the whiskey, as PLAY is.
     if k.button > 0.0 {
         let hot = lit(a, Hit::CloseIntro);
-        c.fill(button, 11, Paint::Down(AMBER_HOT, AMBER.mix(COPPER, 0.4 - 0.3 * hot)), (k.button * 255.0) as u8);
-        c.text(tr("Continue", "Continuar"), button, 15, 700, PANEL.mix(ON_AMBER, k.button).mix(ON_AMBER, 0.6), DT_CENTER);
-        let hint = [x + 32, button[1], button[0] - 16, button[3]];
-        c.text(tr("or press Enter", "ou aperte Enter"), hint, 12, 400, ink(DIM, k.button), DT_RIGHT);
+        let shown = (k.button * 255.0) as u8;
+        c.shadow(button, 14, 20, 6, Rgb(24, 10, 0), (k.button * 120.0) as u8);
+        c.fill(button, 14, Paint::Down(INK_HIGH.mix(RAISED, hot), INK), shown);
+        c.outline(button, 14, 1.0, CREAM, alpha(0, 30, k.button * (0.5 + 0.5 * hot)));
+        c.display(tr("Continue", "Continuar"), button, 18, LIQUID_MID.mix(CREAM, k.button), DT_CENTER);
+        let hint = [x + 34, button[1], button[0] - 16, button[3]];
+        c.text(tr("or press Enter", "ou aperte Enter"), hint, 12, 400, LIQUID_MID.mix(CREAM.mix(LIQUID_TOP, 0.25), k.button), DT_LEFT);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::Surface;
+    use crate::options::Language;
 
-    /// From the least size to a 4K screen's, everything of the home page is in the window and
-    /// nothing of its left side runs into its card.
+    /// From the least size to a 4K screen's, everything of the home page is under the bar and in
+    /// the window, the name's column runs into nothing of the state's, and PLAY, its options and
+    /// its line stand in the whiskey.
     #[test]
     fn the_home_page_fits_from_the_least_size_up() {
-        let inside = |r: [i32; 4], w: i32, h: i32| r[0] >= RAIL_W && r[1] >= BAR_H && r[2] <= w && r[3] <= h && r[0] < r[2] && r[1] < r[3];
+        let inside = |r: [i32; 4], w: i32, h: i32| r[0] >= 0 && r[1] >= BAR_H && r[2] <= w && r[3] <= h && r[0] < r[2] && r[1] < r[3];
         let apart = |a: [i32; 4], b: [i32; 4]| a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1];
-        for (w, h) in [LEAST_SIZE, FIRST_SIZE, (1920, 1080), (3840, 2160)] {
+        for (w, h) in [LEAST_SIZE, FIRST_SIZE, (1280, 1024), (1920, 1080), (3840, 2160)] {
             let g = home(w, h);
-            for r in [g.wordmark, g.tagline, g.play, g.chips, g.note, g.card] {
+            let state = [g.state[0], g.state[1], g.state[2], g.rows[4][3]];
+            for r in [g.wordmark, g.tagline, g.played, state, g.play, g.note].into_iter().chain(g.quick) {
                 assert!(inside(r, w, h), "{r:?} in {w}x{h}");
             }
-            for r in [g.wordmark, g.tagline, g.play, g.chips, g.note] {
-                assert!(apart(r, g.card), "{r:?} clear of the card at {w}x{h}");
+            for r in [g.wordmark, g.tagline, g.played] {
+                assert!(apart(r, state), "{r:?} clear of the state at {w}x{h}");
+                assert!(r[3] <= g.liquid, "{r:?} above the whiskey at {w}x{h}");
             }
-            assert!(g.rows.iter().all(|r| r[1] >= g.card[1] && r[3] <= g.card[3]), "the card's lines in the card at {w}x{h}");
-            assert!(g.play[2] - g.play[0] >= 200, "PLAY is wide enough at {w}x{h}");
-            let (p, view) = panel(w, h);
-            assert!(inside(p, w, h) && view[3] - view[1] >= 4 * ROW_H, "the panel shows a few rows at {w}x{h}");
+            assert!(state[3] <= g.liquid, "the state above the whiskey at {w}x{h}");
+            for r in [g.play, g.note].into_iter().chain(g.quick) {
+                assert!(r[1] > g.liquid, "{r:?} in the whiskey at {w}x{h}");
+            }
+            assert!(g.play[2] - g.play[0] >= 240, "PLAY is wide enough at {w}x{h}");
+            assert!(g.quick.iter().all(|q| q[2] - q[0] >= 135), "the quick options have room at {w}x{h}");
+            assert!(g.quick.iter().all(|q| q[2] - q[0] >= 120 && q[0] >= g.play[2]), "the quick options have room at {w}x{h}");
+            let col = column(w, h);
+            assert!(inside(col.view, w, h) && col.view[3] - col.view[1] >= 5 * ROW_H, "the rows show a few at {w}x{h}");
+            assert!(col.view[2] - col.view[0] >= 560 && col.index[2] < col.view[0], "the rows beside the index at {w}x{h}");
+            assert!(index_place(&col, 5)[3] <= h - 24, "the index holds six sections at {w}x{h}");
         }
     }
 
+    /// In both languages, with counts on two tabs and a newer version offered, every page's tab
+    /// is on the bar of the narrowest window, clear of the offer (said shorter if it must be) and
+    /// of the window's buttons.
     #[test]
-    fn the_rail_holds_every_page_above_the_version() {
-        let last = rail_item(PAGES.len() - 1);
-        assert!(last[3] <= LEAST_SIZE.1 - 90, "{last:?}");
-        assert_eq!(PAGES.len(), 8);
+    fn the_bar_holds_every_page_in_both_languages() {
+        let mut surface = Surface::new(1, 1).unwrap();
+        let c = surface.canvas(1.0);
+        for language in [Language::English, Language::Portuguese] {
+            crate::lang::set(language);
+            let tabs = tabs(&c, &[0, 0, 0, 0, 3, 0, 12, 0]);
+            assert_eq!(tabs.len(), PAGES.len());
+            let last = tabs.last().unwrap().1;
+            let (_, _, offer) = version_line(&c, LEAST_SIZE.0, last[2], Some("v10.10.10"));
+            assert!(last[2] + 12 <= offer[0], "{language:?}: {last:?} clear of {offer:?}");
+            assert!(offer[2] <= LEAST_SIZE.0 - 3 * BUTTON_W, "{language:?}");
+            assert!(tabs.windows(2).all(|t| t[0].1[2] < t[1].1[0]), "{language:?}: the tabs one after the other");
+        }
+        crate::lang::set(Language::English);
         for (i, page) in PAGES.iter().enumerate() {
             assert_eq!(page.index(), i);
         }
@@ -1627,5 +1962,15 @@ mod tests {
             assert!(values.len() > 2);
         }
         assert!(title_values(Id::Preset).is_none());
+    }
+
+    /// The eased movements start still and arrive, and nothing is left moving once they have.
+    #[test]
+    fn a_movement_eases_out_and_ends() {
+        let k = |t: f32| 1.0 - (1.0 - t).powi(4);
+        assert_eq!((k(0.0), k(1.0)), (0.0, 1.0));
+        assert!(k(0.5) > 0.9, "most of the way at half the time");
+        assert_eq!((lerp(10, 20, 0.0), lerp(10, 20, 1.0), lerp(10, 20, 0.5)), (10, 20, 15));
+        assert_eq!((alpha(0, 200, 0.5), alpha(0, 200, 2.0)), (100, 200));
     }
 }

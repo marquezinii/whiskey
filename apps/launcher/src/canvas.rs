@@ -81,11 +81,14 @@ pub const DT_NOPREFIX: u32 = 0x800;
 pub const DT_PATH_ELLIPSIS: u32 = 0x4000;
 pub const DT_END_ELLIPSIS: u32 = 0x8000;
 
-/// The fonts text is drawn with: the interface's, and Windows' symbols (Segoe MDL2 Assets, in
-/// Windows 10 and 11) for the icons.
+/// The fonts text is drawn with, all of them Windows' own so nothing is carried: the interface's
+/// (Segoe UI), the display face for titles, values and PLAY (Bahnschrift, semi-condensed and
+/// semi-bold, cut like the letters stencilled on a cask), and Windows' symbols (Segoe MDL2
+/// Assets) for the icons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Face {
     Text,
+    Display,
     Icons,
 }
 
@@ -109,10 +112,27 @@ fn variable_face() -> bool {
     })
 }
 
+/// Whether Windows has Bahnschrift (Windows 10 has had it since 1709).
+fn display_face() -> bool {
+    static THERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *THERE.get_or_init(|| {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        std::path::Path::new(&root).join("Fonts").join("bahnschrift.ttf").is_file()
+    })
+}
+
 fn font(face: Face, px: i32, weight: i32) -> HFONT {
+    // Bahnschrift's cut is chosen by its name, so its weight is the face's own; without it the
+    // interface's face stands in, bold.
+    let (face, weight) = match face {
+        Face::Display if display_face() => (Face::Display, 400),
+        Face::Display => (Face::Text, 700),
+        other => (other, weight),
+    };
     FONTS.with(|fonts| {
         *fonts.borrow_mut().entry((face, px, weight)).or_insert_with(|| {
             let name = wide(match face {
+                Face::Display => "Bahnschrift SemiBold SemiConden",
                 // Windows 11's own face, cut for text and for display sizes, where it is there.
                 Face::Text if variable_face() && px >= 26 => "Segoe UI Variable Display",
                 Face::Text if variable_face() => "Segoe UI Variable Text",
@@ -478,6 +498,27 @@ impl Canvas<'_> {
         (mask.w as i32 * height + mask.h as i32 - 1) / mask.h as i32
     }
 
+    /// Lays `from`, a picture as large as this one, over the rectangle `at` at `alpha` of 255: how
+    /// a page comes in, the background showing through it less and less.
+    pub fn veil(&mut self, from: &[u32], at: [i32; 4], alpha: u8) {
+        self.touch();
+        if from.len() != self.px.len() || alpha == 0 {
+            return;
+        }
+        let r = self.rect(at);
+        let (x0, x1) = (r[0].max(self.clip[0]), r[2].min(self.clip[2]));
+        let alpha = u32::from(alpha);
+        let keep = 255 - alpha;
+        for y in r[1].max(self.clip[1])..r[3].min(self.clip[3]) {
+            let row = (y * self.w) as usize;
+            for x in x0..x1 {
+                let (p, q) = (self.px[row + x as usize], from[row + x as usize]);
+                let channel = |shift: u32| ((q >> shift & 0xFF) * alpha + (p >> shift & 0xFF) * keep + 127) / 255 << shift;
+                self.px[row + x as usize] = channel(16) | channel(8) | channel(0);
+            }
+        }
+    }
+
     /// Copies `from`, a picture as large as this one, over it.
     pub fn copy(&mut self, from: &[u32]) {
         self.touch();
@@ -561,6 +602,11 @@ impl Canvas<'_> {
         self.write(Face::Text, what, at, size, weight, colour, format);
     }
 
+    /// A line in the display face: a title, a value read at a glance, PLAY.
+    pub fn display(&mut self, what: &str, at: [i32; 4], size: i32, colour: Rgb, format: u32) {
+        self.write(Face::Display, what, at, size, 400, colour, format);
+    }
+
     /// One of Windows' symbols, in the middle of `at`.
     pub fn icon(&mut self, symbol: char, at: [i32; 4], size: i32, colour: Rgb) {
         let mut buffer = [0u8; 4];
@@ -569,11 +615,20 @@ impl Canvas<'_> {
 
     /// The width in units of `what` on one line.
     pub fn text_width(&self, what: &str, size: i32, weight: i32) -> i32 {
+        self.width_in(Face::Text, what, size, weight)
+    }
+
+    /// The width in units of `what` on one line in the display face.
+    pub fn display_width(&self, what: &str, size: i32) -> i32 {
+        self.width_in(Face::Display, what, size, 400)
+    }
+
+    fn width_in(&self, face: Face, what: &str, size: i32, weight: i32) -> i32 {
         let text: Vec<u16> = what.encode_utf16().collect();
         let mut extent = SIZE { cx: 0, cy: 0 };
         // SAFETY: our context; the string's length is given.
         unsafe {
-            let old = SelectObject(self.dc, font(Face::Text, self.px(size), weight));
+            let old = SelectObject(self.dc, font(face, self.px(size), weight));
             GetTextExtentPoint32W(self.dc, text.as_ptr(), text.len() as i32, &mut extent);
             SelectObject(self.dc, old);
         }
@@ -654,6 +709,20 @@ mod tests {
         c.clip([0, 0, 20, 40]);
         c.fill([0, 0, 40, 40], 0, Rgb(9, 9, 9), 255);
         assert_eq!((at(&mut c, 10, 10), at(&mut c, 30, 30)), (9, 255));
+    }
+
+    #[test]
+    fn a_veil_lays_the_background_over_its_part_only() {
+        let mut surface = Surface::new(4, 1).unwrap();
+        let mut c = surface.canvas(1.0);
+        c.fill([0, 0, 4, 1], 0, Rgb(0, 0, 0), 255);
+        let white = vec![0x00FF_FFFF; 4];
+        c.veil(&white, [2, 0, 4, 1], 255);
+        assert_eq!(c.pixels(), [0, 0, 0x00FF_FFFF, 0x00FF_FFFF]);
+        c.veil(&white, [0, 0, 1, 1], 128);
+        assert_eq!(c.pixels()[0] & 0xFF, 128, "half of the background over the page");
+        c.veil(&white[..2], [0, 0, 4, 1], 255);
+        assert_eq!(c.pixels()[1], 0, "a background of another size is not laid");
     }
 
     #[test]

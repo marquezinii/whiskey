@@ -70,7 +70,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SW_SHOW, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetProcessDPIAware, SetTimer,
     SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_DEVICECHANGE, WM_DROPFILES, WM_ERASEBKGND,
     WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR,
-    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
+    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
 };
 
 /// The app's name, on its window and its messages.
@@ -95,10 +95,12 @@ const GAME_ENDED: u32 = WM_APP + 2;
 const SAVES_FOUND: u32 = WM_APP + 3;
 /// A version was put in place: the launcher starts again as it.
 const RESTART: u32 = WM_APP + 4;
-/// The timer that moves the animation over the page ([`intro`]), about 60 times a second, and the
-/// one that lights what the pointer came over.
+/// The timer that moves the animation over the page ([`intro`]), about 60 times a second, the
+/// one that lights what the pointer came over, and the one that carries what a click set moving
+/// ([`ui::moving`]). Each stops itself once what it moves is still.
 const INTRO_TIMER: usize = 1;
 const HOVER_TIMER: usize = 2;
+const MOTION_TIMER: usize = 3;
 const FRAME_MS: u32 = 15;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,6 +152,15 @@ pub struct App {
     pub page: Page,
     pub hover: Option<Hit>,
     pub hover_since: Instant,
+    /// The page left for the one shown, and when, while the new one comes in.
+    pub page_from: Option<(Page, Instant)>,
+    /// The row whose value a click just changed, which way, and when.
+    pub changed: Option<(Id, Part, Instant)>,
+    /// Where the rows were scrolled when a section was chosen in the index, and when: they glide
+    /// from there to it.
+    pub glide: Option<(i32, Instant)>,
+    /// Whether Windows' animations are on: off, nothing moves.
+    pub motion: bool,
     /// The window's client area, at 96 dots an inch.
     pub size: (i32, i32),
     pub maximized: bool,
@@ -232,6 +243,10 @@ impl App {
             page: Page::Home,
             hover: None,
             hover_since: Instant::now(),
+            page_from: None,
+            changed: None,
+            glide: None,
+            motion: ui::motion_on(),
             size: ui::FIRST_SIZE,
             maximized: false,
             scroll: [0; ui::PAGES.len()],
@@ -1399,6 +1414,9 @@ fn click(hwnd: HWND, hit: Hit) {
     match hit {
         Hit::Play => play(hwnd),
         Hit::Nav(page) => app(|a| {
+            if a.page != page {
+                a.page_from = Some((a.page, Instant::now()));
+            }
             a.page = page;
             a.note.clear();
             if page == Page::Controller {
@@ -1428,7 +1446,20 @@ fn click(hwnd: HWND, hit: Hit) {
                 install_version(hwnd, release);
             }
         }
-        Hit::Row(id, part) => act(hwnd, id, part),
+        Hit::Row(id, part) => {
+            app(|a| a.changed = Some((id, part, Instant::now())));
+            act(hwnd, id, part);
+        }
+        Hit::Section(i) => {
+            let to = with_canvas(|c| app(|a| ui::section_scroll(c, a, i)));
+            let room = with_canvas(|c| app(|a| ui::scroll_room(c, a)));
+            app(|a| {
+                let at = &mut a.scroll[a.page.index()];
+                let from = (*at).clamp(0, room);
+                a.glide = Some((from, Instant::now()));
+                *at = to;
+            });
+        }
         Hit::CloseIntro => close_intro(hwnd),
     }
 }
@@ -1698,15 +1729,19 @@ fn paint_into(w: i32, h: i32, a: &App, shown: impl FnOnce(&Surface)) {
             let mut c = surface.canvas(scale);
             BACKDROP.with(|cell| {
                 let mut backdrop = cell.borrow_mut();
-                let key = (a.background_number, w, h);
+                // The home page's background holds its whiskey; the others' do not.
+                let home = a.page == Page::Home;
+                let key = (a.background_number, w, h, home);
                 if backdrop.as_ref().is_none_or(|b| b.key != key) {
-                    ui::draw_backdrop(&mut c, a.size, a.background.as_deref());
+                    ui::draw_backdrop(&mut c, a.size, a.background.as_deref(), home);
                     *backdrop = Some(ui::Backdrop { key, pixels: c.pixels().to_vec() });
                 } else if let Some(b) = backdrop.as_ref() {
                     c.copy(&b.pixels);
                 }
+                if let Some(b) = backdrop.as_ref() {
+                    ui::paint(&mut c, a, &b.pixels);
+                }
             });
-            ui::paint(&mut c, a);
         }
         shown(surface);
     });
@@ -1810,7 +1845,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     } as isize;
                 }
                 // The bar drags the window (and a double click maximizes it), but for its buttons.
-                if app(|a| ui::on_caption(a, unscaled(at.x), unscaled(at.y))) {
+                if with_canvas(|c| app(|a| ui::on_caption(c, a, unscaled(at.x), unscaled(at.y)))) {
                     return HTCAPTION as isize;
                 }
                 return HTCLIENT as isize;
@@ -1892,6 +1927,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 }
                 return 0;
             }
+            WM_TIMER if wparam == MOTION_TIMER => {
+                if !app(|a| ui::moving(a)) {
+                    KillTimer(hwnd, MOTION_TIMER);
+                }
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                return 0;
+            }
+            // A setting of Windows' changed: its animations may have been turned on or off.
+            WM_SETTINGCHANGE => {
+                app(|a| a.motion = ui::motion_on());
+            }
             WM_TIMER if wparam == HOVER_TIMER => {
                 if app(|a| a.hover.is_none() || a.hover_since.elapsed() >= ui::HOVER) {
                     KillTimer(hwnd, HOVER_TIMER);
@@ -1962,6 +2008,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     if a.intro.is_none() {
                         let at = &mut a.scroll[a.page.index()];
                         *at = (*at - notches * 58 / 120).clamp(0, room);
+                        a.glide = None;
                         a.hover = None;
                     }
                 });
@@ -2004,6 +2051,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 let (x, y) = (unscaled(x), unscaled(y));
                 if let Some(hit) = with_canvas(|c| app(|a| ui::hit_at(c, a, x, y))) {
                     click(hwnd, hit);
+                    // What the click set moving is carried, frame by frame, until it is still.
+                    if app(|a| ui::moving(a)) {
+                        SetTimer(hwnd, MOTION_TIMER, FRAME_MS, None);
+                    }
                     if WINDOW.load(Ordering::Relaxed) != 0 {
                         with_canvas(|c| app(|a| a.hover = ui::hit_at(c, a, x, y)));
                         InvalidateRect(hwnd, std::ptr::null(), 0);
