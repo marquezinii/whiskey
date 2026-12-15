@@ -361,6 +361,10 @@ struct Lower<'a> {
     /// With `exchange`: VGPR values every lane holds alike ([`lane_uniform`]); a first-lane
     /// read of one needs nothing from the other host wave.
     uniform: HashSet<Value>,
+    /// Per IR block whether every lane runs it ([`all_lane_blocks`]); None with an indirect
+    /// exit. A descriptor joined where a predecessor is not such a block can differ between
+    /// lanes ([`Self::joined_alike`]).
+    whole_blocks: Option<Vec<bool>>,
     /// With `exchange` and `by_hash::ALIKE`: what every lane of the console wave holds
     /// alike and where the wave stands together ([`super::alike`]), instead of `uniform`.
     alike: Option<super::alike::Alike>,
@@ -961,6 +965,19 @@ pub(super) fn branches_around_of(
 /// waves meeting there), which the other forms of the program may give it.
 pub(super) fn needs_every_lane(what: &str) -> bool {
     what.ends_with("where not every lane runs") || what == MASK_ELSEWHERE
+}
+
+thread_local! {
+    /// [`with_split_joins`].
+    static SPLIT_JOINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with a descriptor joined where lanes that took a per-lane branch meet again made
+/// each lane's own, a non-uniform handle ([`Lower::split_join`]), not asked of the retry that
+/// takes the branch wave-wide: the form after that retry failed. The setting before is back
+/// when `f` returns or unwinds.
+pub(super) fn with_split_joins<T>(f: impl FnOnce() -> T) -> T {
+    crate::with_flag(&SPLIT_JOINS, true, f)
 }
 
 /// The blocks where the last lowering on this thread wanted every lane and did not have it
@@ -1991,6 +2008,13 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
+    /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
+    pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
@@ -2217,6 +2241,10 @@ pub fn host_uses_wave32() -> bool {
     // (lane pairs: lowered for waves of 64, which the pairing then makes of the host's)
     if LANE_PAIRS.get() {
         return false;
+    }
+    #[cfg(test)]
+    if let Some(wave32) = TEST_HOST_WAVE32.get() {
+        return wave32;
     }
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
 }
@@ -2808,6 +2836,7 @@ impl<'a> Lower<'a> {
                 Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all),
                 _ => HashSet::new(),
             },
+            whole_blocks: all_lane_blocks(x.st),
             alike: if exchange.as_ref().is_some_and(|e| !e.1) && !LOCAL_WAVES.get() { alike } else { None },
             batch_slots: if LOCAL_WAVES.get() { None } else { batch_slots },
             lane_batch: HashMap::new(),
@@ -8848,14 +8877,16 @@ impl<'a> Lower<'a> {
             }
             Source::Phi { block, args } => {
                 let _ = site;
+                let per_lane = self.split_join(src)?;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
                 let phi = self.listed(src, phi, sampler, props);
-                Ok(self.s.heap_handle(self.cur, phi, sampler, false, props))
+                Ok(self.s.heap_handle(self.cur, phi, sampler, per_lane, props))
             }
             Source::Select { scc, args } => {
+                let per_lane = self.split_join(src)?;
                 let index = self.select_index(*scc, args, sampler)?;
                 let index = self.listed(src, index, sampler, props);
-                Ok(self.s.heap_handle(self.cur, index, sampler, false, props))
+                Ok(self.s.heap_handle(self.cur, index, sampler, per_lane, props))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
@@ -8865,6 +8896,73 @@ impl<'a> Lower<'a> {
                 let index = self.listed(src, index, sampler, props);
                 Ok(self.s.heap_handle(self.cur, index, sampler, true, props))
             }
+        }
+    }
+
+    /// For a handle made from the scalar descriptor `src`: whether it can differ between lanes
+    /// ([`Self::joined_alike`]). Where it can, the console still holds one descriptor for the
+    /// wave: the per-lane branches whose lanes meet again at its joins run their regions for
+    /// the whole wave there. In a compute program [`super::widen`] can make them so: the
+    /// lowering names the joins' predecessors in such regions and stops with [`LANE_MASK`],
+    /// the retry takes those branches wave-wide, and the joins are then alike. That is done
+    /// only in a thread group of one console wave, where that wave is one host wave and the
+    /// program is lowered in its plain form. Elsewhere (another stage; a group of several
+    /// console waves; a wave64 program on a host of 32-lane waves, whose retries are the forms
+    /// of [`super::emit_forms`] for such programs; lane pairs or each host wave on its own; a
+    /// program with an indirect exit, whose per-lane regions are not known), or where the
+    /// retry failed ([`with_split_joins`]), each lane keeps its own descriptor and the handle
+    /// is non-uniform (`NonUniformResourceIndex`).
+    fn split_join(&self, src: &Source) -> Result<bool, Why> {
+        if self.joined_alike(src) {
+            return Ok(false);
+        }
+        // (a group of one console wave: in a group of several the waves would decide the
+        // branch each on its own, and a group barrier in its region would wait for waves that
+        // never enter it, as [`super::widen`] says)
+        let wave = if self.x.native.wave64 { 64 } else { 32 };
+        let widenable = matches!(self.x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() <= wave)
+            && !(self.x.native.wave64 && host_uses_wave32())
+            && !LANE_PAIRS.get()
+            && !LOCAL_WAVES.get()
+            && self.whole_blocks.is_some();
+        if !widenable || SPLIT_JOINS.get() {
+            return Ok(true);
+        }
+        fn split_preds(p: &Program, whole: Option<&[bool]>, src: &Source, out: &mut Vec<usize>) {
+            match src {
+                Source::Phi { block, args } => {
+                    for &q in &p.blocks[*block].preds {
+                        if !whole.is_some_and(|w| w.get(q).copied().unwrap_or(false)) {
+                            out.push(q);
+                        }
+                    }
+                    args.iter().for_each(|a| split_preds(p, whole, a, out));
+                }
+                Source::Select { args, .. } => args.iter().for_each(|a| split_preds(p, whole, a, out)),
+                _ => {}
+            }
+        }
+        let mut preds = Vec::new();
+        split_preds(self.x.p, self.whole_blocks.as_deref(), src, &mut preds);
+        preds.into_iter().for_each(need);
+        Err(LANE_MASK)
+    }
+
+    /// Whether every lane that reaches a use of the scalar descriptor `src` holds the same
+    /// one. The console keeps it in SGPRs, one for the wave, but a branch on a lane mask
+    /// (`s_cbranch_execz`, `vccz`) is the lane's own branch here ([`crate::structure`]), so a
+    /// descriptor joined where such a branch's lanes meet again is the one each lane's own
+    /// path brought: that join counts only where every predecessor is a block all lanes run
+    /// (as for [`lane_uniform`]). The choice of a select is SCC, the same in every lane.
+    fn joined_alike(&self, src: &Source) -> bool {
+        match src {
+            Source::Phi { block, args } => {
+                let whole = |q: &usize| self.whole_blocks.as_ref().is_some_and(|w| w.get(*q).copied().unwrap_or(false));
+                self.x.p.blocks[*block].preds.iter().all(whole) && args.iter().all(|a| self.joined_alike(a))
+            }
+            Source::Select { args, .. } => args.iter().all(|a| self.joined_alike(a)),
+            Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => false,
+            Source::Loaded { .. } | Source::Built { .. } | Source::Constant(_) => true,
         }
     }
 
@@ -9028,8 +9126,14 @@ impl<'a> Lower<'a> {
                 // each lane's own entry (see `resource::Waterfall`).
                 (entry, self.x.res.waterfall.loads.contains(load))
             }
-            Source::Phi { block, args } => (self.descriptor_phi(*block, args, false, 8)?, false),
-            Source::Select { scc, args } => (self.select_index(*scc, args, false)?, false),
+            Source::Phi { block, args } => {
+                let per_lane = self.split_join(src)?;
+                (self.descriptor_phi(*block, args, false, 8)?, per_lane)
+            }
+            Source::Select { scc, args } => {
+                let per_lane = self.split_join(src)?;
+                (self.select_index(*scc, args, false)?, per_lane)
+            }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 (self.lane_heap_index(src, false)?, true)
             }
@@ -15079,6 +15183,270 @@ mod translation_tests {
         })
         .expect("lower")
         .dxil
+    }
+
+    /// SOP1 `s_mov_b32 s<sdst>, src0`.
+    pub(crate) const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+
+    /// SMEM `s_load_dwordx4 s[dst:dst+3], s[base:base+1], 0`.
+    pub(crate) const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+        [0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1), 125 << 25]
+    }
+
+    /// MUBUF `buffer_store_dword v<vdata>, off, s[srsrc:srsrc+3], 0 offset:byte_off`.
+    pub(crate) const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+        [
+            0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+
+    /// A console compute program of `threads` threads (a wave64 one with `wave64`): 4 dwords
+    /// of root constants in `s0..s3` (copied to `v1..v4`), the descriptor of a raw buffer from
+    /// a table (user data `s4`) in `s[8:11]`; runs `body`, then stores `v0` (the thread's id
+    /// unless `body` writes it) to byte 0 of the view `s[8:11]` holds then.
+    pub(crate) fn cs(body: &[u32], threads: u32, wave64: bool) -> NativeProgram {
+        use crate::native::{ComputeIo, ResourceType, RootParam, RootType, UsedResource};
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        for i in 0..4u8 {
+            words.push(vop1(0x001, i + 1, u16::from(i)));
+        }
+        words.extend_from_slice(body);
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 8,
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            // 5 user SGPRs: s0..s4
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [threads, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    /// `native` translated as `emit` does, its retries included; validated where `dxil.dll`
+    /// is found.
+    pub(crate) fn emitted(native: &NativeProgram) -> crate::emit::HostShader {
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, native).expect("io::raise");
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        let shader = crate::emit::emit(&c, native, &p, &st, &io, &res).expect("emit");
+        validated(&shader.dxil);
+        shader
+    }
+
+    mod descriptor_joins {
+        //! A scalar descriptor loaded again in a region lanes skip on their own and used after
+        //! the join (`Lower::split_join`). The cases follow smoothlarp's (0d2f75b, 214411c).
+
+        use super::*;
+        use crate::emit::shader::HEAP_HANDLES;
+
+        const VCC_LO: u32 = 106;
+        const EXEC_LO: u32 = 126;
+        /// SOPP `s_barrier`.
+        const S_BARRIER: u32 = 0xBF8A_0000;
+
+        /// VOPC `v_cmp_eq_u32 vcc, k, v0` (`k` an inline constant 0..=64; v0: the thread's id).
+        const fn v_cmp_eq_v0(k: u32) -> u32 {
+            0x7C00_0000 | 0xC2 << 17 | (128 + k)
+        }
+        /// SOP1 `s_and_saveexec_b32 s<sdst>, vcc_lo`.
+        const fn s_and_saveexec_vcc(sdst: u32) -> u32 {
+            0xBE80_0000 | sdst << 16 | 0x3C << 8 | VCC_LO
+        }
+        /// SOP2 `s_or_b32 exec_lo, exec_lo, s<s>`.
+        const fn s_or_exec(s: u32) -> u32 {
+            0x8000_0000 | 0x10 << 23 | EXEC_LO << 16 | s << 8 | EXEC_LO
+        }
+        /// SOP1 `s_and_saveexec_b64 s[sdst:sdst+1], vcc`.
+        const fn s_and_saveexec_vcc64(sdst: u32) -> u32 {
+            0xBE80_0000 | sdst << 16 | 0x24 << 8 | VCC_LO
+        }
+        /// SOP2 `s_or_b64 exec, exec, s[s:s+1]`.
+        const fn s_or_exec64(s: u32) -> u32 {
+            0x8000_0000 | 0x11 << 23 | EXEC_LO << 16 | s << 8 | EXEC_LO
+        }
+        /// SOPP `s_cbranch_execz` `skip` dwords past the next instruction.
+        const fn s_cbranch_execz(skip: u32) -> u32 {
+            0xBF80_0000 | 8 << 16 | skip
+        }
+
+        /// The heap handles (`(sampler, nonuniform)`) that translating `body` in a group of
+        /// `threads` (a wave64 program with `wave64`) as `emit` does makes, and how many
+        /// branches it took wave-wide. `host_wave32`: on a host whose widest wave is 32 lanes.
+        fn translated(body: &[u32], threads: u32, wave64: bool, host_wave32: bool) -> (Vec<(bool, bool)>, usize) {
+            HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+            crate::emit::WIDENED.set(0);
+            crate::with_flag(&super::super::TEST_HOST_WAVE32, Some(host_wave32), || emitted(&cs(body, threads, wave64)));
+            let handles = HEAP_HANDLES.with(|h| h.take());
+            assert!(!handles.is_empty(), "no heap handle made");
+            (handles, crate::emit::WIDENED.get())
+        }
+
+        /// [`translated`] for a wave32 program in a group of 32 threads.
+        fn handles_of(body: &[u32]) -> (Vec<(bool, bool)>, usize) {
+            translated(body, 32, false, false)
+        }
+
+        fn all_uniform(handles: &[(bool, bool)]) -> bool {
+            handles.iter().all(|&(_, nonuniform)| !nonuniform)
+        }
+
+        fn all_non_uniform(handles: &[(bool, bool)]) -> bool {
+            handles.iter().all(|&(_, nonuniform)| nonuniform)
+        }
+
+        /// The descriptor loaded again in a region that lanes skip on their own
+        /// (`s_and_saveexec` of a per-lane compare, `s_cbranch_execz`), used after the join: a
+        /// phi of the skip's edge and the region's.
+        fn per_lane_skip() -> Vec<u32> {
+            let mut body = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc(20), s_cbranch_execz(2)];
+            body.extend_from_slice(&s_load_dwordx4(8, 4));
+            body.push(s_or_exec(20));
+            body
+        }
+
+        /// [`per_lane_skip`] in wave64 form.
+        fn per_lane_skip64() -> Vec<u32> {
+            let mut body = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc64(20), s_cbranch_execz(2)];
+            body.extend_from_slice(&s_load_dwordx4(8, 4));
+            body.push(s_or_exec64(20));
+            body
+        }
+
+        #[test]
+        fn a_descriptor_joined_after_a_per_lane_skip_takes_the_skip_wave_wide() {
+            // On the console the region's scalar load runs once for the wave: the lowering
+            // asks for the skip to be the wave's, the retry takes that branch wave-wide, and
+            // the joined descriptor is the wave's one, a uniform handle.
+            let (handles, widened) = handles_of(&per_lane_skip());
+            assert_eq!(widened, 1, "{handles:?}");
+            assert!(all_uniform(&handles), "{handles:?}");
+        }
+
+        #[test]
+        fn a_descriptor_joined_after_nested_per_lane_skips_takes_both_wave_wide() {
+            let mut body = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc(20), s_cbranch_execz(8)];
+            body.extend_from_slice(&s_load_dwordx4(8, 4));
+            body.extend([v_cmp_eq_v0(1), s_and_saveexec_vcc(21), s_cbranch_execz(2)]);
+            body.extend_from_slice(&s_load_dwordx4(8, 4));
+            body.extend([s_or_exec(21), s_or_exec(20)]);
+            let (handles, widened) = handles_of(&body);
+            assert_eq!(widened, 2, "{handles:?}");
+            assert!(all_uniform(&handles), "{handles:?}");
+        }
+
+        #[test]
+        fn a_one_wave_group_takes_the_skip_wave_wide_on_a_host_of_its_wave_size() {
+            let (handles, widened) = translated(&per_lane_skip(), 32, false, true);
+            assert_eq!(widened, 1, "wave32 on a wave32 host: {handles:?}");
+            assert!(all_uniform(&handles), "{handles:?}");
+            let (handles, widened) = translated(&per_lane_skip64(), 64, true, false);
+            assert_eq!(widened, 1, "wave64 on a wave64 host: {handles:?}");
+            assert!(all_uniform(&handles), "{handles:?}");
+        }
+
+        #[test]
+        fn a_join_in_a_group_of_several_waves_falls_back_to_non_uniform() {
+            // Each wave would take the skip on its own: not taken wave-wide. Each lane keeps
+            // its own descriptor, and the program is still translated.
+            for (body, threads, wave64, host_wave32) in [
+                (per_lane_skip(), 128, false, true),
+                (per_lane_skip(), 128, false, false),
+                (per_lane_skip64(), 128, true, false),
+            ] {
+                let (handles, widened) = translated(&body, threads, wave64, host_wave32);
+                let case = format!("{threads} threads, wave64 {wave64}, wave32 host {host_wave32}");
+                assert_eq!(widened, 0, "{case}: {handles:?}");
+                assert!(all_non_uniform(&handles), "{case}: {handles:?}");
+            }
+        }
+
+        #[test]
+        fn a_join_after_a_skip_holding_a_group_barrier_in_several_waves_falls_back_to_non_uniform() {
+            // Taking the skip wave-wide would leave the barrier to the waves with a lane in the
+            // region, and the group would wait for the others.
+            let mut body = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc(20), s_cbranch_execz(3)];
+            body.extend_from_slice(&s_load_dwordx4(8, 4));
+            body.extend([S_BARRIER, s_or_exec(20)]);
+            for host_wave32 in [true, false] {
+                let (handles, widened) = translated(&body, 128, false, host_wave32);
+                assert_eq!(widened, 0, "wave32 host {host_wave32}: {handles:?}");
+                assert!(all_non_uniform(&handles), "wave32 host {host_wave32}: {handles:?}");
+            }
+        }
+
+        #[test]
+        fn a_wave64_join_split_across_wave32_halves_falls_back_to_non_uniform() {
+            // Each console wave is two host waves, and such programs go through forms of their
+            // own: the skip is not taken wave-wide.
+            for threads in [64, 128] {
+                let (handles, widened) = translated(&per_lane_skip64(), threads, true, true);
+                assert_eq!(widened, 0, "{threads} threads: {handles:?}");
+                assert!(all_non_uniform(&handles), "{threads} threads: {handles:?}");
+            }
+        }
+
+        #[test]
+        fn a_join_after_a_skip_left_per_lane_falls_back_to_non_uniform() {
+            let (handles, widened) = super::super::with_split_joins(|| handles_of(&per_lane_skip()));
+            assert_eq!(widened, 0, "{handles:?}");
+            assert!(all_non_uniform(&handles), "{handles:?}");
+        }
+
+        #[test]
+        fn a_descriptor_joined_after_a_scalar_branch_stays_uniform() {
+            // A branch on SCC of a scalar compare: the whole wave goes one way.
+            let mut body = vec![
+                // s_cmp_eq_u32 s0, 0
+                0xBF00_0000 | 0x06 << 16 | 128 << 8,
+                // s_cbranch_scc0 over the load
+                0xBF80_0000 | 4 << 16 | 2,
+            ];
+            body.extend_from_slice(&s_load_dwordx4(8, 4));
+            let (handles, widened) = handles_of(&body);
+            assert_eq!(widened, 0, "{handles:?}");
+            assert!(all_uniform(&handles), "{handles:?}");
+        }
+
+        #[test]
+        fn a_descriptor_joined_after_an_execnz_skip_is_uniform_once_the_skip_is_the_waves() {
+            let mut body = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc(20), 0xBF80_0000 | 9 << 16 | 2];
+            body.extend_from_slice(&s_load_dwordx4(8, 4));
+            body.push(s_or_exec(20));
+            let (handles, widened) = handles_of(&body);
+            assert_eq!(widened, 1, "{handles:?}");
+            assert!(all_uniform(&handles), "{handles:?}");
+        }
+
+        #[test]
+        fn a_panic_inside_with_split_joins_puts_the_setting_back() {
+            let caught = std::panic::catch_unwind(|| super::super::with_split_joins(|| panic!("a lowering that panics")));
+            assert!(caught.is_err());
+            let (handles, widened) = handles_of(&per_lane_skip());
+            assert_eq!(widened, 1, "{handles:?}");
+            assert!(all_uniform(&handles), "{handles:?}");
+        }
     }
 
     #[test]
