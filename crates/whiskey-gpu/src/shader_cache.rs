@@ -7,7 +7,9 @@
 //! through a rebuild, and a rule by hash edited, added or removed translates
 //! again only the programs it applies to. Entries go through
 //! `whiskey-pipeline`'s content-addressed cache, which writes them
-//! atomically; an entry that does not read back is translated again.
+//! atomically and seals with a hash; an entry that does not read back is
+//! translated again, and a translation the disk does not take is used all
+//! the same.
 //!
 //! The entry is our own encoding of [`HostShader`]: a field added to it
 //! must be added to `encode` and `decode` too (entries of older builds
@@ -15,7 +17,7 @@
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use whiskey_pipeline::{Cache, Converter};
 use whiskey_shader::emit::{HostShader, StaticSampler, UserData};
@@ -141,15 +143,11 @@ fn translation(
 
 /// The cache entry's converter: the build, host wave mode, diagnostics mark,
 /// rules and container in ([`KEYED`] bytes before the container), the encoded
-/// translation out. `ran` tells a miss from a hit.
+/// translation out.
 struct Translate<F> {
     /// The converter's name: the translation or its quad mask variant.
     id: &'static str,
     translate: F,
-    ran: AtomicBool,
-    /// The encoded translation of the last run, for when the cache cannot
-    /// keep it ([`cached`]).
-    made: std::sync::Mutex<Option<Vec<u8>>>,
 }
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
@@ -161,12 +159,9 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         2
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        self.ran.store(true, Ordering::Relaxed);
         let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
         let _zone = whiskey_tracy::zone!("shader cache: encode");
-        let bytes = encode(&shader);
-        *self.made.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes.clone());
-        Ok(bytes)
+        Ok(encode(&shader))
     }
 }
 
@@ -195,61 +190,31 @@ fn cached(
     let converter = Translate {
         id,
         translate,
-        ran: AtomicBool::new(false),
-        made: std::sync::Mutex::new(None),
     };
-    for _ in 0..2 {
-        let path = match cache.get_or_convert(&converter, &input) {
-            Ok(path) => path,
-            Err(e) => return kept_from_memory(&converter, container, &e),
+    // Only a translation that fails is an error: an entry the disk does not
+    // take is given all the same, one that does not match its hash is
+    // translated again (`whiskey_pipeline::Cache`).
+    let fetched = {
+        let _zone = whiskey_tracy::zone!("shader cache: read");
+        cache.get_or_convert(&converter, &input).map_err(|e| format!("{e:#}"))?
+    };
+    if let Some(shader) = decode(&fetched.output) {
+        let (counter, what) = if fetched.hit {
+            (&HITS, "from the cache")
+        } else if fetched.kept {
+            (&MISSES, "translated and cached")
+        } else {
+            (&MISSES, "translated, not cached")
         };
-        let read = {
-            let _zone = whiskey_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok().and_then(|b| decode(&b))
-        };
-        if let Some(shader) = read {
-            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
-                (&MISSES, "translated and cached")
-            } else {
-                (&HITS, "from the cache")
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(path = %path.display(), "shader cache: {what}");
-            return Ok(shader);
-        }
-        tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
-        let _ = std::fs::remove_file(&path);
+        counter.fetch_add(1, Ordering::Relaxed);
+        tracing::trace!(id, "shader cache: {what}");
+        return Ok(shader);
     }
+    // An entry whose hash matches and whose encoding does not read: dropped.
+    tracing::debug!(id, hit = fetched.hit, "shader cache: entry unreadable, translated again");
+    cache.forget(&converter, &input);
     MISSES.fetch_add(1, Ordering::Relaxed);
     (converter.translate)(container)
-}
-
-/// A cache that failed `converter`'s entry (`error`): the translation it
-/// made, used from memory, or one made now if it made none; the error alone
-/// if the translation is what failed. A disk that is full, a cache folder
-/// that cannot be written, a rename refused: the shader was taken for one
-/// that does not translate, and its draws were dropped for the run.
-fn kept_from_memory<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync>(
-    converter: &Translate<F>,
-    container: &[u8],
-    error: &anyhow::Error,
-) -> Result<HostShader, String> {
-    let made = converter.made.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let shader = match made {
-        Some(bytes) => decode(&bytes).ok_or_else(|| format!("{error:#}"))?,
-        // The translation ran and failed: that is the error.
-        None if converter.ran.load(Ordering::Relaxed) => return Err(format!("{error:#}")),
-        None => (converter.translate)(container)?,
-    };
-    MISSES.fetch_add(1, Ordering::Relaxed);
-    static SAID: AtomicBool = AtomicBool::new(false);
-    if !SAID.swap(true, Ordering::Relaxed) {
-        tracing::warn!(
-            error = format!("{error:#}"),
-            "shader cache: a translation could not be kept on disk; it is used from memory (said once)"
-        );
-    }
-    Ok(shader)
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -464,47 +429,4 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         constant_reads,
         slot_views,
     })
-}
-
-#[cfg(test)]
-mod unwritable_tests {
-    use super::*;
-
-    fn shader() -> HostShader {
-        HostShader {
-            stage: HwStage::Cs,
-            dxil: vec![1, 2, 3, 4],
-            user_data: Vec::new(),
-            samplers: Vec::new(),
-            static_samplers: Vec::new(),
-            root_cbvs: Vec::new(),
-            root_srvs: Vec::new(),
-            root_uavs: Vec::new(),
-            root_indexed_views: Vec::new(),
-            half_views: Vec::new(),
-            half_accesses: 0,
-            lds_meetings: [0, 0],
-            constant_reads: Vec::new(),
-            slot_views: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn a_translation_the_cache_cannot_keep_is_used_from_memory() {
-        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("whiskey-cache-unwritable-{}-{nonce}", std::process::id()));
-        let cache = Cache::open(&root).unwrap();
-        // The cache's folder is now a file: no entry can be written under it.
-        std::fs::remove_dir_all(&root).unwrap();
-        std::fs::write(&root, b"not a folder").unwrap();
-        let made = cached(&cache, "test", &[0; 32], false, false, &[0; 32], b"container", |c| {
-            assert_eq!(c, b"container");
-            Ok(shader())
-        });
-        assert_eq!(made, Ok(shader()));
-        // A translation that fails is still the error.
-        let failed = cached(&cache, "test", &[1; 32], false, false, &[0; 32], b"container", |_| Err("no".into()));
-        assert!(failed.is_err());
-        std::fs::remove_file(&root).unwrap();
-    }
 }
