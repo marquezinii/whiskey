@@ -487,18 +487,29 @@ impl Context {
         unsafe { self.0.add(word).read_volatile() }
     }
 
-    fn set(self, word: usize, value: u32) {
-        // SAFETY: as above.
-        unsafe { self.0.add(word).write_volatile(value) }
-    }
-
     fn field(self, word: usize, shift: u32, bits: u32) -> u32 {
         (self.get(word) >> shift) & ((1 << bits) - 1)
     }
 
+    /// Writes a field of a word without undoing what the title writes to the rest of it in
+    /// between: the word is read, changed and stored back as one compare-exchange, retried when
+    /// the title's own store got in first. (Read then write left a window in which a bit the
+    /// title had just set, such as a buffer's "valid", was written back clear, and its input
+    /// was never taken.) The title's stores are plain ones: they change the word, which is
+    /// what the exchange checks.
     fn set_field(self, word: usize, shift: u32, bits: u32, value: u32) {
         let mask = ((1u32 << bits) - 1) << shift;
-        self.set(word, (self.get(word) & !mask) | ((value << shift) & mask));
+        // SAFETY: inside the context array, a 4-byte aligned word that lives as long as the
+        // contexts do.
+        let cell = unsafe { AtomicU32::from_ptr(self.0.add(word)) };
+        let mut old = cell.load(Ordering::Relaxed);
+        loop {
+            let new = (old & !mask) | ((value << shift) & mask);
+            match cell.compare_exchange_weak(old, new, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(current) => old = current,
+            }
+        }
     }
 
     fn channels(self) -> usize {
@@ -1179,5 +1190,57 @@ pub(crate) fn module() -> HleModule {
             hle_export!(ApuMapApuAddress),
             hle_export!(ApuMapVirtualAddress),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bit_the_title_sets_is_not_written_back_clear_by_the_decoders_field() {
+        let mut words = [0u32; 16];
+        let base = words.as_mut_ptr() as usize;
+        let done = AtomicU32::new(0);
+        // SAFETY: the context's word 0; both sides use atomic operations on it.
+        let cell = unsafe { AtomicU32::from_ptr(base as *mut u32) };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // The decoder's own field (the write block), changing until the title is done.
+                let context = Context(base as *mut u32);
+                let mut round = 0;
+                while done.load(Ordering::Acquire) == 0 {
+                    context.set_field(0, 27, 5, round & 31);
+                    round += 1;
+                }
+            });
+            // The title raises one bit at a time, the lowest twenty (the input's size).
+            for bit in 0..20 {
+                for _ in 0..2_000 {
+                    std::hint::spin_loop();
+                }
+                cell.fetch_or(1 << bit, Ordering::AcqRel);
+            }
+            done.store(1, Ordering::Release);
+        });
+        assert_eq!(cell.load(Ordering::Acquire) & 0xF_FFFF, 0xF_FFFF);
+    }
+
+    #[test]
+    fn the_audio_heap_gives_out_separate_ranges_and_takes_them_back_whole() {
+        let mut heap = Heap {
+            blocks: BTreeMap::new(),
+            by_apu: BTreeMap::new(),
+            free: BTreeMap::new(),
+            created: false,
+        };
+        let a = heap.take(0x1000, 256).unwrap();
+        let b = heap.take(0x2000, 256).unwrap();
+        assert!(a + 0x1000 <= b || b + 0x2000 <= a);
+        heap.give_back(a, a + 0x1000);
+        heap.give_back(b, b + 0x2000);
+        // Everything given back is one range again, from the base to the end.
+        assert_eq!(heap.free.len(), 1);
+        assert_eq!(heap.free.get(&APU_BASE), Some(&u32::MAX));
     }
 }
