@@ -37,6 +37,12 @@ publishes that version's section as the release's notes. The format follows
 > Whiskey, and no frame rate, video memory or audio underrun was measured**. The switches above
 > reach the game from the launcher's own start as well.
 
+### Output size
+
+- A Series S with a 4K output starts: the block the game carves its back buffers from is sized
+  for 4K too, where the game stopped at the opening. That was also the case of *Game's own* on a
+  Series S after a Series X session had saved 4K. Built and unit-tested, not played in the game.
+
 ### The launcher
 
 - A look of its own. The pages are tabs along the top; the home page holds the whiskey, with

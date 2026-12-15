@@ -39,7 +39,8 @@ Each ported file says where it came from, at its top.
   lead, hold and refill and of the Opus and convolution work on threads of their own (VODKA at
   commit 926b76c; the latter from LarpCity #3858 and #5132), the heaps of 4 MiB for ray tracing's and
   geometry's chunks (pull request 2457 by Arkenoz, and LarpCity #5692 as VODKA carries it) and
-  the DLSS feature let go before its replacement is made (pull request 1666).
+  the DLSS feature let go before its replacement is made (pull request 1666), and the back
+  buffers' block sized for a 4K output as well, so a Series S at 4K starts (commit 926b76c).
 - **[Beer-by-Foxhound](https://github.com/readmet3xt-lab/Beer-by-Foxhound)** by readmet3xt-lab
   (GPL-3.0), through VODKA: DXGI's Alt+Enter turned off on every factory, and undone.
 - **[DarlingLucia](https://github.com/Praisser/DarlingLucia)** by Praisser and its contributors

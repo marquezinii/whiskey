@@ -323,20 +323,28 @@ fn camera_turns(c: &whiskey_game::hooks::Capacities, base: usize) {
 }
 
 /// The budget of the block the title's back buffers are carved from, sized
-/// for this run's output where it is not 4K. `tex_backbuffers_create_q`
+/// for this run's output, 4K included. `tex_backbuffers_create_q`
 /// (title+0x247AD10; once, from the render thread's device init) hands a
 /// budget by console class to an allocation hook, which takes one block of
 /// that size and carves every back buffer from it; the title then breaks
 /// unless under 2 MiB of the block is left. So the budget is the use
-/// rounded up to 2 MiB, not a most, and the stock Series X one (two 4K
-/// buffers) starts at no other output.
+/// rounded up to 2 MiB, not a most: the stock Series X one (two 4K
+/// buffers) starts at no other output, and the stock Series S one (a
+/// 1080p set and the UI plane's 4K set) not at 4K, where the UI plane is
+/// off. That 4K is a Series S's when it is chosen, and also when the title
+/// kept the 4K a Series X run saved; so both budgets are sized for the
+/// output the run has, whichever console the title sees.
 ///
-/// The use here: two back buffers of the output's size and two of the UI
-/// plane's, which `whiskey_hle::settings` `ui_layout` turns on for every
-/// output but 4K, at `ui_plane_size` (the display's, 4K); each is this layer's
-/// own footprint of an RGBA8 target (`whiskey_gpu` `resource.rs`
+/// The use here: two back buffers of the output's size and, for every
+/// output but 4K, two of the UI plane's, which `whiskey_hle::settings`
+/// `ui_layout` turns on at `ui_plane_size` (the display's, 4K); each is this
+/// layer's own footprint of an RGBA8 target (`whiskey_gpu` `resource.rs`
 /// `footprint`: 64 KiB tiles of 128x128). With the plane at 4K: 1920x1080
-/// 0x5200000, 2560x1440 0x5E00000, 1664x936 0x4E00000, 1280x720 0x4800000.
+/// 0x5200000, 2560x1440 0x5E00000, 1664x936 0x4E00000, 1280x720 0x4800000;
+/// 3840x2160 without it 0x4000000.
+///
+/// The 4K case ported from VODKA (skuza-oss/vodka, commit 926b76c),
+/// GPL-3.0-or-later.
 /// Patched now where the run's size is known (the environment), else at
 /// the title's first settings apply, which names it and comes before the
 /// device is made. A size the title does not list (the wide ones) is put in
@@ -422,22 +430,40 @@ fn patch_display_modes(modes: usize, w: u32, h: u32) {
     }
 }
 
-/// The budget for a `w` x `h` output, or `None` at 4K (the stock).
-fn backbuffer_budget_for(w: u32, h: u32) -> Option<u32> {
-    let (uw, uh) = whiskey_hle::settings::ui_plane_size((w, h))?;
+/// The budget for a `w` x `h` output whose UI plane is `ui` (none at 4K,
+/// `whiskey_hle::settings::ui_plane_size`); `None` for no output.
+fn backbuffer_budget_for(w: u32, h: u32, ui: Option<(u32, u32)>) -> Option<u32> {
+    if w == 0 || h == 0 {
+        return None;
+    }
     let surface = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000;
-    u32::try_from((2 * surface(uw, uh) + 2 * surface(w, h)).next_multiple_of(0x20_0000)).ok()
+    let plane = ui.map_or(0, |(uw, uh)| 2 * surface(uw, uh));
+    u32::try_from((plane + 2 * surface(w, h)).next_multiple_of(0x20_0000)).ok()
+}
+
+/// What each budget site is written with for a `w` x `h` output whose UI
+/// plane is `ui`: its stock value and the new one, the same at every site
+/// (the title takes the one of the console class it sees). A site already
+/// at that size (Series X's at 4K) is left as it is.
+fn backbuffer_budgets(sites: &[(usize, u8, u32); 2], w: u32, h: u32, ui: Option<(u32, u32)>) -> Option<[(u32, u32); 2]> {
+    let size = backbuffer_budget_for(w, h, ui)?;
+    Some(sites.map(|(_, _, stock)| (stock, size)))
 }
 
 /// The back-buffer block's budget patched for a `w` x `h` output, once a run.
 fn patch_backbuffer_budget(sites: &[(usize, u8, u32); 2], base: usize, w: u32, h: u32) {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let Some(size) = backbuffer_budget_for(w, h) else { return };
+    let ui = whiskey_hle::settings::ui_plane_size((w, h));
+    let Some(budgets) = backbuffer_budgets(sites, w, h, ui) else { return };
     if DONE.swap(true, Ordering::AcqRel) {
         return;
     }
     let mut patched = 0;
-    for &(rva, opcode, stock) in sites {
+    for (&(rva, opcode, _), (stock, size)) in sites.iter().zip(budgets) {
+        if stock == size {
+            patched += 1;
+            continue;
+        }
         let code = |n: u32| {
             let mut code = [opcode; 5];
             code[1..].copy_from_slice(&n.to_le_bytes());
@@ -451,8 +477,66 @@ fn patch_backbuffer_budget(sites: &[(usize, u8, u32); 2], base: usize, w: u32, h
             Err(e) => tracing::warn!("hook: back-buffer budget at title+{rva:#x} not patched: {e}"),
         }
     }
-    let (uw, uh) = whiskey_hle::settings::ui_plane_size((w, h)).unwrap_or((0, 0));
-    tracing::info!("hook: back-buffer block of {size:#x} bytes for a {w}x{h} output (the UI plane at {uw}x{uh}), {patched} of 2 budgets patched");
+    let size = budgets[0].1;
+    let (uw, uh) = ui.unwrap_or((0, 0));
+    tracing::info!("hook: back-buffer block of {size:#x} bytes for a {w}x{h} output (the UI plane at {uw}x{uh}), {patched} of 2 budgets as they should be");
+}
+
+#[cfg(test)]
+mod backbuffer_budget_tests {
+    use super::{RETAIL_BUILD, backbuffer_budget_for, backbuffer_budgets};
+
+    /// The UI plane as `whiskey_hle::settings::ui_plane_size` gives it on a 4K display (the size
+    /// the display is reported at): none at 4K, else the display's, or the output where larger.
+    fn plane(w: u32, h: u32) -> Option<(u32, u32)> {
+        let display = (3840u32, 2160u32);
+        match (w, h) {
+            (3840, 2160) => None,
+            _ if u64::from(w) * u64::from(h) > u64::from(display.0) * u64::from(display.1) => Some((w, h)),
+            _ => Some(display),
+        }
+    }
+
+    /// What the title carves from the block: two buffers of the output's and two of the plane's.
+    fn used(w: u32, h: u32, ui: Option<(u32, u32)>) -> u32 {
+        let surface = |w: u32, h: u32| w.div_ceil(128) * h.div_ceil(128) * 0x10000;
+        2 * surface(w, h) + ui.map_or(0, |(uw, uh)| 2 * surface(uw, uh))
+    }
+
+    #[test]
+    fn the_budgets_are_the_ones_the_stock_and_vodka_name() {
+        assert_eq!(backbuffer_budget_for(1920, 1080, plane(1920, 1080)), Some(0x0520_0000), "the stock Series S one");
+        assert_eq!(backbuffer_budget_for(3840, 2160, plane(3840, 2160)), Some(0x0400_0000), "the stock Series X one");
+        assert_eq!(backbuffer_budget_for(2560, 1440, plane(2560, 1440)), Some(0x05E0_0000));
+        assert_eq!(backbuffer_budget_for(1664, 936, plane(1664, 936)), Some(0x04E0_0000));
+        assert_eq!(backbuffer_budget_for(1280, 720, plane(1280, 720)), Some(0x0480_0000));
+        assert_eq!(backbuffer_budget_for(0, 0, None), None);
+    }
+
+    /// Whichever console the title sees (each has its own site, the stock sizes of the retail
+    /// build), every output the layer offers leaves under 2 MiB of the block, as the title checks:
+    /// a Series S at 4K (chosen, or the size a Series X run saved) as well as a Series X at 1080p.
+    #[test]
+    fn every_console_at_every_output_leaves_under_2_mib() {
+        let sites = whiskey_game::hooks::hooks(RETAIL_BUILD)
+            .and_then(|h| h.capacities.as_ref())
+            .expect("the retail build's capacities")
+            .backbuffer_budget;
+        let stock: Vec<u32> = sites.iter().map(|s| s.2).collect();
+        assert_eq!(stock, [0x0520_0000, 0x0400_0000], "the Series S site, then the Series X one");
+        for (w, h) in [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160), (5120, 1440), (3840, 1600), (3440, 1440), (2560, 1080)] {
+            let ui = plane(w, h);
+            let budgets = backbuffer_budgets(&sites, w, h, ui).unwrap();
+            let use_ = used(w, h, ui);
+            for (console, (_, size)) in ["Series S", "Series X"].iter().zip(budgets) {
+                assert!(size >= use_ && size - use_ < 0x20_0000, "{console} at {w}x{h}: {size:#x} for {use_:#x}");
+            }
+        }
+        let at_4k = backbuffer_budgets(&sites, 3840, 2160, None).unwrap();
+        assert_eq!(at_4k, [(0x0520_0000, 0x0400_0000), (0x0400_0000, 0x0400_0000)], "the Series S budget made the 4K one; the Series X one as it is");
+        // The stock Series S block at 4K: some 18 MiB left, which the title stopped at.
+        assert!(0x0520_0000 - used(3840, 2160, None) > 0x20_0000);
+    }
 }
 
 /// `sub_140BC0380(this, size, slot)` as it was.
