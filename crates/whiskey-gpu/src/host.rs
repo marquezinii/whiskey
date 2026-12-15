@@ -1214,7 +1214,11 @@ pub(crate) fn retire<T: 'static>(object: T) {
     let started = STARTED.load(Ordering::Acquire);
     if started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
+        if drops_aside() {
+            drop_aside(vec![(started, Retired(Box::new(object)))]);
+        } else {
+            drop(object);
+        }
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
@@ -1237,7 +1241,78 @@ fn bury(finished: u64) {
         *retired = keep;
         done
     };
-    drop(done);
+    if !done.is_empty() {
+        drop_aside(done);
+    }
+}
+
+/// `WHISKEY_DROP_ASIDE` (on unless `0` or `off`): what [`retire`] and
+/// [`bury`] let go of is dropped by a thread of its own.
+///
+/// A drop of a host object can be the host destroying it: a buffer or
+/// texture's memory taken out of the card's address space, a heap of up to
+/// 128 MiB given back, each a call into the graphics kernel. They came in
+/// bursts where they were dropped: on the thread landing flights (at
+/// HIGHEST priority, which the title's fence waits follow), on the
+/// submitting title thread after a settle (the sweep's let-go windows), on a
+/// title thread rewriting a descriptor slot. The thread here does the same
+/// drops in the same order, a moment later; nothing waits for an object to be
+/// gone (the module's notes at [`bury`]'s calls). Off: dropped where they
+/// were, as before.
+fn drops_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::perf_flags::switch("WHISKEY_DROP_ASIDE", true);
+        if !on {
+            tracing::info!("retired host objects: dropped where they are let go of (WHISKEY_DROP_ASIDE)");
+        }
+        on
+    })
+}
+
+/// Objects sent to the dropping thread and not dropped yet.
+static DROPS_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Past this many objects waiting, the thread is behind: whoever lets go of
+/// more drops them itself, so freed memory never piles up behind it.
+const DROPS_WAITING_MOST: usize = 8192;
+
+/// Drops `batch` by the dropping thread ([`drops_aside`]), or here when the
+/// switch is off, the thread could not be made or it is behind
+/// ([`DROPS_WAITING_MOST`]).
+fn drop_aside(batch: Vec<(u64, Retired)>) {
+    static SEND: OnceLock<Option<std::sync::mpsc::Sender<Vec<(u64, Retired)>>>> = OnceLock::new();
+    if !drops_aside() || !aside_takes(DROPS_WAITING.load(Ordering::Relaxed), batch.len()) {
+        drop(batch);
+        return;
+    }
+    let send = SEND.get_or_init(|| {
+        let (send, take) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
+        let drops = move || {
+            while let Ok(batch) = take.recv() {
+                let n = batch.len();
+                drop(batch);
+                DROPS_WAITING.fetch_sub(n, Ordering::Relaxed);
+            }
+        };
+        std::thread::Builder::new().name("whiskey-drops".into()).spawn(drops).ok().map(|_| send)
+    });
+    let n = batch.len();
+    DROPS_WAITING.fetch_add(n, Ordering::Relaxed);
+    let refused = match send {
+        Some(send) => send.send(batch).err().map(|e| e.0),
+        None => Some(batch),
+    };
+    if let Some(batch) = refused {
+        DROPS_WAITING.fetch_sub(n, Ordering::Relaxed);
+        drop(batch);
+    }
+}
+
+/// Whether the dropping thread takes `n` more objects with `waiting` sent
+/// to it and not dropped yet.
+fn aside_takes(waiting: usize, n: usize) -> bool {
+    waiting.saturating_add(n) <= DROPS_WAITING_MOST
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -1755,7 +1830,7 @@ pub(crate) fn private_resident() -> u64 {
 }
 
 /// The PC's physical memory free now, in bytes (0 when not known).
-fn pc_free_memory() -> u64 {
+pub(crate) fn pc_free_memory() -> u64 {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     // SAFETY: a sized structure the call fills.
@@ -4011,9 +4086,10 @@ impl Drop for Deferred {
 /// the frame while the title records the next one. What is left out with
 /// it: the look whether the presented frame is black (diagnostics; it
 /// reads the frame back at once). A frame that is saved or listed is
-/// presented the old way. Once every second and a half a submission
-/// settles the flights all the same, for the sweep that lets idle host
-/// objects go (it needs nothing in the air).
+/// presented the old way. Once every five seconds ([`SWEEP_SETTLE_MS`]) a
+/// submission settles the flights all the same, for the sweep that lets
+/// idle host objects go (made to find nothing in the air; see
+/// [`sweep_behind`]).
 ///
 /// What it assumes beyond today: memory the title rewrites between two of
 /// its submissions, without waiting for the first, may be seen by the
@@ -4861,6 +4937,50 @@ impl ReadSettle {
 /// frame, 15 ms a frame of waiting. A longer time keeps idle host objects
 /// (copies of windows) that long before they are let go.
 const SWEEP_SETTLE_MS: u64 = 5000;
+
+/// What a submission does for the sweep, `since` milliseconds after the
+/// last: `None` nothing; `Some(settle)` sweeps, settling every flight in the
+/// air first when `settle`. With nothing in the air it sweeps at once; behind
+/// flights, once every [`SWEEP_SETTLE_MS`], settled first unless `behind_ok`
+/// ([`sweep_behind`]).
+fn sweep_plan(behind: bool, since: u64, behind_ok: bool) -> Option<bool> {
+    if !behind {
+        Some(false)
+    } else if since > SWEEP_SETTLE_MS {
+        Some(!behind_ok)
+    } else {
+        None
+    }
+}
+
+/// `WHISKEY_SWEEP_BEHIND=1` (off by default): the sweep behind flights in
+/// the air runs without settling them first.
+///
+/// The settle is a wait for the card's work of a frame or two and its
+/// copy-back, on one submission every five seconds: a hitch at a fixed beat
+/// that the slowest thousandth of frames is made of. What the sweep lets go
+/// of seems not to need it: a window of title memory goes only when its
+/// table alone holds it (a list not yet reset holds each copy it names,
+/// `HostList::hold_copy`) and no descriptor slot views its buffer (a slot
+/// written over retires what it held), and what it lets go of is retired
+/// ([`retire`]), dropped once every submission running now has landed; the
+/// staged views it ends wait for the lists made before (their own order,
+/// `crate::descriptor::stage`). But the layer was made with the sweep at a
+/// moment with nothing in the air, nobody has run without that, and a
+/// mistake here is a copy freed under a flight that still reads it: so it
+/// is asked for, until a run shows it whole.
+fn sweep_behind() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::perf_flags::switch("WHISKEY_SWEEP_BEHIND", false);
+        if on {
+            tracing::info!(
+                "sweep: behind flights in the air it runs without settling them first (WHISKEY_SWEEP_BEHIND)"
+            );
+        }
+        on
+    })
+}
 
 /// What the flights in the air may write ([`Line`]'s `written` and
 /// `by_copy`) as they were last changed, written under the line's lock
@@ -9426,19 +9546,19 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
-            // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
-            #[cfg(feature = "diagnostics")]
-            let waiting = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_SYNC);
-            #[cfg(feature = "diagnostics")]
-            {
-                READ_SETTLES[6].fetch_add(1, Ordering::Relaxed);
-                READ_SETTLES[7].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let since = now_ms().saturating_sub(SWEPT.load(Ordering::Relaxed));
+        if let Some(settle) = sweep_plan(behind, since, sweep_behind()) {
+            if settle {
+                // With the present sent ahead nothing else brings a moment
+                // with nothing in the air: one is made for the sweep.
+                #[cfg(feature = "diagnostics")]
+                let waiting = std::time::Instant::now();
+                self.settle(&mut submitted, WHY_SYNC);
+                #[cfg(feature = "diagnostics")]
+                {
+                    READ_SETTLES[6].fetch_add(1, Ordering::Relaxed);
+                    READ_SETTLES[7].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+                }
             }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
@@ -13068,6 +13188,10 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    /// Times between presents of 2 s or more since that line, left out of
+    /// it as `crate::session` leaves them out of the run: a load's, not
+    /// play's.
+    paused: u32,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -13085,6 +13209,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            paused: 0,
             caption: None,
             plots: Plots::new(),
         }
@@ -13096,8 +13221,15 @@ impl Meter {
     /// not say. The title moves its world by the time its frame before took,
     /// so what shows as uneven motion is the change from
     /// one time to the next.
+    ///
+    /// With them the lows as the F9 panel and the run's line give them (the
+    /// mean of the slowest hundredth and thousandth of the frames), the
+    /// frames of more than twice the median, and the run's lows so far: a
+    /// window of a few seconds holds few frames, its thousandth is its
+    /// longest frame alone.
     fn intervals_line(&mut self) {
         let mut times = std::mem::take(&mut self.intervals);
+        let paused = std::mem::take(&mut self.paused);
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();
@@ -13105,15 +13237,28 @@ impl Meter {
             let at = |sorted: &[u32], share: f64| {
                 f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
             };
+            let fps = |ms: f64| 1000.0 / ms.max(0.001);
+            let w = crate::session::window(&times).expect("two times at least");
+            let run = crate::session::figures_now().map_or_else(String::new, |f| {
+                format!("; this run so far: 1% low {:.1} fps, 0.1% low {:.1} fps", fps(f.low_1), fps(f.low_01))
+            });
+            let paused = if paused > 0 { format!(" ({paused} pauses of 2 s or more left out)") } else { String::new() };
             tracing::info!(
-                "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
-                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}",
+                "times between presents over {} frames{paused}: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, \
+                 99th {:.1}, longest {:.1}; slowest 1% {:.1} ms ({:.1} fps), slowest 0.1% {:.1} ms ({:.1} fps), {} \
+                 past twice the median; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest \
+                 {:.1}{run}",
                 times.len(),
                 at(&times, 0.0),
-                at(&times, 0.5),
+                w.median,
                 at(&times, 0.95),
                 at(&times, 0.99),
-                at(&times, 1.0),
+                w.longest,
+                w.low_1,
+                fps(w.low_1),
+                w.low_01,
+                fps(w.low_01),
+                w.past_twice_median,
                 at(&steps, 0.5),
                 at(&steps, 0.95),
                 at(&steps, 1.0),
@@ -13127,7 +13272,12 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            let us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+            if us < 2_000_000 {
+                self.intervals.push(us);
+            } else {
+                self.paused += 1;
+            }
             crate::pipeline::presented(now - before);
             crate::session::frame(now - before);
         }
@@ -13315,6 +13465,7 @@ impl Meter {
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             self.intervals_line();
+            crate::regions::line();
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
@@ -13418,14 +13569,17 @@ impl Meter {
             // How busy the card was in the last second and its memory now: a slow stretch with the
             // card near 100% is the card's, one well under it the processor's (the title's or ours),
             // and memory past the budget is moved to the PC's by Windows.
-            let memory = host().and_then(|h| h.video_memory_groups()).map_or_else(String::new, |g| {
+            // As the memory look last saw it (`crate::hostmem::seen`): asked here, behind the
+            // present, the system took milliseconds now and then.
+            let seen = crate::hostmem::seen();
+            let memory = seen.groups.map_or_else(String::new, |g| {
                 format!("; video memory {:.2} of {:.2} GB", g[0][1] as f64 / 1e9, g[0][0] as f64 / 1e9)
             });
             // The process's private memory in the PC's, and what the PC has free: the title's
             // stalls when Windows takes pages back from it.
             // And of the RAM, the layer's objects in the PC's memory by pool (the rest is the
             // title's own memory, the shaders' and pipelines' tables, and the driver's).
-            let account = crate::hostmem::now();
+            let account = crate::hostmem::now_with(seen.streamed);
             let pools: Vec<String> = account
                 .largest(crate::hostmem::Place::Pc)
                 .iter()
@@ -13434,8 +13588,8 @@ impl Meter {
                 .collect();
             let memory = format!(
                 "{memory}; RAM {:.2} GB, the PC's free {:.2} GB; the layer's objects in the PC's memory {:.2} GB ({})",
-                private_resident() as f64 / 1e9,
-                pc_free_memory() as f64 / 1e9,
+                seen.resident as f64 / 1e9,
+                seen.pc_free as f64 / 1e9,
                 account.total(crate::hostmem::Place::Pc) as f64 / 1e9,
                 pools.join(", ")
             );
@@ -14772,6 +14926,28 @@ fn pump() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_dropping_thread_takes_no_more_once_it_is_behind() {
+        assert!(aside_takes(0, 1));
+        assert!(aside_takes(DROPS_WAITING_MOST - 10, 10));
+        assert!(!aside_takes(DROPS_WAITING_MOST - 10, 11), "dropped by whoever lets go of them");
+        assert!(!aside_takes(0, DROPS_WAITING_MOST + 1), "a batch past the bound alone");
+        assert!(!aside_takes(usize::MAX, 1));
+    }
+
+    #[test]
+    fn the_sweep_settles_the_flights_first_only_behind_them_and_unless_asked_not_to() {
+        // Nothing in the air: at once, with nothing to settle.
+        assert_eq!(sweep_plan(false, 0, false), Some(false));
+        assert_eq!(sweep_plan(false, 0, true), Some(false));
+        // Behind flights: nothing until the time has passed.
+        assert_eq!(sweep_plan(true, SWEEP_SETTLE_MS, false), None);
+        assert_eq!(sweep_plan(true, SWEEP_SETTLE_MS, true), None);
+        // Then settled first, unless WHISKEY_SWEEP_BEHIND.
+        assert_eq!(sweep_plan(true, SWEEP_SETTLE_MS + 1, false), Some(true));
+        assert_eq!(sweep_plan(true, SWEEP_SETTLE_MS + 1, true), Some(false));
+    }
 
     /// What a [`CopySink`] was asked, in order.
     #[derive(Debug, PartialEq)]

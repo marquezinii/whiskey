@@ -11,7 +11,9 @@
 //! - [`FOLD`]: integer arithmetic on constants is done here, and identities
 //!   (`x + 0`, `x & -1`, a select between a value and itself, a cast there
 //!   and back, a join of one value) give their operand. Float arithmetic is
-//!   left alone: `x + 0.0` and `x * 1.0` are not `x` for every `x`.
+//!   left alone: `x + 0.0` and `x * 1.0` are not `x` for every `x`. A
+//!   branch on a negated condition goes on the condition, its ways
+//!   exchanged.
 //! - [`REUSE`]: an instruction without an effect whose operands are those
 //!   of an earlier one that every path to it has run gives that one's
 //!   result (a descriptor handle made again in each block, an index clamped
@@ -70,6 +72,13 @@ pub const FIRST: u32 = 32;
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
+
+#[cfg(test)]
+thread_local! {
+    /// How many branches on a negation [`Module::branch_on_plain_conditions`] has made plain on
+    /// this thread, for tests.
+    pub(crate) static PLAIN_BRANCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -237,6 +246,7 @@ impl Module {
                 let mut changed = self.merge(passes);
                 if passes & FOLD != 0 {
                     changed |= self.prune();
+                    changed |= self.branch_on_plain_conditions();
                 }
                 if !changed {
                     break;
@@ -980,6 +990,57 @@ impl Module {
         true
     }
 
+    /// [`FOLD`]: a branch on the negation of a condition goes on the condition, its two ways
+    /// exchanged: `br (xor c, true), a, b` is `br c, b, a`, and so through negations of
+    /// negations. One instruction less where nothing else reads the negation. The lowering
+    /// branches on such negations: SCC of a 64-bit scalar inequality (`s_cmp_lg_u64`), and a
+    /// wave gone at an early-out (`Lower::gone`), "no lane is left", `xor (icmp ne 0, x),
+    /// true`, whose wave that is not gone is its negation again. The two forms compute the
+    /// same for every input, but sibling projects found that with AMD's compiler (an RX 7800
+    /// XT, driver of December 2026) a program branching on such a negation left the scene
+    /// without its direct sunlight, and branching on the plain condition brought it back.
+    /// Returns whether a branch changed.
+    fn branch_on_plain_conditions(&mut self) -> bool {
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let Some(Term::CondBr(mut c, mut t, mut f)) = self.blocks[b].term else {
+                continue;
+            };
+            if t == f {
+                continue;
+            }
+            let mut plain = false;
+            while let Some(x) = self.bool_not(c) {
+                c = x;
+                std::mem::swap(&mut t, &mut f);
+                plain = true;
+            }
+            if plain {
+                self.blocks[b].term = Some(Term::CondBr(c, t, f));
+                changed = true;
+                #[cfg(test)]
+                PLAIN_BRANCHES.set(PLAIN_BRANCHES.get() + 1);
+            }
+        }
+        changed
+    }
+
+    /// `x` where `v` is `xor x, true` (either way round) of one bit.
+    fn bool_not(&self, v: V) -> Option<V> {
+        let V::Inst(i) = v else { return None };
+        if self.int_bits(self.insts[i as usize].ty) != Some(1) {
+            return None;
+        }
+        let Op::Bin(Bin::Xor, a, b) = self.insts[i as usize].op else {
+            return None;
+        };
+        match (self.int_k(a), self.int_k(b)) {
+            (None, Some((1, 1))) => Some(a),
+            (Some((1, 1)), None) => Some(b),
+            _ => None,
+        }
+    }
+
     /// Whether instruction `i` must stay whatever reads it.
     fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
         match &self.insts[i as usize].op {
@@ -1191,5 +1252,53 @@ impl Module {
                 *f = new[*f as usize];
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::shader::Shader;
+
+    #[test]
+    fn a_branch_on_a_negated_condition_goes_on_the_condition_its_ways_exchanged() {
+        // Following VODKA's test (pull request 1158, GPL-3.0).
+        let mut s = Shader::new(false);
+        let (b, i1) = (s.entry, s.t.i1);
+        // (a stand-in for a lane's condition)
+        let c = s.op(b, "testLane", Attr::NoUnwind, i1, 0, &[]);
+        let m = &mut s.m;
+        let (then, other) = (m.new_block(), m.new_block());
+        m.terminate(then, Term::Ret);
+        m.terminate(other, Term::Ret);
+        let one = m.bool(true);
+        let not_c = m.bin(b, Bin::Xor, c, one);
+        let plain = |m: &Module| match m.blocks[b].term {
+            Some(Term::CondBr(cond, t, f)) => (cond, t, f),
+            _ => panic!("not a branch"),
+        };
+        // One negation: the ways exchanged.
+        m.blocks[b].term = Some(Term::CondBr(not_c, then, other));
+        assert!(m.branch_on_plain_conditions());
+        assert_eq!(plain(m), (c, other, then));
+        assert!(!m.branch_on_plain_conditions(), "nothing left to change");
+        // Two, `true` first: the ways as they were.
+        let not_not_c = m.bin(b, Bin::Xor, one, not_c);
+        m.blocks[b].term = Some(Term::CondBr(not_not_c, then, other));
+        assert!(m.branch_on_plain_conditions());
+        assert_eq!(plain(m), (c, then, other));
+        // Both ways one block: left as it is.
+        m.blocks[b].term = Some(Term::CondBr(not_c, then, then));
+        assert!(!m.branch_on_plain_conditions());
+        assert_eq!(plain(m), (not_c, then, then));
+        // A `xor` with something else than `true` is no negation.
+        let zero = m.bool(false);
+        let same = m.bin(b, Bin::Xor, c, zero);
+        assert_eq!(m.bool_not(same), None);
+        // Through the passes, as a module is cleaned up.
+        m.blocks[b].term = Some(Term::CondBr(not_c, then, other));
+        m.optimise(FOLD | DEAD);
+        assert_eq!(plain(m), (c, other, then));
+        m.write();
     }
 }

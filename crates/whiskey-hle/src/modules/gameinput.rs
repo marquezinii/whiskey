@@ -26,7 +26,7 @@ use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,7 @@ pub(crate) mod menumouse;
 pub(crate) mod mnk;
 pub mod playstation;
 mod ps5_trigger;
+mod sticks;
 mod touchpad;
 use autohid::{AutoHid, MotorTarget, host_activity, joined_input, motor_updates, select_host_pads};
 use feedback::{Feedback, Motors};
@@ -208,6 +209,8 @@ pub fn shutdown() {
 
 pub(crate) fn note_input(input: LastInput) {
     LAST_INPUT.store(input.code(), Ordering::Relaxed);
+    // The pads' feedback follows the device in use (`feedback::set_input_muted`).
+    feedback::set_input_muted(input == LastInput::KeyboardMouse);
 }
 
 /// The kind of device the player used last; `None` until any input is seen.
@@ -233,6 +236,78 @@ pub(crate) fn title_feedback_strength(strength: u32) {
 fn sync_feedback() {
     let strength = if playstation::connected_now() { TITLE_STRENGTH.load(Ordering::Relaxed) } else { 10 };
     feedback::set_feedback_strength(strength);
+}
+
+/// What the keyboard and the mouse held at the last poll: the keys, and
+/// whether the bindings pressed anything on the pad. Only a press that is new
+/// since then counts as the player taking up the keyboard or the mouse. A key
+/// held for good (one stuck, or a virtual one an RGB or macro program keeps
+/// down) pulled the prompts back to key caps every time the pad was let go.
+/// The idea is VODKA's (skuza-oss/vodka#2680, GPL-3.0-or-later).
+#[derive(Default)]
+struct KbmHeld {
+    keys: Vec<u8>,
+    typed: bool,
+}
+
+impl KbmHeld {
+    /// Whether a key or a binding's press began since the last call.
+    fn newly_pressed(&mut self, keys: &[KeyState], typed: bool) -> bool {
+        let new_key = keys.iter().any(|k| !self.keys.contains(&k.virtual_key));
+        let new_typed = typed && !self.typed;
+        self.keys.clear();
+        self.keys.extend(keys.iter().map(|k| k.virtual_key));
+        self.typed = typed;
+        new_key || new_typed
+    }
+}
+
+#[test]
+fn only_a_new_press_is_taking_up_the_keyboard() {
+    let key = |vk| KeyState { virtual_key: vk, ..Default::default() };
+    let mut held = KbmHeld::default();
+    assert!(!held.newly_pressed(&[], false));
+    assert!(held.newly_pressed(&[key(0x41)], false));
+    assert!(!held.newly_pressed(&[key(0x41)], false), "held, not pressed again");
+    assert!(held.newly_pressed(&[key(0x41), key(0x42)], false), "another key beside it");
+    assert!(!held.newly_pressed(&[key(0x42)], false), "one let go");
+    assert!(held.newly_pressed(&[key(0x42)], true), "a binding's press");
+    assert!(!held.newly_pressed(&[key(0x42)], true));
+    assert!(!held.newly_pressed(&[], false));
+    assert!(held.newly_pressed(&[], true));
+}
+
+/// Whether A and B, and X and Y, change places on the host's pads
+/// (`WHISKEY_SWAP_FACE_BUTTONS=1`, the launcher's Controller page), read
+/// once: for a player used to the other side's confirm and cancel, or a pad
+/// laid out as Nintendo's. A PlayStation pad keeps its own: its symbols are
+/// not letters. Off unless chosen; the idea is VODKA's open pull request
+/// #2733 (skuza-oss/vodka, GPL-3.0-or-later).
+fn face_swap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("WHISKEY_SWAP_FACE_BUTTONS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("pads: A and B, and X and Y, change places (WHISKEY_SWAP_FACE_BUTTONS)");
+        }
+        on
+    })
+}
+
+/// `buttons` with A and B, and X and Y, in each other's places.
+fn swap_face_buttons(buttons: u32) -> u32 {
+    (buttons & !(A | B | X | Y)) | ((buttons & (A | X)) << 1) | ((buttons & (B | Y)) >> 1)
+}
+
+#[test]
+fn the_face_buttons_change_places_and_the_rest_stay() {
+    assert_eq!(swap_face_buttons(A), B);
+    assert_eq!(swap_face_buttons(B), A);
+    assert_eq!(swap_face_buttons(X), Y);
+    assert_eq!(swap_face_buttons(Y), X);
+    assert_eq!(swap_face_buttons(A | Y | MENU | LEFT_SHOULDER), B | X | MENU | LEFT_SHOULDER);
+    assert_eq!(swap_face_buttons(swap_face_buttons(0xFFFF)), 0xFFFF);
+    assert_eq!(swap_face_buttons(0), 0);
 }
 
 /// A pad of the host's (not the script, not the keyboard) has pressed
@@ -672,6 +747,8 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    /// The keyboard's keys and the bindings' presses at the last poll.
+    kbm_held: KbmHeld,
 }
 
 pub struct Hub {
@@ -727,6 +804,7 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                kbm_held: KbmHeld::default(),
             }),
             returned: Condvar::new(),
         }));
@@ -828,6 +906,14 @@ impl Hub {
             }
             auto.motor_targets(mode, &pads, reports, &mut targets);
         }
+        // After the routing and the motors, which go by the pads as they are.
+        if face_swap() {
+            for (pad, _) in pads.iter_mut().zip(ps_slots).filter(|(_, ps)| !ps) {
+                if let Some(pad) = pad {
+                    pad.buttons = swap_face_buttons(pad.buttons);
+                }
+            }
+        }
         let activity = host_activity(&pads, &ps_slots);
         let hid = reports.first().map(|&(_, pad)| pad);
         if let Some(input) = select_host_pads(mode, &mut pads, activity, hid) {
@@ -843,6 +929,8 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let (pad, keys) = held_at_menu(menu_input(joined_input(mode, &pads, hid), perf_key(keys)));
+        // After the menu over the game has read the sticks as they are, before the keyboard's.
+        let pad = sticks::shaped(pad, || if f10_open() { Some(true) } else { crate::mouselook::pad_chooses() });
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
         self.deliver(events);
@@ -898,9 +986,11 @@ impl State {
             None if HOST_PAD_USED.load(Ordering::Relaxed) => PadState::default(),
             None => fallback(&keys),
         };
-        if !pad.pressed() && (!keys.is_empty() || typed.pressed()) {
+        let keyboard = self.kbm_held.newly_pressed(&keys, typed.pressed());
+        if keyboard && !pad.pressed() {
             note_input(LastInput::KeyboardMouse);
         }
+        mnk::update_pad_cursor(pad.pressed(), keyboard);
         self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events

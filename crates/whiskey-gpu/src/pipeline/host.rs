@@ -123,6 +123,18 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
     )
 }
 
+/// Whether target `t` blends with the pixel program's second output (a
+/// factor of source 1): dual-source blending, both outputs into target 0.
+fn dual_source(t: &D3D12_RENDER_TARGET_BLEND_DESC) -> bool {
+    t.BlendEnable.as_bool()
+        && [t.SrcBlend, t.DestBlend, t.SrcBlendAlpha, t.DestBlendAlpha].into_iter().any(|factor| {
+            matches!(
+                factor,
+                D3D12_BLEND_SRC1_COLOR | D3D12_BLEND_INV_SRC1_COLOR | D3D12_BLEND_SRC1_ALPHA | D3D12_BLEND_INV_SRC1_ALPHA
+            )
+        })
+}
+
 /// The title's blend state as the host takes it: blending off on integer
 /// render targets. The console ignores blending there, and titles leave it
 /// on (the world sets it on an `R8_UINT` target), but D3D12 does not allow
@@ -130,6 +142,12 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
 /// integer format is not supported"), and its draws are lost. With one
 /// description for every target, each target gets its own copy so the
 /// others keep theirs.
+///
+/// And with dual-source blending on the one target (independent blending
+/// on), the descriptions of the targets that are not there blend no more:
+/// the console never looks at them, but D3D12 can refuse a dual-source
+/// pipeline whose unbound targets still enable blending, and its draws are
+/// then lost (VODKA, pull request 1498).
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
     let count = (targets.NumRenderTargets as usize).min(8);
     let per_target = blend.IndependentBlendEnable.as_bool();
@@ -138,17 +156,20 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
             .BlendEnable
             .as_bool()
     };
-    if !(0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
-        return *blend;
-    }
     let mut host = *blend;
-    if !per_target {
-        host.IndependentBlendEnable = true.into();
-        host.RenderTarget = [blend.RenderTarget[0]; 8];
-    }
-    for i in 0..count {
-        if integer_format(targets.RTFormats[i]) {
-            host.RenderTarget[i].BlendEnable = false.into();
+    if (0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
+        if !per_target {
+            host.IndependentBlendEnable = true.into();
+            host.RenderTarget = [blend.RenderTarget[0]; 8];
+        }
+        for i in 0..count {
+            if integer_format(targets.RTFormats[i]) {
+                host.RenderTarget[i].BlendEnable = false.into();
+            }
+        }
+    } else if count == 1 && per_target && dual_source(&blend.RenderTarget[0]) {
+        for target in &mut host.RenderTarget[1..] {
+            target.BlendEnable = false.into();
         }
     }
     host
@@ -1385,6 +1406,83 @@ pub(super) fn root_signature(
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+    }
+}
+
+#[cfg(test)]
+mod blend_tests {
+    use super::*;
+
+    /// One normalized target, independent blending on and every description blending.
+    fn one_target() -> GraphicsState {
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.blend.IndependentBlendEnable = true.into();
+        for target in &mut g.blend.RenderTarget {
+            target.BlendEnable = true.into();
+        }
+        g
+    }
+
+    #[test]
+    fn dual_source_blending_turns_off_only_the_unbound_targets_blending() {
+        let g = one_target();
+        // Blending without source 1 is left as it is, unbound targets too.
+        assert_eq!(host_blend(&g.blend, &g.targets), g.blend);
+        for field in 0..4 {
+            for factor in [D3D12_BLEND_SRC1_COLOR, D3D12_BLEND_INV_SRC1_COLOR, D3D12_BLEND_SRC1_ALPHA, D3D12_BLEND_INV_SRC1_ALPHA] {
+                let mut blend = g.blend;
+                let t = &mut blend.RenderTarget[0];
+                *[&mut t.SrcBlend, &mut t.DestBlend, &mut t.SrcBlendAlpha, &mut t.DestBlendAlpha][field] = factor;
+                let mut expected = blend;
+                for target in &mut expected.RenderTarget[1..] {
+                    target.BlendEnable = false.into();
+                }
+                let host = host_blend(&blend, &g.targets);
+                assert_eq!(host, expected, "field {field}, factor {factor:?}");
+                assert_eq!(host_blend(&host, &g.targets), host, "taken twice");
+            }
+        }
+    }
+
+    #[test]
+    fn a_source_1_factor_without_blending_or_with_one_description_or_other_targets_changes_nothing() {
+        let mut g = one_target();
+        g.blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC1_COLOR;
+        // Target 0 not blending: no dual source.
+        g.blend.RenderTarget[0].BlendEnable = false.into();
+        assert_eq!(host_blend(&g.blend, &g.targets), g.blend);
+        // One description for every target: the others are not read.
+        g.blend.RenderTarget[0].BlendEnable = true.into();
+        g.blend.IndependentBlendEnable = false.into();
+        assert_eq!(host_blend(&g.blend, &g.targets), g.blend);
+        // No target, or two.
+        g.blend.IndependentBlendEnable = true.into();
+        g.targets.RTFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        for n in [0, 2] {
+            g.targets.NumRenderTargets = n;
+            assert_eq!(host_blend(&g.blend, &g.targets), g.blend, "{n} targets");
+        }
+    }
+
+    #[test]
+    fn an_integer_target_still_has_its_blending_turned_off_first() {
+        let mut g = one_target();
+        g.blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC1_COLOR;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8_UINT;
+        let mut expected = g.blend;
+        expected.RenderTarget[0].BlendEnable = false.into();
+        assert_eq!(host_blend(&g.blend, &g.targets), expected);
+        // One description for a normalized and an integer target: copied, off on the integer one.
+        g.targets.NumRenderTargets = 2;
+        g.targets.RTFormats = [DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN];
+        g.blend.IndependentBlendEnable = false.into();
+        g.blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        let host = host_blend(&g.blend, &g.targets);
+        assert!(host.IndependentBlendEnable.as_bool());
+        assert!(!host.RenderTarget[0].BlendEnable.as_bool());
+        assert_eq!(host.RenderTarget[1], g.blend.RenderTarget[0]);
     }
 }
 

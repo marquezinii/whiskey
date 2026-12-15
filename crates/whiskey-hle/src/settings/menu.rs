@@ -10,6 +10,11 @@
 //! the options' names and what they do from the layer's table, every word
 //! of its own here. The status lines the layer's parts give (`whiskey_gpu`
 //! dlss, dlssfg, reflex, sharpen, cardmem) are in English still.
+//!
+//! The Picture page ends with a row of the menu's own, not an option: Quit
+//! game, which ends the title as closing its window does
+//! (`crate::modules::lifecycle::end_title`), once a second press confirms
+//! it.
 
 use std::time::{Duration, Instant};
 
@@ -63,16 +68,45 @@ pub(super) struct Menu {
     swallow: bool,
     /// A line for the next panel (a refused change).
     note: Option<String>,
+    /// Quit game was pressed once: the next press on it ends the title.
+    quit_armed: bool,
 }
 
 const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
 
-/// The options of page `page`, by index into the state's: not one given
-/// at the launch alone.
+/// The Quit game row's place in a page's list, past every option.
+const QUIT: usize = usize::MAX;
+
+/// The Quit game row's words, English and Portuguese: its name, its value
+/// once pressed, what it does, how it is confirmed, and the line once pressed.
+const QUIT_LABEL: (&str, &str) = ("Quit game", "Sair do jogo");
+const QUIT_AGAIN: (&str, &str) = ("A/Enter again", "A/Enter de novo");
+const QUIT_ABOUT: (&str, &str) = (
+    "Ends the game as closing its window does: suspended as on the console, the shaders made kept. What the game has not saved is lost.",
+    "Fecha o jogo como fechar a janela: suspenso como no console, os shaders feitos guardados. O que o jogo não salvou se perde.",
+);
+const QUIT_EFFECT: (&str, &str) = ("A or Enter twice: the first press asks, the second quits.", "A ou Enter duas vezes: o primeiro pede, o segundo sai.");
+const QUIT_ARMED: (&str, &str) =
+    ("Press A or Enter again to quit; any other key keeps playing.", "Aperte A ou Enter de novo para sair; outra tecla continua o jogo.");
+
+/// The rows of page `page`: its options, by index into the state's (not one
+/// given at the launch alone), and on the Picture page [`QUIT`] last.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
-    (0..s.opts.len())
+    let mut rows: Vec<usize> = (0..s.opts.len())
         .filter(|&i| s.opts[i].def.page == PAGES[page] && !s.opts[i].def.at_launch())
-        .collect()
+        .collect();
+    if PAGES[page] == Page::Picture {
+        rows.push(QUIT);
+    }
+    rows
+}
+
+/// What an action in the menu asks of the title.
+#[derive(Debug, PartialEq, Eq)]
+enum Asked {
+    Nothing,
+    /// Quit game confirmed: the title is ended.
+    Quit,
 }
 
 /// Where `pick` stands in an option's picks: the default first.
@@ -131,7 +165,15 @@ pub fn input(held: u32, anything: bool) -> bool {
         _ => {}
     }
     if act != 0 {
-        act_on(s, act);
+        if act_on(s, act) == Asked::Quit {
+            close(s);
+            // The settings' lock is let go first: what the title does as it
+            // suspends may come back to the settings.
+            drop(guard);
+            println!("settings       menu: Quit game, confirmed: the title is ended as a closed window ends it");
+            crate::modules::lifecycle::end_title("Quit game in the menu over the game", Box::new(|| {}));
+            return true;
+        }
         if s.menu.open {
             show(s);
         }
@@ -144,16 +186,27 @@ fn close(s: &mut State) {
     s.menu.edit = None;
     s.menu.repeat = None;
     s.menu.note = None;
+    s.menu.quit_armed = false;
     s.menu.swallow = true;
     overlay::hide();
 }
 
-fn act_on(s: &mut State, act: u32) {
+fn act_on(s: &mut State, act: u32) -> Asked {
     let page = s.menu.page;
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
-    let Some(&o) = list.get(at) else { return };
+    let Some(&o) = list.get(at) else { return Asked::Nothing };
     s.menu.note = None;
+    // Any action but a press on Quit game itself takes its first press back.
+    let armed = std::mem::take(&mut s.menu.quit_armed);
+    if o == QUIT && act & CONFIRM != 0 && s.menu.edit.is_none() {
+        if armed {
+            return Asked::Quit;
+        }
+        s.menu.quit_armed = true;
+        s.menu.note = Some(t(QUIT_ARMED.0, QUIT_ARMED.1).to_owned());
+        return Asked::Nothing;
+    }
     if let Some(e) = s.menu.edit {
         let n = s.opts[o].def.choices.len() + 1;
         if act & (UP | LEFT) != 0 {
@@ -166,7 +219,7 @@ fn act_on(s: &mut State, act: u32) {
         } else if act & BACK != 0 {
             s.menu.edit = None;
         }
-        return;
+        return Asked::Nothing;
     }
     if act & UP != 0 {
         s.menu.cursor[page] = (at + list.len() - 1) % list.len();
@@ -189,7 +242,7 @@ fn act_on(s: &mut State, act: u32) {
         }
     } else if act & BACK != 0 {
         close(s);
-        return;
+        return Asked::Nothing;
     }
     // The cursor's row stays in view.
     let page = s.menu.page;
@@ -200,6 +253,7 @@ fn act_on(s: &mut State, act: u32) {
     } else if at >= *top + VISIBLE {
         *top = at + 1 - VISIBLE;
     }
+    Asked::Nothing
 }
 
 /// The file's value of option `o` becomes `to`: written to the file at
@@ -353,9 +407,17 @@ fn show(s: &State) {
             rows.push(row(Band::Plain, Vec::new()));
             continue;
         };
-        let opt = &s.opts[o];
         let selected = top + slot == at;
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
+        if o == QUIT {
+            let mut spans = vec![span(LABEL_AT, t(QUIT_LABEL.0, QUIT_LABEL.1), label_tone)];
+            if selected && s.menu.quit_armed {
+                spans.push(span(VALUE_AT, t(QUIT_AGAIN.0, QUIT_AGAIN.1), Tone::Value));
+            }
+            rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
+            continue;
+        }
+        let opt = &s.opts[o];
         let label = match portuguese(opt.def.key) {
             Some(w) if pt => w.label,
             _ => opt.def.label,
@@ -391,12 +453,17 @@ fn show(s: &State) {
         ));
     }
     rows.push(rule());
-    let selected = list.get(at).map(|&o| &s.opts[o]);
+    let quit = list.get(at) == Some(&QUIT);
+    let selected = list.get(at).filter(|&&o| o != QUIT).map(|&o| &s.opts[o]);
     let about_of = |o: &super::Opt| match portuguese(o.def.key) {
         Some(w) if pt => w.about,
         _ => o.def.about,
     };
-    let mut about = selected.map_or_else(Vec::new, |o| wrap(about_of(o), (COLUMNS - 2) as usize));
+    let mut about = match selected {
+        Some(o) => wrap(about_of(o), (COLUMNS - 2) as usize),
+        None if quit => wrap(t(QUIT_ABOUT.0, QUIT_ABOUT.1), (COLUMNS - 2) as usize),
+        None => Vec::new(),
+    };
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
@@ -427,6 +494,7 @@ fn show(s: &State) {
                 (when_line(when), tone, running)
             }
         },
+        None if quit => (t(QUIT_EFFECT.0, QUIT_EFFECT.1).to_owned(), Tone::Later, String::new()),
         None => (String::new(), Tone::Dim, String::new()),
     };
     let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
@@ -505,6 +573,64 @@ mod tests {
         // The pages' names on the title row, the selected one in capitals.
         let names = ["NÃO TESTADAS", "Imagem"];
         assert!(46 + names.iter().map(|n| n.chars().count() as u16 + 2).sum::<u16>() <= COLUMNS);
+        // Quit game: its name in the names' column, its value in the values', what it does in
+        // the rows under the list, and the line once pressed on one.
+        for text in [QUIT_LABEL.0, QUIT_LABEL.1] {
+            assert!(text.chars().count() < (VALUE_AT - LABEL_AT) as usize, "{text}");
+        }
+        for text in [QUIT_AGAIN.0, QUIT_AGAIN.1] {
+            assert!(text.chars().count() <= room, "{text}");
+        }
+        for text in [QUIT_ABOUT.0, QUIT_ABOUT.1] {
+            assert!(wrap(text, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS, "{text}");
+        }
+        for text in [QUIT_EFFECT.0, QUIT_EFFECT.1] {
+            assert!(wrap(text, (COLUMNS - 2) as usize).len() <= EFFECT_ROWS, "{text}");
+        }
+        for text in [QUIT_ARMED.0, QUIT_ARMED.1] {
+            assert!(text.chars().count() <= (COLUMNS - 2) as usize, "{text}");
+        }
+    }
+
+    /// A menu over the settings as a file of defaults gives them, as `load` makes it.
+    fn state() -> State {
+        State {
+            path: std::path::PathBuf::from("settings.ini"),
+            file: file::File::parse(""),
+            opts: SETTINGS
+                .iter()
+                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                .collect(),
+            menu: Menu { open: true, ..Menu::default() },
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
+
+    /// Quit game is the Picture page's last row, and only a second press on it in a row quits:
+    /// any other action in between takes the first back.
+    #[test]
+    fn quit_game_asks_for_a_second_press() {
+        let mut s = state();
+        let list = on_page(&s, 0);
+        assert_eq!(list.last(), Some(&QUIT));
+        assert!(!on_page(&s, 1).contains(&QUIT), "on the Picture page only");
+        // Up from the first row goes round to the last, Quit game.
+        assert_eq!(act_on(&mut s, UP), Asked::Nothing);
+        assert_eq!(s.menu.cursor[0], list.len() - 1);
+        assert_eq!(act_on(&mut s, CONFIRM), Asked::Nothing, "the first press asks");
+        assert!(s.menu.quit_armed && s.menu.note.is_some());
+        assert_eq!(act_on(&mut s, DOWN), Asked::Nothing);
+        assert_eq!(act_on(&mut s, UP), Asked::Nothing);
+        assert!(!s.menu.quit_armed, "moving away and back takes the first press back");
+        assert_eq!(act_on(&mut s, CONFIRM), Asked::Nothing);
+        assert_eq!(act_on(&mut s, CONFIRM), Asked::Quit, "the second press in a row quits");
+        let mut s = state();
+        act_on(&mut s, UP);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(act_on(&mut s, BACK), Asked::Nothing);
+        assert!(!s.menu.open && !s.menu.quit_armed, "B closes the menu and keeps playing");
     }
 
     /// Why a change waits is said in Portuguese for every reason the layer gives.
