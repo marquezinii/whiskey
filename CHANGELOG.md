@@ -90,11 +90,15 @@ publishes that version's section as the release's notes. The format follows
   own size, for the sharpest picture at the highest cost to the card (and memory for targets of
   the output's size). Off unless chosen; not yet played, and not tried on a Series S at 4K.
 
-### Pads and comfort
+### Comfort and pads
 
 - With *Symbols in the game* on *Automatic*, a key held down for good (one stuck, or a virtual
   key an RGB or macro program keeps pressed) no longer turns the button prompts back to the
   keyboard's every time the pad is let go: only a key pressed anew does.
+- When no frame begins for a while (the game waiting on its own streaming), its watchdog is fed
+  for up to two minutes instead of ending the game after 30 seconds. A game that has really
+  stopped still ends with its crash screen, half a minute after those two minutes
+  (`WHISKEY_STALL_FEED_S`, in seconds; `0` goes back).
 
 > Ideas from VODKA's open pull requests, written again for Whiskey. Built and unit-tested; **not
 > yet played in the game**.
