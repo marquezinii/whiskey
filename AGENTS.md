@@ -84,6 +84,13 @@ state of most layer changes, and the reviewer needs to know it.
 - Tests are named as sentences (`a_package_takes_the_place_of_this_version`), and pure logic
   gets them.
 
+## When goals pull apart
+
+In this order: the picture and the world as the console has them, then running correctly, then
+even frame times, then using less of the PC, then the frame rate. A gain in frame rate that costs
+detail the console shows is no gain unless the player chooses it (a preset, an option). What the
+layer does that is less than the console's, it says, in a comment and where the player can see it.
+
 ## Where things are decided
 
 `GOVERNANCE.md` says who decides what. When a task is unclear, a choice trades one group of

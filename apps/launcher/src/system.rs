@@ -117,6 +117,17 @@ mirror_quality = low
 texture_quality = low
 ";
 
+/// The game's settings QUALITY starts with: the render size the game itself uses on both consoles,
+/// two thirds of the output's each way, which DLSS and FSR call Quality. The layer's own default is
+/// half (Performance), which renders some 56% of the console's pixels and picks texture levels for
+/// that smaller size; a PC with room to spare gets the console's picture.
+const QUALITY_SETTINGS: &str = "\
+; Written by the launcher for a PC with more than 8 GB of video memory and 16 GB of RAM. The menu
+; in the game (F10) changes any of it and adds the other options here.
+[picture]
+upscaler_mode = quality
+";
+
 /// The game's settings a preset holds, as section, key and value: `default` is the game's own.
 const BALANCED_KEYS: [(&str, &str, &str); 4] = [
     ("untested", "directional_shadow_quality", "low"),
@@ -134,7 +145,7 @@ const QUALITY_KEYS: [(&str, &str, &str); 4] = [
     ("untested", "directional_shadow_quality", "default"),
     ("untested", "mirror_quality", "default"),
     ("untested", "texture_quality", "default"),
-    ("picture", "upscaler_mode", "default"),
+    ("picture", "upscaler_mode", "quality"),
 ];
 
 impl Preset {
@@ -191,12 +202,11 @@ impl Preset {
         })
     }
 
-    /// The layer's settings file for the title to start with, where it has none: none for QUALITY
-    /// (the game's own).
+    /// The layer's settings file for the title to start with, where it has none.
     pub fn title_settings(self) -> Option<&'static str> {
         match self {
             Preset::Light | Preset::Balanced => Some(BALANCED_SETTINGS),
-            Preset::Quality => None,
+            Preset::Quality => Some(QUALITY_SETTINGS),
         }
     }
 
@@ -447,7 +457,7 @@ mod tests {
         Preset::Light.apply(&mut o);
         assert_eq!((o.resolution.as_deref(), o.fast_math), (Some("1664x936"), 1));
         assert!(Preset::Balanced.title_settings().unwrap().contains("\ntexture_quality = low\n"));
-        assert_eq!(Preset::Quality.title_settings(), None);
+        assert!(Preset::Quality.title_settings().unwrap().contains("\n[picture]\nupscaler_mode = quality\n"));
     }
 
     #[test]
