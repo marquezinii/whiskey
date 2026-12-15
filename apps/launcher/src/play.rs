@@ -1,0 +1,378 @@
+//! Starting the game: the layer's program with the switches and arguments the package's
+//! `launch.ps1` gave it, from `options.ini`, and nothing taken over from where the launcher was
+//! started. The layer translates the game's shaders as the game asks for them (the first starts'
+//! loads are long) and shows how far its pipelines are at the top of the picture.
+
+use crate::find::GAME_EXE;
+use crate::libraries::{SETS, missing};
+use crate::options::{Options, game_frame_rate};
+use std::ffi::OsString;
+use std::io::Write;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+
+/// No console window for the layer (`CREATE_NO_WINDOW`).
+const NO_WINDOW: u32 = 0x0800_0000;
+
+/// Where the launcher's files are: beside it, the layer's program and its files in `bin\` (a
+/// package), or the layer beside it (a build tree).
+#[derive(Clone, Debug)]
+pub struct Layout {
+    pub here: PathBuf,
+    pub bin: PathBuf,
+    pub layer: PathBuf,
+}
+
+impl Layout {
+    pub fn find(here: &Path) -> Option<Layout> {
+        let layer = [here.join("bin").join("yotikz.exe"), here.join("yotikz.exe")].into_iter().find(|p| p.is_file())?;
+        let bin = layer.parent()?.to_path_buf();
+        Some(Layout { here: here.to_path_buf(), bin, layer })
+    }
+
+    pub fn options(&self) -> PathBuf {
+        self.here.join("options.ini")
+    }
+
+    pub fn bindings(&self) -> PathBuf {
+        self.here.join("bindings.ini")
+    }
+
+    pub fn logs(&self) -> PathBuf {
+        self.here.join("logs")
+    }
+
+    pub fn log(&self) -> PathBuf {
+        self.logs().join("play.log")
+    }
+
+    pub fn data(&self) -> PathBuf {
+        self.here.join("data")
+    }
+}
+
+/// A card with less video memory than this gets a stream budget of its own unless one was chosen
+/// ([`stream_budget`]): 3000 MB, or 2500 with frame generation.
+const ROOMY_MB: u64 = 10 * 1024;
+pub const SMALL_CARD_BUDGET_MB: u64 = 3000;
+pub const FRAME_GENERATION_BUDGET_MB: u64 = 2500;
+
+/// The game's stream budget a start asks for: the one chosen, else on a card of less than 10 GB of
+/// video memory (`vram_mb`, when known) 3000 MB, and 2500 MB with frame generation on at the
+/// start (`frame_generation`). The game's own (3977 MB as a Series S) left an 8 GB card past its
+/// budget: in one run (RTX 4060, 1920x1080) Streamline counted 6,891 MB in use of a 6,811 MB
+/// budget with frame generation off, which Windows meets by moving memory to the PC's, and
+/// 7,008 MB when the menu turned frame generation on, which then generated nothing (out of video
+/// memory). At 2500 MB a run with frame generation on had neither, and no freeze. A number at or
+/// above the game's own (4000 and up in the app) gives the game its own.
+pub fn stream_budget(o: &Options, vram_mb: Option<u64>, frame_generation: bool) -> Option<u64> {
+    o.stream_budget.or_else(|| {
+        vram_mb.filter(|&mb| mb < ROOMY_MB).map(|_| if frame_generation { FRAME_GENERATION_BUDGET_MB } else { SMALL_CARD_BUDGET_MB })
+    })
+}
+
+/// The layer's arguments for the game at `exe`, on a card of `vram_mb` of video memory, with
+/// frame generation on at the start or not.
+pub fn args(o: &Options, exe: &Path, vram_mb: Option<u64>, frame_generation: bool) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec!["run".into(), exe.into(), "--execute".into()];
+    if o.series_s {
+        args.extend(["--console".into(), "series-s".into()]);
+    }
+    if let Some(mb) = stream_budget(o, vram_mb, frame_generation) {
+        args.extend(["--stream-budget".into(), mb.to_string().into()]);
+    }
+    args.push("--".into());
+    if !o.intro {
+        // The game's own: its intro video skipped.
+        args.push("-skipToIIS".into());
+    }
+    args
+}
+
+/// The layer's switches: its folders, the frame-rate cap (the game's step, and the layer's clock's
+/// cap for one between its steps), the output size, DLSS's and FSR's
+/// folders (Streamline's, `bin\streamline`, it finds by itself), the add-ons owned, the
+/// bindings of mouse and keyboard, and on an AMD card (`amd`) its shaders made as for NVIDIA's.
+pub fn env(l: &Layout, o: &Options, amd: bool) -> Vec<(&'static str, OsString)> {
+    let mut env: Vec<(&'static str, OsString)> = vec![
+        ("YOTIKZ_CACHE_DIR", l.here.join("cache").into()),
+        ("YOTIKZ_DATA_DIR", l.data().into()),
+        ("YOTIKZ_FRAME_RATE", game_frame_rate(o.frame_rate).to_string().into()),
+    ];
+    if game_frame_rate(o.frame_rate) != o.frame_rate {
+        env.push(("YOTIKZ_FRAME_CAP", o.frame_rate.to_string().into()));
+    }
+    if let Some(size) = &o.resolution {
+        env.push(("YOTIKZ_RESOLUTION", size.into()));
+    }
+    env.push(("YOTIKZ_DLSS_PATH", l.bin.join("dlss").into()));
+    env.push(("YOTIKZ_FSR_PATH", l.bin.join("fsr").into()));
+    let owned = o.owned_ids();
+    if !owned.is_empty() {
+        env.push(("YOTIKZ_OWNED", owned.join(",").into()));
+    }
+    if o.mouse_keyboard && l.bindings().is_file() {
+        env.push(("YOTIKZ_MNK_BINDINGS", l.bindings().into()));
+    }
+    if o.fast_math > 0 {
+        env.push(("YOTIKZ_FAST_MATH", o.fast_math.min(2).to_string().into()));
+    }
+    if o.fullscreen {
+        env.push(("YOTIKZ_FULLSCREEN", "1".into()));
+    }
+    if !o.ray_tracing {
+        env.push(("YOTIKZ_RAY_TRACING", "0".into()));
+    }
+    if amd && o.amd_compatibility {
+        env.push(("YOTIKZ_HOST_MAX_WAVE", "32".into()));
+    }
+    // On an AMD card the runtime keeps each list's commands and how far the card came in them
+    // (device-removed data), so a card that stops answering names in the log what it stood in.
+    if amd {
+        env.push(("YOTIKZ_D3D12_DRED", "1".into()));
+    }
+    if o.shader_wait_needed {
+        env.push(("YOTIKZ_SHADER_WAIT", "needed".into()));
+    }
+    env
+}
+
+/// The layer's marks of the pipelines it is making (its `pipeline/crashed.rs`): 64 slots of 128
+/// bytes in `cache\pipelines\compiling.slots`, a slot's first byte 2 for one the graphics driver's
+/// compiler crashed on, which the next start leaves out.
+const SLOT: usize = 128;
+const CRASHED: u8 = 2;
+
+/// Whether the game's last run ended in the graphics driver's compiler: starting it again goes on
+/// without that pipeline.
+pub fn driver_crashed(l: &Layout) -> bool {
+    let slots = l.here.join("cache").join("pipelines").join("compiling.slots");
+    std::fs::read(slots).is_ok_and(|bytes| bytes.chunks_exact(SLOT).any(|slot| slot[0] == CRASHED))
+}
+
+/// The layer's switches for measuring and trying, taken over from the launcher's own environment:
+/// where the card's time goes (`YOTIKZ_CARD_TIMES`), the log's filter, the performance panel from
+/// the start, and the title's recording threads (`YOTIKZ_SUBRENDER_WORKERS`; at the title's own 5
+/// its asynchronous compute stays on).
+const MEASURES: [&str; 4] = ["YOTIKZ_CARD_TIMES", "YOTIKZ_LOG", "YOTIKZ_PERF_OVERLAY", "YOTIKZ_SUBRENDER_WORKERS"];
+
+/// Starts the game, its output in `logs\play.log` (written anew each start, after a heading that
+/// says what it was started with).
+pub fn start(l: &Layout, o: &Options, vram_mb: Option<u64>, amd: bool) -> Result<Child, String> {
+    let exe = Path::new(&o.game_dir).join(GAME_EXE);
+    if !exe.is_file() {
+        return Err(format!("The game is not at {}.", exe.display()));
+    }
+    // Without the Agility SDK's runtime the layer makes no device.
+    let core = l.bin.join("D3D12").join("D3D12Core.dll");
+    if !core.is_file() {
+        return Err(format!("{} is missing: unpack the whole package again.", core.display()));
+    }
+    // Frame generation on at the start: written in the game's settings as the menu would, so the
+    // menu (F10) still turns it off. On also when the menu turned it on last time.
+    if o.frame_generation {
+        // One generated to each frame of the game's: the most an RTX 40 card's DLSS, and FSR, make.
+        crate::system::set_title_setting(&l.data(), Path::new(&o.game_dir), "picture", "frame_generation", "2x")?;
+    }
+    let frame_generation = o.frame_generation
+        || crate::system::title_setting(&l.data(), Path::new(&o.game_dir), "frame_generation")
+            .is_some_and(|v| !matches!(v.to_ascii_lowercase().as_str(), "" | "off" | "default" | "0"));
+    if o.mouse_keyboard && !l.bindings().is_file() {
+        std::fs::write(l.bindings(), DEFAULT_BINDINGS).map_err(|e| format!("{} could not be written: {e}", l.bindings().display()))?;
+    }
+    for dir in [l.here.join("cache"), l.data(), l.logs()] {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{} could not be made: {e}", dir.display()))?;
+    }
+    let mut log = std::fs::File::create(l.log()).map_err(|e| format!("{} could not be opened: {e}", l.log().display()))?;
+    let absent: Vec<&str> = SETS.iter().filter(|s| !missing(&l.bin, s).is_empty()).map(|s| s.name).collect();
+    let owned = if o.licenses.is_empty() { "none".to_owned() } else { o.licenses.join(", ") };
+    let _ = writeln!(
+        log,
+        "launcher       game {}, as an Xbox Series {}\nlauncher       {} frames a second, output size {}, stream budget {}, add-ons owned: {owned}",
+        exe.display(),
+        if o.series_s { "S" } else { "X" },
+        o.frame_rate,
+        o.resolution.as_deref().unwrap_or("default"),
+        stream_budget(o, vram_mb, frame_generation).map_or_else(|| "default".to_owned(), |mb| mb.to_string()),
+    );
+    if !absent.is_empty() {
+        let _ = writeln!(log, "launcher       not in bin\\: {} (the game runs without them)", absent.join(", "));
+    }
+    if amd {
+        let made = if o.amd_compatibility { "as for NVIDIA's, in waves of 32 lanes" } else { "in AMD's waves of 64 lanes" };
+        let _ = writeln!(log, "launcher       an AMD card: shaders made {made} (amd_compatibility)");
+    }
+    let err = log.try_clone().map_err(|e| format!("{} could not be opened: {e}", l.log().display()))?;
+    let mut play = Command::new(&l.layer);
+    // Only the switches set here, and the layer's measurements ([`MEASURES`]): none else taken over
+    // from where the launcher was started.
+    for (name, _) in std::env::vars_os() {
+        let upper = name.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with("YOTIKZ_") && !MEASURES.contains(&upper.as_str()) {
+            play.env_remove(name);
+        }
+    }
+    play.envs(env(l, o, amd))
+        .current_dir(&l.here)
+        .args(args(o, &exe, vram_mb, frame_generation))
+        .creation_flags(NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(log)
+        .stderr(err)
+        .spawn()
+        .map_err(|e| format!("The game could not be started: {e}"))
+}
+
+/// `bindings.ini` as the layer's package came with it.
+pub const DEFAULT_BINDINGS: &str = "\
+# Edit while the game is closed, or save for your next launch.
+# Multiple keys for one button are separated by commas. Mouse1 = left, Mouse2 = right.
+# A-Z, 0-9, named keys below, or Windows virtual key codes such as 0xA2.
+# WheelUp and WheelDown are the mouse wheel: each notch is one short press (about 70 ms,
+# 40 ms apart when queued), e.g. \"DpadUp = Up, WheelUp\". Bound to nothing by default.
+# Sensitivity is stick deflection per cursor pixel over an 8 ms polling interval.
+# LookUp, LookDown, LookLeft and LookRight push the right stick from keys (the mouse still
+# looks), e.g. \"LookUp = I\". Bound to nothing by default.
+Sensitivity = 0.135
+# NativeAim = 1 aims 1:1 through the game's own camera (raw mouse, no stick acceleration);
+# 0 uses the right stick as above. AimSensitivity is radians per mouse count (0.00005 to 0.05).
+# InvertY = 1 swaps up and down for the 1:1 aim.
+NativeAim = 1
+AimSensitivity = 0.0015
+InvertY = 0
+# MenuMouse = 1 shows the cursor on the game's menus and map: hover selects, left click = A,
+# right click = B, wheel = up/down; on the map drag to pan, wheel zooms, click sets a waypoint.
+MenuMouse = 1
+MoveUp = W
+MoveDown = S
+MoveLeft = A
+MoveRight = D
+# Sprint: held while moving, sprints as SprintMode says: click (LS clicked once as you start
+# moving), hold (LS held in), tap (A tapped over and over) or holda (A held).
+Sprint = Shift
+SprintMode = click
+RT = Mouse1
+LT = Mouse2
+A = Enter
+B = R, Backspace
+X = Space
+Y = F
+LB = Tab
+RB = Q
+LS = Ctrl
+RS = Mouse3
+Menu = Esc
+View = V
+DpadUp = Up
+DpadDown = Down
+DpadLeft = Left
+DpadRight = Right
+";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout() -> Layout {
+        let here = PathBuf::from("D:\\yotikz");
+        Layout { bin: here.join("bin"), layer: here.join("bin").join("yotikz.exe"), here }
+    }
+
+    fn strings(v: Vec<OsString>) -> Vec<String> {
+        v.into_iter().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    /// As `launch.ps1` passed them, from `series-x.cmd` / `series-s.cmd` and `-Intro`.
+    #[test]
+    fn the_arguments_are_the_package_scripts() {
+        let exe = PathBuf::from("D:\\title").join(GAME_EXE);
+        let path = exe.to_string_lossy().into_owned();
+        let o = Options::default();
+        assert_eq!(strings(args(&o, &exe, None, false)), ["run", &path, "--execute", "--", "-skipToIIS"]);
+        let s = Options { series_s: true, stream_budget: Some(2000), intro: true, ..Options::default() };
+        assert_eq!(
+            strings(args(&s, &exe, None, false)),
+            ["run", &path, "--execute", "--console", "series-s", "--stream-budget", "2000", "--"]
+        );
+    }
+
+    #[test]
+    fn an_8_gb_card_keeps_under_its_budget() {
+        let o = Options::default();
+        assert_eq!(stream_budget(&o, Some(8000), false), Some(SMALL_CARD_BUDGET_MB));
+        assert_eq!(stream_budget(&o, Some(8000), true), Some(FRAME_GENERATION_BUDGET_MB), "frame generation needs more room");
+        assert_eq!(stream_budget(&o, Some(16_000), true), None, "a 16 GB card has room");
+        assert_eq!(stream_budget(&o, None, true), None, "the card not known yet");
+        let chosen = Options { stream_budget: Some(6000), ..o.clone() };
+        assert_eq!(stream_budget(&chosen, Some(8000), true), Some(6000), "a budget chosen is kept");
+        // Frame generation is the game's setting, which its menu changes: never fixed by a variable.
+        let fg = Options { frame_generation: true, ..o };
+        let env: Vec<&str> = env(&layout(), &fg, false).into_iter().map(|(k, _)| k).collect();
+        assert!(!env.contains(&"YOTIKZ_FRAME_GENERATION"));
+    }
+
+    #[test]
+    fn the_switches_are_the_package_scripts() {
+        let l = layout();
+        let o = Options {
+            frame_rate: 30,
+            resolution: Some("1920x1080".to_owned()),
+            licenses: vec!["vcp".to_owned()],
+            mouse_keyboard: false,
+            ..Options::default()
+        };
+        let env: Vec<(&str, String)> = env(&l, &o, false).into_iter().map(|(k, v)| (k, v.to_string_lossy().into_owned())).collect();
+        let get = |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("YOTIKZ_CACHE_DIR"), Some("D:\\yotikz\\cache"));
+        assert_eq!(get("YOTIKZ_DATA_DIR"), Some("D:\\yotikz\\data"));
+        assert_eq!(get("YOTIKZ_FRAME_RATE"), Some("30"));
+        assert_eq!(get("YOTIKZ_FRAME_CAP"), None, "30 is a step of the game's");
+        assert_eq!(get("YOTIKZ_RESOLUTION"), Some("1920x1080"));
+        assert_eq!(get("YOTIKZ_DLSS_PATH"), Some("D:\\yotikz\\bin\\dlss"));
+        assert_eq!(get("YOTIKZ_FSR_PATH"), Some("D:\\yotikz\\bin\\fsr"));
+        assert_eq!(get("YOTIKZ_OWNED"), Some("9PLVSSH8849X"));
+        assert_eq!(get("YOTIKZ_MNK_BINDINGS"), None, "mouse and keyboard off");
+        let plain: Vec<&str> = super::env(&l, &Options::default(), false).into_iter().map(|(k, _)| k).collect();
+        assert!(!plain.contains(&"YOTIKZ_RESOLUTION") && !plain.contains(&"YOTIKZ_OWNED"));
+        let fifty = Options { frame_rate: 50, ..Options::default() };
+        let env: Vec<(&str, String)> = super::env(&l, &fifty, false).into_iter().map(|(k, v)| (k, v.to_string_lossy().into_owned())).collect();
+        let get = |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
+        assert_eq!((get("YOTIKZ_FRAME_RATE"), get("YOTIKZ_FRAME_CAP")), (Some("60"), Some("50")));
+    }
+
+    #[test]
+    fn the_default_bindings_name_no_game() {
+        assert!(DEFAULT_BINDINGS.contains("\nMoveUp = W\n"));
+    }
+
+    #[test]
+    fn an_amd_card_gets_waves_of_32() {
+        let l = layout();
+        let wave = |o: &Options, amd: bool| {
+            env(&l, o, amd).into_iter().find(|(k, _)| *k == "YOTIKZ_HOST_MAX_WAVE").map(|(_, v)| v.to_string_lossy().into_owned())
+        };
+        let o = Options::default();
+        assert_eq!(wave(&o, true).as_deref(), Some("32"));
+        assert_eq!(wave(&o, false), None, "another card's own");
+        let off = Options { amd_compatibility: false, ..o };
+        assert_eq!(wave(&off, true), None, "AMD's own waves when asked for");
+    }
+
+    #[test]
+    fn a_slot_marked_crashed_is_the_drivers_crash() {
+        let here = std::env::temp_dir().join(format!("launcher-play-slots-{}", std::process::id()));
+        let dir = here.join("cache").join("pipelines");
+        std::fs::create_dir_all(&dir).unwrap();
+        let l = Layout { bin: here.join("bin"), layer: here.join("bin").join("yotikz.exe"), here: here.clone() };
+        assert!(!driver_crashed(&l), "no file");
+        let mut slots = vec![0u8; 64 * SLOT];
+        slots[SLOT] = 1;
+        std::fs::write(dir.join("compiling.slots"), &slots).unwrap();
+        assert!(!driver_crashed(&l), "a pipeline being made when the game was closed");
+        slots[5 * SLOT] = CRASHED;
+        std::fs::write(dir.join("compiling.slots"), &slots).unwrap();
+        assert!(driver_crashed(&l));
+        let _ = std::fs::remove_dir_all(&here);
+    }
+}
