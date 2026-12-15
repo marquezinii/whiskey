@@ -1,5 +1,6 @@
 //! The memory the layer takes on the host device, by pool: what each pool
-//! holds now, in every build, for a log line ([`second`]) and the
+//! holds now, in every build, for a log line ([`second`], written by a
+//! thread of its own unless `WHISKEY_MEMORY_LOOK_ASIDE=0`) and the
 //! performance panel (`crate::overlay::perf`).
 //!
 //! A pool is a purpose, as one tuning memory names it ([`Pool`]); the
@@ -376,9 +377,37 @@ static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
-/// Once a second (the frame line's): writes the account's line every
-/// [`EVERY`], and at once when the card's use first passes its budget.
+/// Once a second (the frame line's): [`look`], by a thread of its own
+/// (`crate::perf_flags::memory_look_aside`), or here.
+///
+/// From larp-amd pull request 1438 (iceboerg00/larp-amd, GPL-3.0).
 pub(crate) fn second() {
+    if !crate::perf_flags::memory_look_aside() {
+        return look();
+    }
+    // One look waits at most: a second that finds one waiting adds none,
+    // and the thread that presents never waits for the look.
+    static ASK: OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = OnceLock::new();
+    let ask = ASK.get_or_init(|| {
+        let (ask, asked) = std::sync::mpsc::sync_channel(1);
+        let looks = move || {
+            while asked.recv().is_ok() {
+                look();
+            }
+        };
+        std::thread::Builder::new().name("whiskey-memory-look".into()).spawn(looks).ok().map(|_| ask)
+    });
+    match ask {
+        Some(ask) => _ = ask.try_send(()),
+        // No thread could be made: the look is made here, as before.
+        None => look(),
+    }
+}
+
+/// Writes the account's line every [`EVERY`], and at once when the card's
+/// use first passes its budget. What it reads is shared by every thread
+/// (atomics and locks, none of them the presenting thread's own).
+fn look() {
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host().and_then(|h| h.video_memory_groups());

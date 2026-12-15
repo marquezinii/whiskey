@@ -2,11 +2,41 @@
 //! once, when the code it switches first asks.
 //!
 //! Ported from larp (larpcity/larp, commits 79a3a467 and 7404959e),
-//! GPL-3.0-or-later: the file's one switch so far and its tests. larp reads
-//! it through a parser its core crate shares; this crate has none, so the
-//! words are matched here.
+//! GPL-3.0-or-later: [`opt_record_priority`] and its tests. larp reads it
+//! through a parser its core crate shares; this crate has none, so the
+//! words are matched here ([`switch_on`] for the plain on-or-off ones).
 
 use std::sync::OnceLock;
+
+/// Whether a switch's value turns it on: anything but `0`, `off`, `false`
+/// or blanks, whatever the case and with the blanks around it left out
+/// (`set WHISKEY_X=0 ` in a `.cmd` keeps the blank).
+pub(crate) fn switch_on(value: &str) -> bool {
+    !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "")
+}
+
+/// [`switch_on`] for the environment variable `name`; `unset` where it is
+/// not set.
+pub(crate) fn switch(name: &str, unset: bool) -> bool {
+    std::env::var_os(name).map_or(unset, |v| switch_on(&v.to_string_lossy()))
+}
+
+/// The once-a-second look at the card's memory (`crate::hostmem::second`)
+/// is made by a thread of its own (`WHISKEY_MEMORY_LOOK_ASIDE`, on unless
+/// `0` or `off`). It asks the system for the memory's budget and use, and
+/// on the presenting thread, right behind a present, that took 3.5 to 4 ms
+/// in about half of the seconds and once 16.5 ms (larp-amd's measurement,
+/// not this tree's). Off: the presenting thread asks, as before.
+pub(crate) fn memory_look_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = switch("WHISKEY_MEMORY_LOOK_ASIDE", true);
+        if !on {
+            tracing::info!("card memory: looked at once a second by the presenting thread (WHISKEY_MEMORY_LOOK_ASIDE)");
+        }
+        on
+    })
+}
 
 /// `WHISKEY_RECORD_PRIORITY` (opt-in): 1 (`1`, `on` or `highest`) raises
 /// the title's recording threads to `THREAD_PRIORITY_HIGHEST`
@@ -76,7 +106,17 @@ fn record_priority_text(mode: u8) -> Option<&'static str> {
 mod tests {
     use std::ffi::OsStr;
 
-    use super::{record_priority_mode, record_priority_text};
+    use super::{record_priority_mode, record_priority_text, switch_on};
+
+    #[test]
+    fn a_switch_is_off_for_zero_off_false_and_blanks_and_on_otherwise() {
+        for off in ["0", "off", "OFF", "false", "", " 0 ", "0 ", "Off\r\n"] {
+            assert!(!switch_on(off), "{off:?}");
+        }
+        for on in ["1", "on", "true", "yes", " 1", "2"] {
+            assert!(switch_on(on), "{on:?}");
+        }
+    }
 
     #[test]
     fn record_priority_is_opt_in() {
