@@ -13678,6 +13678,8 @@ impl Host {
                 let called = std::time::Instant::now();
                 let (interval, flags) = present_params();
                 leave_dxgi_fullscreen(&p.swap_chain);
+                // After the frame's Streamline tags (`crate::dlssfg`).
+                crate::reflex::present_start();
                 presented(p.swap_chain.Present(interval, flags));
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());

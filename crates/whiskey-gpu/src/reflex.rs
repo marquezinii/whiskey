@@ -491,9 +491,33 @@ pub(crate) fn present_begin() -> u64 {
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
     mark(api, frame, Kind::SubmitEnd);
-    mark(api, frame, Kind::PresentStart);
+    if matches!(api, Backend::Streamline) {
+        // Through Streamline the present start is marked at the swap
+        // chain's Present ([`present_start`]), after the frame's tags and
+        // constants (`crate::dlssfg`'s `streamline_frame`): a frame
+        // generator that maps Streamline's frames to its own by the
+        // present-start marker then has the frame's inputs first.
+        START.store(frame, Relaxed);
+    } else {
+        mark(api, frame, Kind::PresentStart);
+    }
     PRESENTING.store(frame, Relaxed);
     frame
+}
+
+/// The frame whose present start [`present_begin`] left to
+/// [`present_start`] (0: none).
+static START: AtomicU64 = AtomicU64::new(0);
+
+/// Right before the swap chain's Present, after the frame's Streamline
+/// tags: the present start [`present_begin`] left (through Streamline only).
+pub(crate) fn present_start() {
+    let frame = START.swap(0, Relaxed);
+    if frame != 0
+        && let Some(api) = api()
+    {
+        mark(api, frame, Kind::PresentStart);
+    }
 }
 
 /// The present [`present_begin`] opened has been made.
@@ -502,6 +526,12 @@ pub(crate) fn present_end(frame: u64) {
     if frame != 0
         && let Some(api) = api()
     {
+        // A present that did not reach the swap chain's Present (the
+        // layer's own frame generation shows it, or there was nothing to
+        // show) still has its start before its end.
+        if START.compare_exchange(frame, 0, Relaxed, Relaxed).is_ok() {
+            mark(api, frame, Kind::PresentStart);
+        }
         mark(api, frame, Kind::PresentEnd);
     }
 }
