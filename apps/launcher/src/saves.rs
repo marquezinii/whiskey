@@ -1,12 +1,12 @@
 //! Saves from another launcher: the game's saves another install of the layer kept (larp's, an
-//! earlier Yotikz's, another fork's), found on this PC or in a folder the user picks, copied into
+//! earlier Whiskey's, another fork's), found on this PC or in a folder the user picks, copied into
 //! this install's so the game goes on where it was left.
 //!
 //! Every install of the layer keeps them alike, in its data folder: `saves\<player>\<service
 //! configuration>\<container>`, the configuration's folder named after the title (as
 //! `00000000-0000-0000-0000-00007952987a`). A container is a folder of versions (`v<N>\`, the
 //! highest the container, its `manifest` holding the container's name) or, from older builds, of
-//! one file per blob, which the layer moves to versions on sight (`yotikz_hle` xgamesave). A
+//! one file per blob, which the layer moves to versions on sight (`whiskey_hle` xgamesave). A
 //! container is the same one in two installs by that name, whatever its folder is called.
 //!
 //! An import puts each container the other install has in place of this one's of the same name,
@@ -19,7 +19,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-/// The layer's player (`yotikz_hle` xuser `XUID`), whose folder the game reads.
+/// The layer's player (`whiskey_hle` xuser `XUID`), whose folder the game reads.
 const PLAYER: &str = "0009000000000001";
 
 /// The game's title id, where its folder's manifest cannot be read (not found yet).
@@ -329,7 +329,7 @@ mod tests {
         // The older layout: a folder per container named by its name, a file per blob.
         std::fs::create_dir_all(other.join("Player")).unwrap();
         std::fs::write(other.join("Player").join("blob"), b"player").unwrap();
-        let mine = ours(&root.join("yotikz").join("data"), ID);
+        let mine = ours(&root.join("whiskey").join("data"), ID);
         container(&mine, "SARC0015~f3ad35e1a05a7da0", "SARC0015", 67, b"older");
         container(&mine, "Player~333dc56ddffd8ea0", "Player", 40, b"older player");
         container(&mine, "SARC0016~0000000000000000", "SARC0016", 3, b"a slot the other has not");

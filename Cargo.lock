@@ -767,7 +767,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
 
 [[package]]
-name = "yotikz"
+name = "whiskey"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -778,17 +778,17 @@ dependencies = [
  "tracing",
  "walkdir",
  "windows-sys",
- "yotikz-core",
- "yotikz-game",
- "yotikz-hle",
- "yotikz-loader",
- "yotikz-pe",
- "yotikz-shader",
- "yotikz-tracy",
+ "whiskey-core",
+ "whiskey-game",
+ "whiskey-hle",
+ "whiskey-loader",
+ "whiskey-pe",
+ "whiskey-shader",
+ "whiskey-tracy",
 ]
 
 [[package]]
-name = "yotikz-core"
+name = "whiskey-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -797,11 +797,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "yotikz-formats"
+name = "whiskey-formats"
 version = "0.1.0"
 
 [[package]]
-name = "yotikz-game"
+name = "whiskey-game"
 version = "0.1.0"
 dependencies = [
  "memchr",
@@ -809,7 +809,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "yotikz-gpu"
+name = "whiskey-gpu"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -818,15 +818,15 @@ dependencies = [
  "tracing",
  "windows",
  "windows-sys",
- "yotikz-formats",
- "yotikz-pipeline",
- "yotikz-shader",
- "yotikz-tracy",
+ "whiskey-formats",
+ "whiskey-pipeline",
+ "whiskey-shader",
+ "whiskey-tracy",
  "zlib-rs",
 ]
 
 [[package]]
-name = "yotikz-hle"
+name = "whiskey-hle"
 version = "0.1.0"
 dependencies = [
  "blake3",
@@ -834,17 +834,17 @@ dependencies = [
  "opus-pure",
  "tracing",
  "windows-sys",
- "yotikz-formats",
- "yotikz-game",
- "yotikz-gpu",
- "yotikz-loader",
- "yotikz-pe",
- "yotikz-tracy",
+ "whiskey-formats",
+ "whiskey-game",
+ "whiskey-gpu",
+ "whiskey-loader",
+ "whiskey-pe",
+ "whiskey-tracy",
  "zlib-rs",
 ]
 
 [[package]]
-name = "yotikz-launcher"
+name = "whiskey-launcher"
 version = "0.1.0"
 dependencies = [
  "windows",
@@ -852,7 +852,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "yotikz-loader"
+name = "whiskey-loader"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -861,13 +861,13 @@ dependencies = [
  "thiserror",
  "tracing",
  "windows-sys",
- "yotikz-core",
- "yotikz-pe",
- "yotikz-tracy",
+ "whiskey-core",
+ "whiskey-pe",
+ "whiskey-tracy",
 ]
 
 [[package]]
-name = "yotikz-pe"
+name = "whiskey-pe"
 version = "0.1.0"
 dependencies = [
  "object",
@@ -875,30 +875,30 @@ dependencies = [
 ]
 
 [[package]]
-name = "yotikz-pipeline"
+name = "whiskey-pipeline"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
  "tracing",
- "yotikz-core",
- "yotikz-tracy",
+ "whiskey-core",
+ "whiskey-tracy",
 ]
 
 [[package]]
-name = "yotikz-shader"
+name = "whiskey-shader"
 version = "0.1.0"
 dependencies = [
  "blake3",
  "thiserror",
  "windows",
  "windows-sys",
- "yotikz-tracy",
+ "whiskey-tracy",
  "zlib-rs",
 ]
 
 [[package]]
-name = "yotikz-tracy"
+name = "whiskey-tracy"
 version = "0.1.0"
 dependencies = [
  "tracy-client",

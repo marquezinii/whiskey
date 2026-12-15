@@ -15,13 +15,13 @@
 
 ## Average PCs
 
-<!-- Yotikz is made for 8 GB graphics cards and 16 GB of RAM. Does this change the video
+<!-- Whiskey is made for 8 GB graphics cards and 16 GB of RAM. Does this change the video
 memory, RAM or CPU time used? By how much? Write "no change" if it does not. -->
 
 ## Checklist
 
 - [ ] One change, on a branch from the latest `main`.
 - [ ] Nothing from any game in the diff.
-- [ ] `cargo build --release -p yotikz -p yotikz-launcher` and `cargo test -p yotikz-launcher` pass.
+- [ ] `cargo build --release -p whiskey -p whiskey-launcher` and `cargo test -p whiskey-launcher` pass.
 - [ ] New or changed switches are described where they are read.
 - [ ] I searched the open pull requests for the same problem and files. Related: <!-- #N or "none found" -->

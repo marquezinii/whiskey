@@ -1,4 +1,4 @@
-//! Puts the app's icon (`res/yotikz.ico`) in the program, as Explorer and the
+//! Puts the app's icon (`res/whiskey.ico`) in the program, as Explorer and the
 //! window show it: a resource file written here (the icon's images as
 //! `RT_ICON` resources and their directory as `RT_GROUP_ICON` 1, the format
 //! `rc.exe` writes) and handed to the linker, which takes `.res` files as
@@ -11,12 +11,12 @@ const ICON: u16 = 1;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=res/yotikz.ico");
+    println!("cargo:rerun-if-changed=res/whiskey.ico");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         return;
     }
-    let ico = std::fs::read("res/yotikz.ico").expect("res/yotikz.ico");
-    let res = resources(&ico).expect("res/yotikz.ico is not an icon file");
+    let ico = std::fs::read("res/whiskey.ico").expect("res/whiskey.ico");
+    let res = resources(&ico).expect("res/whiskey.ico is not an icon file");
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR")).join("icon.res");
     std::fs::write(&out, res).expect("the resource file");
     println!("cargo:rustc-link-arg-bins={}", out.display());

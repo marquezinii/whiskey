@@ -1,4 +1,4 @@
-//! Yotikz's app: one window, started with a double click, no terminal at any point.
+//! Whiskey's app: one window, started with a double click, no terminal at any point.
 //!
 //! - It finds the game's program by itself ([`find`]), sees this PC's graphics card and memory and
 //!   picks the settings it can take ([`system`]), fetches DLSS, Streamline and FSR when the user
@@ -11,7 +11,7 @@
 //!   F10, and the performance panel is F9.
 //! - The window is a launcher's: resizable and maximizable, a picture of the user's behind the home
 //!   page ([`picture`]: chosen, or dropped on the window), the title and PLAY over it.
-//! - Import: everything an earlier Yotikz kept, in one click (options, saves, game settings, key
+//! - Import: everything an earlier Whiskey kept, in one click (options, saves, game settings, key
 //!   bindings, background, DLSS and FSR, caches: [`transfer`]), also offered at a first start; or
 //!   the game's saves another launcher kept, found on this PC or in a folder picked ([`saves`]).
 //! - A light check of the install and the PC ([`check`]) on the home page's card, at the start and
@@ -60,7 +60,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 /// The app's name, on its window and its messages.
-const TITLE: &str = "Yotikz";
+const TITLE: &str = "Whiskey";
 /// The program's icon resource (`build.rs` puts it in).
 const ICON: u16 = 1;
 /// A game that ends with an error sooner than this did not start: its log is offered.
@@ -147,7 +147,7 @@ struct App {
     looking_for_saves: bool,
     /// Other launchers' saves the last search found, until the window offers them.
     saves_found: Option<Vec<saves::Found>>,
-    /// Earlier installs of Yotikz the last search found, until the window offers them.
+    /// Earlier installs of Whiskey the last search found, until the window offers them.
     earlier_found: Option<Vec<transfer::Earlier>>,
     /// The animation over the page, while it lasts.
     intro: Option<Showing>,
@@ -237,7 +237,7 @@ fn start() -> Result<(), String> {
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .ok_or("The app's own folder could not be found.")?;
     let layout =
-        Layout::find(&here).ok_or_else(|| format!("yotikz.exe is missing: it goes in bin\\ beside the app ({}).", here.display()))?;
+        Layout::find(&here).ok_or_else(|| format!("whiskey.exe is missing: it goes in bin\\ beside the app ({}).", here.display()))?;
     let options_text = std::fs::read_to_string(layout.options()).unwrap_or_default();
     let first_start = options_text.trim().is_empty();
     let options = Options::parse(&options_text).map_err(|why| {
@@ -395,7 +395,7 @@ fn set_driver() {
     });
 }
 
-/// Looks for an earlier Yotikz and for other launchers' saves on a thread of its own; the window
+/// Looks for an earlier Whiskey and for other launchers' saves on a thread of its own; the window
 /// offers what it found ([`offer_saves`]).
 fn import_saves() {
     let search = app(|a| {
@@ -407,7 +407,7 @@ fn import_saves() {
             return None;
         }
         a.looking_for_saves = true;
-        a.note = "Looking for an earlier Yotikz and other launchers' saves on this PC...".to_owned();
+        a.note = "Looking for an earlier Whiskey and other launchers' saves on this PC...".to_owned();
         let id = a.title();
         Some((a.layout.here.clone(), saves::ours(&a.layout.data(), id), saves::configuration(id)))
     });
@@ -425,7 +425,7 @@ fn import_saves() {
     });
 }
 
-/// Offers to bring everything from the earlier Yotikz last used, if one was found; else, or if
+/// Offers to bring everything from the earlier Whiskey last used, if one was found; else, or if
 /// declined, the newest saves the search found or a folder to pick, and imports the ones chosen.
 fn offer_saves(hwnd: HWND) {
     let earlier = app(|a| a.earlier_found.take().unwrap_or_default());
@@ -445,7 +445,7 @@ fn offer_saves(hwnd: HWND) {
             };
             let ask = format!(
                 "Saves of another launcher:\n\n{}\nlast saved {}, {} save files{others}\n\n\
-                 Copy them into Yotikz, so the game goes on where you stopped? Yotikz's own saves are \
+                 Copy them into Whiskey, so the game goes on where you stopped? Whiskey's own saves are \
                  kept aside first.\n\nYes: copy them.   No: choose another folder.   Cancel: nothing.",
                 f.install().display(),
                 saves::age(f.newest),
@@ -469,7 +469,7 @@ fn offer_saves(hwnd: HWND) {
                 "{} saves imported from {}: the game goes on from there.{}",
                 done.containers,
                 from.install().display(),
-                done.aside.map_or_else(String::new, |d| format!(" Yotikz's own are in data\\{}.", relative(&d))),
+                done.aside.map_or_else(String::new, |d| format!(" Whiskey's own are in data\\{}.", relative(&d))),
             ),
             Err(e) => format!("The saves could not be imported: {e}"),
         },
@@ -484,7 +484,7 @@ fn offer_transfer(hwnd: HWND, earlier: &[transfer::Earlier], saves_too: bool) ->
     let Some(e) = earlier.first() else { return Some(false) };
     let ask = if saves_too {
         format!(
-            "An earlier Yotikz is at:\n\n{}\nlast used {}.\n\nBring everything from it into this one: its options, saves and \
+            "An earlier Whiskey is at:\n\n{}\nlast used {}.\n\nBring everything from it into this one: its options, saves and \
              game settings, key bindings, background, DLSS and FSR, and its caches (moved, so the first start is short)? \
              This install's own saves are kept aside first.\n\nYes: bring everything.   No: only saves, from another \
              launcher.   Cancel: nothing.",
@@ -493,7 +493,7 @@ fn offer_transfer(hwnd: HWND, earlier: &[transfer::Earlier], saves_too: bool) ->
         )
     } else {
         format!(
-            "Update from your earlier Yotikz?\n\n{}\nlast used {}.\n\nEverything it kept comes into this new version: its \
+            "Update from your earlier Whiskey?\n\n{}\nlast used {}.\n\nEverything it kept comes into this new version: its \
              options, saves and game settings, key bindings, background, DLSS and FSR (copied), and its caches (moved, so \
              the shaders are not prepared again).",
             e.dir.display(),
@@ -583,7 +583,7 @@ fn pick_saves(hwnd: HWND, configuration: &str) -> Option<saves::Found> {
         return None;
     };
     let ask = format!(
-        "Saves found in {}:\nlast saved {}, {} save files.\n\nCopy them into Yotikz? Yotikz's own saves are kept aside first.",
+        "Saves found in {}:\nlast saved {}, {} save files.\n\nCopy them into Whiskey? Whiskey's own saves are kept aside first.",
         found.install().display(),
         saves::age(found.newest),
         found.containers,
@@ -1211,7 +1211,7 @@ unsafe fn paint(dc: HDC, w: i32, h: i32, a: &App) {
         SetBkMode(dc, 1);
         // A thin green line along the top, PLAY's colour, and the name.
         fill(dc, [0, 0, pw, 3], GREEN, 0);
-        text(dc, "YOTIKZ", [EDGE, 0, EDGE + 200, BAR_H], 20, 900, WHITE, DT_LEFT);
+        text(dc, "WHISKEY", [EDGE, 0, EDGE + 200, BAR_H], 20, 900, WHITE, DT_LEFT);
         let button = |at: [i32; 4], label: &str, hit: Hit| {
             shade(dc, at, WHITE, if hover == Some(hit) { 64 } else { 30 }, 8);
             text(dc, label, at, 14, 600, WHITE, DT_CENTER);
@@ -1222,7 +1222,7 @@ unsafe fn paint(dc: HDC, w: i32, h: i32, a: &App) {
                 button(g.saves, "Import", Hit::ImportSaves);
                 button(g.background, "Background", Hit::Background);
                 button(g.settings, "Settings", Hit::Settings);
-                text(dc, "YOTIKZ", g.title, 76, 900, WHITE, DT_LEFT);
+                text(dc, "WHISKEY", g.title, 76, 900, WHITE, DT_LEFT);
                 text(dc, "Compatibility layer, made for average PCs", g.subtitle, 17, 400, SOFT, DT_LEFT | DT_END_ELLIPSIS);
                 let (label, ready) = if a.running {
                     ("RUNNING", false)
@@ -1537,7 +1537,7 @@ fn set_background(chosen: PathBuf) {
     });
 }
 
-/// The first start: the update from an earlier Yotikz if one is found, and then what is new
+/// The first start: the update from an earlier Whiskey if one is found, and then what is new
 /// ([`intro`]); without one, what the app does. The other questions follow the animation
 /// ([`more_first_questions`]).
 fn first_questions(hwnd: HWND) {
@@ -1612,7 +1612,7 @@ fn more_first_questions(hwnd: HWND) {
         }
     }
     if driver == Some(Driver::NeedsAdmin) {
-        let ask = "Yotikz needs one setting in NVIDIA's driver for its program: a larger heap for shaders.\n\n\
+        let ask = "Whiskey needs one setting in NVIDIA's driver for its program: a larger heap for shaders.\n\n\
                    Only an administrator can write it, so Windows asks for administrator rights for this one step. \
                    Once written it stays with the driver.\n\nWrite it now?";
         if message(hwnd, ask, MB_ICONQUESTION) == IDYES {
@@ -1853,7 +1853,7 @@ fn window() {
     // SAFETY: a window of our own class on this thread, with its message loop.
     unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
-        let class = wide("YotikzLauncher");
+        let class = wide("WhiskeyLauncher");
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,

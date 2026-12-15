@@ -1,23 +1,23 @@
 <p align="center">
-  <img src=".github/logo.png" alt="Yotikz" width="160">
+  <img src=".github/logo.png" alt="Whiskey" width="160">
 </p>
 
-<h1 align="center">Yotikz</h1>
+<h1 align="center">Whiskey</h1>
 
 <p align="center">
-  <a href="https://github.com/Kosko4578/yotikz/releases/latest"><b>Download the latest release</b></a>
+  <a href="https://github.com/marquezinii/whiskey/releases/latest"><b>Download the latest release</b></a>
   ·
   <a href="#for-weaker-pcs">Settings for weaker PCs</a>
   ·
   <a href="CREDITS.md">Credits</a>
 </p>
 
-Yotikz, by **yotikz_0**, runs an Xbox Series title on a Windows PC, from a copy of the game
+Whiskey, by **yotikz_0**, runs an Xbox Series title on a Windows PC, from a copy of the game
 you own. It is tuned for average PCs (an 8 GB graphics card, 16 GB of RAM, a 6-core CPU) and
 comes with its own launcher: unpack it, start it, press PLAY.
 
 **This repository contains no game files, code or assets.** You need your own copy of the
-game. Yotikz is not affiliated with or endorsed by the game's developer or publisher.
+game. Whiskey is not affiliated with or endorsed by the game's developer or publisher.
 
 ## What's new in v2.7
 
@@ -30,18 +30,18 @@ game. Yotikz is not affiliated with or endorsed by the game's developer or publi
   loads, no more blocky shadows, `fast_math = max`, a camera that turns freely.
 
 Releases are numbered since v2.5 (the earlier ones are v1.0, then v2.0 to v2.4):
-[all releases](https://github.com/Kosko4578/yotikz/releases).
+[all releases](https://github.com/marquezinii/whiskey/releases).
 
 ## Features
 
 ### An optimized launcher
 
-`Yotikz.exe` sets everything up and starts the game; no script, no terminal.
+`Whiskey.exe` sets everything up and starts the game; no script, no terminal.
 
 - It finds the game's folder on its own.
 - It reads the graphics card and the RAM and picks the settings the PC can take. On an AMD
   card it has the shaders made the way NVIDIA's take them (`amd_compatibility`).
-- At its first start it finds an earlier Yotikz and offers to bring everything over (options,
+- At its first start it finds an earlier Whiskey and offers to bring everything over (options,
   saves, settings, downloads, caches), then a short card says what it does, or what is new
   after an update.
 - If the graphics driver crashes while the shaders are prepared, it starts the game again by
@@ -51,9 +51,9 @@ Releases are numbered since v2.5 (the earlier ones are v1.0, then v2.0 to v2.4):
 - It writes the NVIDIA driver setting the game needs, with one administrator prompt.
 - A green PLAY starts the game, full screen (or in a window: Settings, Display; Alt+Enter
   switches in the game).
-- **Import saves** brings the saves of another launcher of the game (larp, an earlier Yotikz,
+- **Import saves** brings the saves of another launcher of the game (larp, an earlier Whiskey,
   another fork), found on the PC or in a folder you pick, so you go on where you stopped.
-  Yotikz's own saves are copied aside first.
+  Whiskey's own saves are copied aside first.
 - A light **check** on the home page: the files the game needs, a folder it can write, free
   disk space, video memory and RAM. A missing file stops PLAY with what to do.
 - A settings page holds every option, saved at once.
@@ -62,7 +62,7 @@ Releases are numbered since v2.5 (the earlier ones are v1.0, then v2.0 to v2.4):
 
 ### Smooth from the first start
 
-- **No freeze when a new scene appears.** Yotikz remembers the pipelines each run draws
+- **No freeze when a new scene appears.** Whiskey remembers the pipelines each run draws
   with and prepares them while the menu shows, so they are ready before you play. Without
   that, arriving in the world alone was a 4-second stop.
 - **The package carries the lists of the test runs,** so even the first start benefits.
@@ -104,14 +104,14 @@ view draws more, so it costs the card more than a 16:9 one of the same height.
 - A 50 fps cap beside the game's own 30, 40 and 60.
 - Frame generation is never locked: the menu in the game (F10) always turns it on or off.
 - The log says how busy the card is and how much video memory and RAM are in use;
-  `YOTIKZ_CARD_TIMES=1` says where the card's time goes.
+  `WHISKEY_CARD_TIMES=1` says where the card's time goes.
 - In-game settings (F10) and performance panel (F9) with their own look.
 
 ## Playing
 
-1. Download the latest zip from [Releases](https://github.com/Kosko4578/yotikz/releases/latest)
+1. Download the latest zip from [Releases](https://github.com/marquezinii/whiskey/releases/latest)
    and unpack it anywhere, on an SSD with about 10 GB free for the caches.
-2. Start `Yotikz.exe`. It looks for the game, reads your PC and asks two questions: whether
+2. Start `Whiskey.exe`. It looks for the game, reads your PC and asks two questions: whether
    to download DLSS, Streamline and FSR, and whether to write the NVIDIA driver setting.
 3. Press **PLAY**.
 
@@ -121,7 +121,7 @@ to 30 minutes; the progress shows at the top of the screen. Later starts take un
 In the game: **F10** opens the settings (upscaler, frame generation, Reflex, the game's own
 graphics options) and **F9** the performance panel.
 
-Beside `Yotikz.exe`:
+Beside `Whiskey.exe`:
 
 | | |
 | --- | --- |
@@ -172,8 +172,8 @@ build tools, and `dxc` (the one `DXC` names, else the newest of the Windows Kits
 on the path), which compiles the replacement shaders in `shaders/replace`.
 
 ```powershell
-cargo build --release -p yotikz -p yotikz-launcher
-cargo test -p yotikz-launcher
+cargo build --release -p whiskey -p whiskey-launcher
+cargo test -p whiskey-launcher
 ```
 
 `scripts\package.ps1 -Redist <folder> -Out <folder>` makes the package: the launcher, the
@@ -181,8 +181,8 @@ layer, the replacement shaders, the pipeline lists and the redistributables the 
 
 ## Credits
 
-Yotikz is made by **yotikz_0**. Its layer is built on larp, a modified [VIctory](https://github.com/Marvisak/VIctory).
-[CREDITS.md](CREDITS.md) names everyone whose work is in Yotikz.
+Whiskey is made by **yotikz_0**. Its layer is built on larp, a modified [VIctory](https://github.com/Marvisak/VIctory).
+[CREDITS.md](CREDITS.md) names everyone whose work is in Whiskey.
 
 ## License
 

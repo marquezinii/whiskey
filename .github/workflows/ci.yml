@@ -34,7 +34,7 @@ jobs:
           restore-keys: ci-${{ runner.os }}-
 
       - name: Build the layer and the app
-        run: cargo build --locked -p yotikz -p yotikz-launcher
+        run: cargo build --locked -p whiskey -p whiskey-launcher
 
       - name: Tests that need no graphics card
-        run: cargo test --locked -p yotikz-launcher -p yotikz-core
+        run: cargo test --locked -p whiskey-launcher -p whiskey-core

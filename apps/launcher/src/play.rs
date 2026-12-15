@@ -26,7 +26,7 @@ pub struct Layout {
 
 impl Layout {
     pub fn find(here: &Path) -> Option<Layout> {
-        let layer = [here.join("bin").join("yotikz.exe"), here.join("yotikz.exe")].into_iter().find(|p| p.is_file())?;
+        let layer = [here.join("bin").join("whiskey.exe"), here.join("whiskey.exe")].into_iter().find(|p| p.is_file())?;
         let bin = layer.parent()?.to_path_buf();
         Some(Layout { here: here.to_path_buf(), bin, layer })
     }
@@ -96,44 +96,44 @@ pub fn args(o: &Options, exe: &Path, vram_mb: Option<u64>, frame_generation: boo
 /// bindings of mouse and keyboard, and on an AMD card (`amd`) its shaders made as for NVIDIA's.
 pub fn env(l: &Layout, o: &Options, amd: bool) -> Vec<(&'static str, OsString)> {
     let mut env: Vec<(&'static str, OsString)> = vec![
-        ("YOTIKZ_CACHE_DIR", l.here.join("cache").into()),
-        ("YOTIKZ_DATA_DIR", l.data().into()),
-        ("YOTIKZ_FRAME_RATE", game_frame_rate(o.frame_rate).to_string().into()),
+        ("WHISKEY_CACHE_DIR", l.here.join("cache").into()),
+        ("WHISKEY_DATA_DIR", l.data().into()),
+        ("WHISKEY_FRAME_RATE", game_frame_rate(o.frame_rate).to_string().into()),
     ];
     if game_frame_rate(o.frame_rate) != o.frame_rate {
-        env.push(("YOTIKZ_FRAME_CAP", o.frame_rate.to_string().into()));
+        env.push(("WHISKEY_FRAME_CAP", o.frame_rate.to_string().into()));
     }
     if let Some(size) = &o.resolution {
-        env.push(("YOTIKZ_RESOLUTION", size.into()));
+        env.push(("WHISKEY_RESOLUTION", size.into()));
     }
-    env.push(("YOTIKZ_DLSS_PATH", l.bin.join("dlss").into()));
-    env.push(("YOTIKZ_FSR_PATH", l.bin.join("fsr").into()));
+    env.push(("WHISKEY_DLSS_PATH", l.bin.join("dlss").into()));
+    env.push(("WHISKEY_FSR_PATH", l.bin.join("fsr").into()));
     let owned = o.owned_ids();
     if !owned.is_empty() {
-        env.push(("YOTIKZ_OWNED", owned.join(",").into()));
+        env.push(("WHISKEY_OWNED", owned.join(",").into()));
     }
     if o.mouse_keyboard && l.bindings().is_file() {
-        env.push(("YOTIKZ_MNK_BINDINGS", l.bindings().into()));
+        env.push(("WHISKEY_MNK_BINDINGS", l.bindings().into()));
     }
     if o.fast_math > 0 {
-        env.push(("YOTIKZ_FAST_MATH", o.fast_math.min(2).to_string().into()));
+        env.push(("WHISKEY_FAST_MATH", o.fast_math.min(2).to_string().into()));
     }
     if o.fullscreen {
-        env.push(("YOTIKZ_FULLSCREEN", "1".into()));
+        env.push(("WHISKEY_FULLSCREEN", "1".into()));
     }
     if !o.ray_tracing {
-        env.push(("YOTIKZ_RAY_TRACING", "0".into()));
+        env.push(("WHISKEY_RAY_TRACING", "0".into()));
     }
     if amd && o.amd_compatibility {
-        env.push(("YOTIKZ_HOST_MAX_WAVE", "32".into()));
+        env.push(("WHISKEY_HOST_MAX_WAVE", "32".into()));
     }
     // On an AMD card the runtime keeps each list's commands and how far the card came in them
     // (device-removed data), so a card that stops answering names in the log what it stood in.
     if amd {
-        env.push(("YOTIKZ_D3D12_DRED", "1".into()));
+        env.push(("WHISKEY_D3D12_DRED", "1".into()));
     }
     if o.shader_wait_needed {
-        env.push(("YOTIKZ_SHADER_WAIT", "needed".into()));
+        env.push(("WHISKEY_SHADER_WAIT", "needed".into()));
     }
     env
 }
@@ -152,10 +152,10 @@ pub fn driver_crashed(l: &Layout) -> bool {
 }
 
 /// The layer's switches for measuring and trying, taken over from the launcher's own environment:
-/// where the card's time goes (`YOTIKZ_CARD_TIMES`), the log's filter, the performance panel from
-/// the start, and the title's recording threads (`YOTIKZ_SUBRENDER_WORKERS`; at the title's own 5
+/// where the card's time goes (`WHISKEY_CARD_TIMES`), the log's filter, the performance panel from
+/// the start, and the title's recording threads (`WHISKEY_SUBRENDER_WORKERS`; at the title's own 5
 /// its asynchronous compute stays on).
-const MEASURES: [&str; 4] = ["YOTIKZ_CARD_TIMES", "YOTIKZ_LOG", "YOTIKZ_PERF_OVERLAY", "YOTIKZ_SUBRENDER_WORKERS"];
+const MEASURES: [&str; 4] = ["WHISKEY_CARD_TIMES", "WHISKEY_LOG", "WHISKEY_PERF_OVERLAY", "WHISKEY_SUBRENDER_WORKERS"];
 
 /// Starts the game, its output in `logs\play.log` (written anew each start, after a heading that
 /// says what it was started with).
@@ -209,7 +209,7 @@ pub fn start(l: &Layout, o: &Options, vram_mb: Option<u64>, amd: bool) -> Result
     // from where the launcher was started.
     for (name, _) in std::env::vars_os() {
         let upper = name.to_string_lossy().to_ascii_uppercase();
-        if upper.starts_with("YOTIKZ_") && !MEASURES.contains(&upper.as_str()) {
+        if upper.starts_with("WHISKEY_") && !MEASURES.contains(&upper.as_str()) {
             play.env_remove(name);
         }
     }
@@ -275,8 +275,8 @@ mod tests {
     use super::*;
 
     fn layout() -> Layout {
-        let here = PathBuf::from("D:\\yotikz");
-        Layout { bin: here.join("bin"), layer: here.join("bin").join("yotikz.exe"), here }
+        let here = PathBuf::from("D:\\whiskey");
+        Layout { bin: here.join("bin"), layer: here.join("bin").join("whiskey.exe"), here }
     }
 
     fn strings(v: Vec<OsString>) -> Vec<String> {
@@ -309,7 +309,7 @@ mod tests {
         // Frame generation is the game's setting, which its menu changes: never fixed by a variable.
         let fg = Options { frame_generation: true, ..o };
         let env: Vec<&str> = env(&layout(), &fg, false).into_iter().map(|(k, _)| k).collect();
-        assert!(!env.contains(&"YOTIKZ_FRAME_GENERATION"));
+        assert!(!env.contains(&"WHISKEY_FRAME_GENERATION"));
     }
 
     #[test]
@@ -324,21 +324,21 @@ mod tests {
         };
         let env: Vec<(&str, String)> = env(&l, &o, false).into_iter().map(|(k, v)| (k, v.to_string_lossy().into_owned())).collect();
         let get = |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
-        assert_eq!(get("YOTIKZ_CACHE_DIR"), Some("D:\\yotikz\\cache"));
-        assert_eq!(get("YOTIKZ_DATA_DIR"), Some("D:\\yotikz\\data"));
-        assert_eq!(get("YOTIKZ_FRAME_RATE"), Some("30"));
-        assert_eq!(get("YOTIKZ_FRAME_CAP"), None, "30 is a step of the game's");
-        assert_eq!(get("YOTIKZ_RESOLUTION"), Some("1920x1080"));
-        assert_eq!(get("YOTIKZ_DLSS_PATH"), Some("D:\\yotikz\\bin\\dlss"));
-        assert_eq!(get("YOTIKZ_FSR_PATH"), Some("D:\\yotikz\\bin\\fsr"));
-        assert_eq!(get("YOTIKZ_OWNED"), Some("9PLVSSH8849X"));
-        assert_eq!(get("YOTIKZ_MNK_BINDINGS"), None, "mouse and keyboard off");
+        assert_eq!(get("WHISKEY_CACHE_DIR"), Some("D:\\whiskey\\cache"));
+        assert_eq!(get("WHISKEY_DATA_DIR"), Some("D:\\whiskey\\data"));
+        assert_eq!(get("WHISKEY_FRAME_RATE"), Some("30"));
+        assert_eq!(get("WHISKEY_FRAME_CAP"), None, "30 is a step of the game's");
+        assert_eq!(get("WHISKEY_RESOLUTION"), Some("1920x1080"));
+        assert_eq!(get("WHISKEY_DLSS_PATH"), Some("D:\\whiskey\\bin\\dlss"));
+        assert_eq!(get("WHISKEY_FSR_PATH"), Some("D:\\whiskey\\bin\\fsr"));
+        assert_eq!(get("WHISKEY_OWNED"), Some("9PLVSSH8849X"));
+        assert_eq!(get("WHISKEY_MNK_BINDINGS"), None, "mouse and keyboard off");
         let plain: Vec<&str> = super::env(&l, &Options::default(), false).into_iter().map(|(k, _)| k).collect();
-        assert!(!plain.contains(&"YOTIKZ_RESOLUTION") && !plain.contains(&"YOTIKZ_OWNED"));
+        assert!(!plain.contains(&"WHISKEY_RESOLUTION") && !plain.contains(&"WHISKEY_OWNED"));
         let fifty = Options { frame_rate: 50, ..Options::default() };
         let env: Vec<(&str, String)> = super::env(&l, &fifty, false).into_iter().map(|(k, v)| (k, v.to_string_lossy().into_owned())).collect();
         let get = |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
-        assert_eq!((get("YOTIKZ_FRAME_RATE"), get("YOTIKZ_FRAME_CAP")), (Some("60"), Some("50")));
+        assert_eq!((get("WHISKEY_FRAME_RATE"), get("WHISKEY_FRAME_CAP")), (Some("60"), Some("50")));
     }
 
     #[test]
@@ -350,7 +350,7 @@ mod tests {
     fn an_amd_card_gets_waves_of_32() {
         let l = layout();
         let wave = |o: &Options, amd: bool| {
-            env(&l, o, amd).into_iter().find(|(k, _)| *k == "YOTIKZ_HOST_MAX_WAVE").map(|(_, v)| v.to_string_lossy().into_owned())
+            env(&l, o, amd).into_iter().find(|(k, _)| *k == "WHISKEY_HOST_MAX_WAVE").map(|(_, v)| v.to_string_lossy().into_owned())
         };
         let o = Options::default();
         assert_eq!(wave(&o, true).as_deref(), Some("32"));
@@ -364,7 +364,7 @@ mod tests {
         let here = std::env::temp_dir().join(format!("launcher-play-slots-{}", std::process::id()));
         let dir = here.join("cache").join("pipelines");
         std::fs::create_dir_all(&dir).unwrap();
-        let l = Layout { bin: here.join("bin"), layer: here.join("bin").join("yotikz.exe"), here: here.clone() };
+        let l = Layout { bin: here.join("bin"), layer: here.join("bin").join("whiskey.exe"), here: here.clone() };
         assert!(!driver_crashed(&l), "no file");
         let mut slots = vec![0u8; 64 * SLOT];
         slots[SLOT] = 1;

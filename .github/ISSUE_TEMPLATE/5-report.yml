@@ -34,7 +34,7 @@ body:
   - type: input
     id: release
     attributes:
-      label: Yotikz release or commit
+      label: Whiskey release or commit
       description: F3 shows it on the panel (BUILD ...).
       placeholder: v2026.11.28.03
     validations:
@@ -50,8 +50,8 @@ body:
       label: Logs
       description: |
         Drag both files into this box so they are attached. Please do not paste the text of a log: long pasted logs make the page slow to load for everyone. Paste `%LOCALAPPDATA%` into the address bar of File Explorer to get there.
-        1. The play log: `logs\play.log` in the Yotikz folder (*Open logs* in the app opens the folder). Start the game again only after you saved it: each start writes it anew.
-        2. The crash log, if there is one: `data\<title id>\crashes.log` in the Yotikz folder.
+        1. The play log: `logs\play.log` in the Whiskey folder (*Open logs* in the app opens the folder). Start the game again only after you saved it: each start writes it anew.
+        2. The crash log, if there is one: `data\<title id>\crashes.log` in the Whiskey folder.
     validations:
       required: false
   - type: dropdown

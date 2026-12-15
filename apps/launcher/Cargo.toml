@@ -1,6 +1,6 @@
 [package]
-name = "yotikz-launcher"
-description = "Yotikz's app: finds the game, sets this PC up and starts the layer with one green PLAY"
+name = "whiskey-launcher"
+description = "Whiskey's app: finds the game, sets this PC up and starts the layer with one green PLAY"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

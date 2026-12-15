@@ -1,6 +1,6 @@
 # Credits
 
-Yotikz is made by **yotikz_0**.
+Whiskey is made by **yotikz_0**.
 
 Its layer is built on **larp** (its commit 67a25de, 2026-12-05), itself a modified
 [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its contributors, under the GNU
@@ -13,7 +13,7 @@ General Public License, version 3 or later. Thank you to them, and to everyone l
   the mouse and keyboard support (the bindings, the 1:1 look hook, the map and menu hooks) came
   from its v2026.12.04.01 release. Its contributors are listed below.
 
-What Yotikz adds: the app (`apps/launcher`); the pipelines a run draws with made and kept at the
+What Whiskey adds: the app (`apps/launcher`); the pipelines a run draws with made and kept at the
 next start, with the lists of its test runs carried in the package; pipelines checked on disk
 without translating their shaders; an automatic texture budget and frame generation's memory let
 go on 8 GB cards; the interface at the screen's size; a 50 fps cap; the log's hitch, card and

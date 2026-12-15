@@ -49,7 +49,7 @@ pub fn run(l: &Layout, pc: Option<&Pc>) -> Vec<Problem> {
     if let Err(e) = writable(&l.logs()) {
         found.push(problem(
             true,
-            format!("Yotikz's folder cannot be written ({e}): move it out of Program Files, to a folder of yours."),
+            format!("Whiskey's folder cannot be written ({e}): move it out of Program Files, to a folder of yours."),
         ));
     }
     if let Some(gb) = free_gb(&l.here)
@@ -114,7 +114,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("launcher-check-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("bin")).unwrap();
-        std::fs::write(dir.join("bin").join("yotikz.exe"), b"").unwrap();
+        std::fs::write(dir.join("bin").join("whiskey.exe"), b"").unwrap();
         dir
     }
 

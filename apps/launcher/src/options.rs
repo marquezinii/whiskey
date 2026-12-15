@@ -8,7 +8,7 @@
 //! the rest of its line as written. A key left out has its default. Writing a key replaces its
 //! line and keeps every other line and comment; a key the file does not have goes at its end.
 
-/// The output sizes the layer takes (`YOTIKZ_RESOLUTION`): the game's own display modes, then the
+/// The output sizes the layer takes (`WHISKEY_RESOLUTION`): the game's own display modes, then the
 /// wide ones (21:9 and 32:9), which the layer lists for the game in place of 1664x936 and under
 /// which it lays the game's 16:9 interface in the middle.
 pub const RESOLUTIONS: [&str; 9] =
@@ -48,21 +48,21 @@ pub struct Options {
     /// Whether frame generation is on from the start (`crate::play::stream_budget` makes room for
     /// it on an 8 GB card).
     pub frame_generation: bool,
-    /// How far the translated shaders take the host's own arithmetic (`YOTIKZ_FAST_MATH`): 0 not
+    /// How far the translated shaders take the host's own arithmetic (`WHISKEY_FAST_MATH`): 0 not
     /// at all, 1 its products with zero and 16-bit conversions, 2 its plain product everywhere.
     /// Faster each step, not the console's bits everywhere.
     pub fast_math: u8,
-    /// Whether the game's window covers the screen from the start, borderless (`YOTIKZ_FULLSCREEN`);
+    /// Whether the game's window covers the screen from the start, borderless (`WHISKEY_FULLSCREEN`);
     /// Alt+Enter switches in the game either way.
     pub fullscreen: bool,
-    /// Whether the graphics card traces the game's rays (`YOTIKZ_RAY_TRACING=0` when off): off, the
+    /// Whether the graphics card traces the game's rays (`WHISKEY_RAY_TRACING=0` when off): off, the
     /// game's ray-traced effects are not drawn, for a card whose ray tracing stops answering.
     pub ray_tracing: bool,
     /// Whether an AMD card's shaders are made as for NVIDIA's, in waves of 32 lanes
-    /// (`YOTIKZ_HOST_MAX_WAVE`), not in AMD's waves of 64, under which AMD's compiler crashed.
+    /// (`WHISKEY_HOST_MAX_WAVE`), not in AMD's waves of 64, under which AMD's compiler crashed.
     pub amd_compatibility: bool,
     /// Whether the game waits at its start only for the shader pipelines it draws with at first
-    /// (`YOTIKZ_SHADER_WAIT=needed`), the rest made while it plays; by default it waits for every
+    /// (`WHISKEY_SHADER_WAIT=needed`), the rest made while it plays; by default it waits for every
     /// one it creates, so that nothing is made in play.
     pub shader_wait_needed: bool,
 }
@@ -316,7 +316,7 @@ impl Options {
         text
     }
 
-    /// The store ids of the add-ons owned, as `YOTIKZ_OWNED` takes them.
+    /// The store ids of the add-ons owned, as `WHISKEY_OWNED` takes them.
     pub fn owned_ids(&self) -> Vec<&'static str> {
         ADDONS.iter().filter(|(name, _, _)| self.licenses.iter().any(|l| l == name)).map(|&(_, id, _)| id).collect()
     }

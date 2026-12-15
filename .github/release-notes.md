@@ -1,11 +1,11 @@
-<p align="center"><img src="https://raw.githubusercontent.com/Kosko4578/yotikz/main/.github/logo.png" alt="Yotikz" width="110"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/marquezinii/whiskey/main/.github/logo.png" alt="Whiskey" width="110"></p>
 
-**Download** `yotikz-<version>-windows-x64.zip`, unpack it anywhere, start `Yotikz.exe` and
+**Download** `whiskey-<version>-windows-x64.zip`, unpack it anywhere, start `Whiskey.exe` and
 press PLAY. You need your own copy of the game. The first start prepares the game's shaders
 (15 to 30 minutes, the progress at the top of the screen); later starts take under a minute.
 
 **Updating:** unpack the new version into a new folder and start it: it finds your earlier
-Yotikz and offers to bring everything over (options, saves, settings, downloads and caches).
+Whiskey and offers to bring everything over (options, saves, settings, downloads and caches).
 Copying the new files over the old ones works too. **From v2.6, this update does not prepare the
 shaders again** (NVIDIA and AMD alike).
 
@@ -31,11 +31,11 @@ stopped answering.
   for low fps with frame generation on a processor-bound PC (try it off: F10, Picture).
 - From v2.5: more fps in town and fewer drops while the city loads, no more blocky shadows, the
   AMD shader compiler crash fix, `fast_math = max`, and the camera that turns freely. See the
-  [v2.5 notes](https://github.com/Kosko4578/yotikz/releases/tag/v2.5).
+  [v2.5 notes](https://github.com/marquezinii/whiskey/releases/tag/v2.5).
 
 ## For testers
 
-- `YOTIKZ_RAY_TRACING=0`: no host ray tracing (what `ray_tracing = off` passes).
-- `YOTIKZ_D3D12_DRED=1`: device-removed data on any card (the launcher sets it on AMD cards).
+- `WHISKEY_RAY_TRACING=0`: no host ray tracing (what `ray_tracing = off` passes).
+- `WHISKEY_D3D12_DRED=1`: device-removed data on any card (the launcher sets it on AMD cards).
 
-See the README for everything, and CREDITS.md for everyone whose work is in Yotikz.
+See the README for everything, and CREDITS.md for everyone whose work is in Whiskey.

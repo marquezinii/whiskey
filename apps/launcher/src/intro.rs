@@ -36,7 +36,7 @@ const WELCOME: [Item; 6] = [
     Item { title: "Finds your game", line: "and PLAY starts it, full screen" },
     Item { title: "Settings made for your PC", line: "picked from your graphics card and memory" },
     Item { title: "Shaders prepared once", line: "the first start takes a while, the next ones are quick" },
-    Item { title: "Imports your saves", line: "from another launcher or an earlier Yotikz" },
+    Item { title: "Imports your saves", line: "from another launcher or an earlier Whiskey" },
     Item { title: "Checks your PC", line: "the card at the bottom right says what to fix" },
     Item { title: "In the game", line: "F10 for its settings, F9 for performance" },
 ];
@@ -53,8 +53,8 @@ const NEWS: [Item; 6] = [
 /// The card's small line on top, its title and the line under it, and its lines.
 pub fn content(kind: Kind) -> (&'static str, &'static str, &'static str, &'static [Item]) {
     match kind {
-        Kind::Welcome => ("WELCOME", "Welcome to Yotikz", "What this launcher does for you", &WELCOME),
-        Kind::News => ("UPDATED", "What's new in Yotikz", "This version, at a glance", &NEWS),
+        Kind::Welcome => ("WELCOME", "Welcome to Whiskey", "What this launcher does for you", &WELCOME),
+        Kind::News => ("UPDATED", "What's new in Whiskey", "This version, at a glance", &NEWS),
     }
 }
 

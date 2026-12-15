@@ -1,6 +1,6 @@
 # Pipeline lists
 
-What the runs Yotikz was made from drew with, read by the layer at every start beside its cache's
+What the runs Whiskey was made from drew with, read by the layer at every start beside its cache's
 own lists (`bin\pipeline-lists` in the package). With them a first start already makes, while the
 game's menu shows, the pipelines those runs drew with, and keeps them, so their first draws in play
 do not wait for them.

@@ -1,15 +1,15 @@
-# Contributing to Yotikz
+# Contributing to Whiskey
 
-Thank you for helping. Yotikz is made for average PCs (8 GB graphics cards, 16 GB of RAM,
+Thank you for helping. Whiskey is made for average PCs (8 GB graphics cards, 16 GB of RAM,
 6-core CPUs), so tests and measurements from such PCs are worth as much as code.
 
 ## Ways to help
 
 | You want to | Go to |
 | --- | --- |
-| Report a crash, a graphics fault or a slow scene | [Issues](https://github.com/Kosko4578/yotikz/issues/new/choose): pick the template that fits |
-| Suggest an improvement | [Discussions, *Ideas*](https://github.com/Kosko4578/yotikz/discussions/categories/ideas) |
-| Say how a release runs on your PC | [Discussions, *Build feedback*](https://github.com/Kosko4578/yotikz/discussions/categories/build-feedback) |
+| Report a crash, a graphics fault or a slow scene | [Issues](https://github.com/marquezinii/whiskey/issues/new/choose): pick the template that fits |
+| Suggest an improvement | [Discussions, *Ideas*](https://github.com/marquezinii/whiskey/discussions/categories/ideas) |
+| Say how a release runs on your PC | [Discussions, *Build feedback*](https://github.com/marquezinii/whiskey/discussions/categories/build-feedback) |
 | Change the code or the documentation | A pull request (below) |
 
 ## Never post
@@ -24,7 +24,7 @@ Thank you for helping. Yotikz is made for average PCs (8 GB graphics cards, 16 G
 1. Try the latest release.
 2. Search the open and closed issues. If yours is there, add your log and hardware to it.
 3. Otherwise open one issue per problem with the template that fits, and attach
-   `logs\play.log` from the Yotikz folder (*Open logs* in the app), with your graphics card
+   `logs\play.log` from the Whiskey folder (*Open logs* in the app), with your graphics card
    and its video memory, your RAM, your CPU and the release.
 
 ## Sending a pull request
@@ -37,8 +37,8 @@ Thank you for helping. Yotikz is made for average PCs (8 GB graphics cards, 16 G
 4. Run the checks before you push:
 
    ```powershell
-   cargo build --release -p yotikz -p yotikz-launcher
-   cargo test -p yotikz-launcher
+   cargo build --release -p whiskey -p whiskey-launcher
+   cargo test -p whiskey-launcher
    ```
 
 The `check` job of the `CI` workflow builds every pull request on Windows.
