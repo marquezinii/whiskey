@@ -4,33 +4,37 @@
 use crate::options::{Options, PadSymbols, Touchpad};
 use std::ffi::OsString;
 
-/// The layer's switches for the pads. Each is passed whatever its value, so the launcher's
-/// choice wins over the layer's own default.
+/// The layer's switches for the pads. A feature left on is left to the layer (on while a
+/// PlayStation pad is connected); one turned off is told so.
 pub fn env(o: &Options) -> Vec<(&'static str, OsString)> {
-    let on = |yes: bool| OsString::from(if yes { "1" } else { "0" });
-    vec![
-        (
-            "WHISKEY_PROMPTS",
-            match o.pad_symbols {
-                PadSymbols::Auto => "auto",
-                PadSymbols::Xbox => "xbox",
-                PadSymbols::PlayStation => "playstation",
-            }
-            .into(),
-        ),
-        ("WHISKEY_DS_TRIGGERS", on(o.adaptive_triggers)),
-        ("WHISKEY_DS_HAPTICS", on(o.haptics)),
-        (
-            "WHISKEY_DS_TOUCHPAD",
-            match o.touchpad {
-                Touchpad::On => "on",
-                Touchpad::Map => "map",
-                Touchpad::Split => "split",
-                Touchpad::Off => "off",
-            }
-            .into(),
-        ),
-    ]
+    let mut env: Vec<(&'static str, OsString)> = vec![(
+        "WHISKEY_PROMPTS",
+        match o.pad_symbols {
+            PadSymbols::Auto => "auto",
+            PadSymbols::Xbox => "xbox",
+            PadSymbols::PlayStation => "playstation",
+        }
+        .into(),
+    )];
+    if !o.adaptive_triggers {
+        env.push(("WHISKEY_DS_TRIGGERS", "0".into()));
+    } else if o.trigger_strength > 0 {
+        env.push(("WHISKEY_DS_TRIGGER_STRENGTH", if o.trigger_strength == 1 { "medium" } else { "weak" }.into()));
+    }
+    if !o.haptics {
+        env.push(("WHISKEY_DS_HAPTICS", "0".into()));
+    }
+    env.push((
+        "WHISKEY_DS_TOUCHPAD",
+        match o.touchpad {
+            Touchpad::On => "on",
+            Touchpad::Map => "map",
+            Touchpad::Split => "split",
+            Touchpad::Off => "off",
+        }
+        .into(),
+    ));
+    env
 }
 
 /// A pad by the maker's and the product's numbers its device path holds.
@@ -120,13 +124,17 @@ mod tests {
     }
 
     #[test]
-    fn every_pad_switch_is_passed() {
-        let o = Options { adaptive_triggers: false, pad_symbols: PadSymbols::PlayStation, ..Options::default() };
-        let env: Vec<(&str, String)> = env(&o).into_iter().map(|(k, v)| (k, v.to_string_lossy().into_owned())).collect();
-        let get = |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
+    fn a_feature_left_on_is_left_to_the_layer() {
+        let read = |o: &Options| env(o).into_iter().map(|(k, v)| (k, v.to_string_lossy().into_owned())).collect::<Vec<_>>();
+        let plain = read(&Options::default());
+        assert_eq!(plain, [("WHISKEY_PROMPTS", "auto".to_owned()), ("WHISKEY_DS_TOUCHPAD", "on".to_owned())]);
+        let o = Options { adaptive_triggers: false, haptics: false, pad_symbols: PadSymbols::PlayStation, trigger_strength: 2, ..Options::default() };
+        let set = read(&o);
+        let get = |k: &str| set.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("WHISKEY_PROMPTS"), Some("playstation"));
-        assert_eq!(get("WHISKEY_DS_TRIGGERS"), Some("0"));
-        assert_eq!(get("WHISKEY_DS_HAPTICS"), Some("1"));
-        assert_eq!(get("WHISKEY_DS_TOUCHPAD"), Some("on"));
+        assert_eq!((get("WHISKEY_DS_TRIGGERS"), get("WHISKEY_DS_HAPTICS")), (Some("0"), Some("0")));
+        assert_eq!(get("WHISKEY_DS_TRIGGER_STRENGTH"), None, "no strength for triggers that are off");
+        let weak = read(&Options { trigger_strength: 1, ..Options::default() });
+        assert!(weak.contains(&("WHISKEY_DS_TRIGGER_STRENGTH", "medium".to_owned())));
     }
 }

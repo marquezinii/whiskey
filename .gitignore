@@ -6,6 +6,8 @@
 
 # Build output
 /target/
+/dist/
+/redist/
 /tests/fixtures/*/target/
 
 # Local configuration (contains paths to YOUR files)
@@ -64,6 +66,7 @@
 *.bk2
 *.awc
 *.zip
+*.sha256
 *.7z
 *.rar
 

@@ -121,6 +121,7 @@ pub enum Id {
     Display,
     FrameRate,
     Vsync,
+    Vrr,
     Upscaler,
     UpscalerMode,
     Sharpening,
@@ -146,6 +147,7 @@ pub enum Id {
     Bindings,
     PadSymbols,
     AdaptiveTriggers,
+    TriggerStrength,
     Haptics,
     Touchpad,
     Pads,
@@ -314,6 +316,12 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
                 "VSync",
                 tr("Off for G-Sync and FreeSync screens; on stops tearing on the others", "Desligado para telas G-Sync e FreeSync; ligado tira o tearing das outras"),
                 o.vsync,
+            ));
+            all.push(switch(
+                Id::Vrr,
+                "G-Sync / FreeSync",
+                tr("Keeps the frame rate just under the screen's, inside its variable range", "Mantém os quadros logo abaixo da taxa da tela, dentro da faixa variável"),
+                o.vrr,
             ));
             all.push(cycle(
                 Id::Upscaler,
@@ -509,6 +517,12 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
                 tr("Adaptive triggers", "Gatilhos adaptáveis"),
                 tr("The game's own PS5 trigger effects, the light bar and the PS5's rumble", "Os efeitos de gatilho do PS5, a barra de luz e a vibração do PS5"),
                 o.adaptive_triggers,
+            ));
+            all.push(cycle(
+                Id::TriggerStrength,
+                tr("Trigger strength", "Força dos gatilhos"),
+                tr("Strong is the game's own", "Forte é a do próprio jogo"),
+                [tr("Strong", "Forte"), tr("Medium", "Média"), tr("Weak", "Fraca")][usize::from(o.trigger_strength.min(2))],
             ));
             all.push(switch(
                 Id::Haptics,

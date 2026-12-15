@@ -12,7 +12,7 @@ body:
     attributes:
       label: Build
       description: The BUILD line on the stats panel, or the release tag.
-      placeholder: v2026.12.01.01-test
+      placeholder: v0.1.0
     validations:
       required: true
   - type: input
@@ -55,7 +55,7 @@ body:
     id: settings
     attributes:
       label: Preset, console, resolution, DLSS mode, ray tracing, texture quality
-      placeholder: HIGH, Series X, 1080 to 1440, DLSS quality, ray tracing off, textures FULL
+      placeholder: Quality preset, Series X, 2560x1440, DLSS quality, ray tracing on
     validations:
       required: true
   - type: dropdown

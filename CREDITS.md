@@ -1,10 +1,20 @@
 # Credits
 
-Whiskey is made by **yotikz_0**.
+Whiskey is free software built on the work of many people. This file names them; the licence
+(GPL-3.0-or-later, [LICENSE](LICENSE)) is the same for every part.
 
-Its layer is built on **larp** (its commit 67a25de, 2026-12-05), itself a modified
-[VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its contributors, under the GNU
-General Public License, version 3 or later. Thank you to them, and to everyone larp names:
+## Where Whiskey comes from
+
+Whiskey's source started as an import of **Yotikz** v2.7 (commit 4ae9808, 2026-12-13) by
+**yotikz_0**: its layer as tuned for average PCs (the pipelines kept between starts and the lists
+carried in the package, pipelines checked without translating their shaders, the automatic
+texture budget, the interface at the screen's size, the AMD fixes, the log's hitch, card and
+memory lines) and the first form of its launcher (finding the game, the settings for this PC,
+the libraries' download, the transfer from an earlier install, the saves' import).
+
+Yotikz's layer is built on **larp** (its commit 67a25de, 2026-12-05), itself a modified
+[VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its contributors. Thank you to
+them, and to everyone larp names:
 
 - **VIctory** by Marvisak and its contributors: the base of everything here.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors (GPL-2.0-only): a reference
@@ -13,19 +23,33 @@ General Public License, version 3 or later. Thank you to them, and to everyone l
   the mouse and keyboard support (the bindings, the 1:1 look hook, the map and menu hooks) came
   from its v2026.12.04.01 release. Its contributors are listed below.
 
-What Whiskey adds: the app (`apps/launcher`); the pipelines a run draws with made and kept at the
-next start, with the lists of its test runs carried in the package; pipelines checked on disk
-without translating their shaders; an automatic texture budget and frame generation's memory let
-go on 8 GB cards; the interface at the screen's size; a 50 fps cap; the log's hitch, card and
-memory lines; and its own look for the layer's panels. The history of this repository has each
-change.
+## What Whiskey brought from other projects
+
+Each ported file says where it came from, at its top.
+
+- **[VODKA](https://github.com/skuza-oss/vodka)** by skuza and its contributors (GPL-3.0): the
+  PlayStation pads read straight from HID, the adaptive triggers, haptics, touchpad and the
+  PlayStation button symbols (commit 926b76c), and the texture sharpness under an upscaler. Those
+  files in turn credit VIscosity, VIctory-xmem (lobomfz), Darner and Linux's `hid-playstation`
+  and `hid-sony` drivers, whose notes are kept in them.
+- **[larp](https://github.com/larpcity/larp)** by larpcity and its contributors (GPL-3.0): the
+  recording threads' priority and the per-thread cache of the tracked cells.
+
+## What Whiskey adds
+
+Its own launcher (the window drawn whole, the pages, English and Brazilian Portuguese, presets
+at any time, the game's picture settings, launch options, the pads' page, the mods, the saves'
+backup, the versions and the self-update, the support bundle), the installer and the release
+workflow, VSync, the cap for G-Sync and FreeSync screens, forced anisotropic filtering, and the
+project's documents. The history of this repository has each change.
 
 ## Darner's contributors
 
 Darner's repository was restarted with a single first commit on 2026-12-01. Its code is the work of
 everyone below, who wrote the commits of the history before that. Thank you.
 
-The graphics-heap twin, the 256-byte constant buffers and the conditional flag stores come from a contributor's performance fork (the "scarlett" branch, 2026-12-02).
+The graphics-heap twin, the 256-byte constant buffers and the conditional flag stores come from a
+contributor's performance fork (the "scarlett" branch, 2026-12-02).
 
 The name Darner was suggested by [u/Virtual_Spare_3037](https://www.reddit.com/user/Virtual_Spare_3037/).
 

@@ -15,11 +15,18 @@ maintainer can look at it; please give us time to fix it before telling others.
 
 - Code that a crafted file (a settings file, a cache file, a downloaded file) could make
   Whiskey run.
-- Downloads that are not checked: Whiskey fetches NVIDIA's and AMD's files from their own
-  GitHub and checks them before use; a way around that check is a security problem.
-- Anything that sends data from your PC without saying so. Whiskey only asks GitHub for the
-  newest release's name (`WHISKEY_UPDATE_CHECK=0` turns that off) and blocks the game's own
-  network access.
+- Downloads that are not checked. The launcher fetches NVIDIA's and AMD's libraries from their
+  own GitHub repositories and checks each against a SHA-256 it carries; its own new versions
+  come from this repository's releases and are checked against the SHA-256 published beside
+  them; a way around either check is a security problem.
+- Mods are other people's programs. The launcher downloads one only when you ask for it, from
+  its author's own releases, and cannot vouch for what it does. A way to make the launcher
+  install something you did not ask for, or put a mod's files outside Whiskey's folder, is a
+  security problem; what a mod itself does is its author's to answer for.
+- Anything that sends data from your PC without saying so. The launcher asks GitHub which
+  releases exist (of Whiskey, and of the mods you installed), sending nothing of yours;
+  `check_updates = off` in `options.ini` (*System*, *Look for updates at the start*) turns that
+  off. The layer blocks the game's own network access.
 
 Crashes and wrong pictures are ordinary bugs: report them in the issues.
 

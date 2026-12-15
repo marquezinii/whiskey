@@ -134,6 +134,9 @@ pub fn env(l: &Layout, o: &Options, amd: bool) -> Vec<(&'static str, OsString)> 
     ];
     if game_frame_rate(o.frame_rate) != o.frame_rate {
         env.push(("WHISKEY_FRAME_CAP", o.frame_rate.to_string().into()));
+    } else if o.vrr {
+        // A little under the screen's own rate, where that is under the game's step.
+        env.push(("WHISKEY_FRAME_CAP", "vrr".into()));
     }
     if let Some(size) = &o.resolution {
         env.push(("WHISKEY_RESOLUTION", size.into()));
@@ -389,6 +392,12 @@ mod tests {
         let env: Vec<(&str, String)> = super::env(&l, &fifty, false).into_iter().map(|(k, v)| (k, v.to_string_lossy().into_owned())).collect();
         let get = |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
         assert_eq!((get("WHISKEY_FRAME_RATE"), get("WHISKEY_FRAME_CAP")), (Some("60"), Some("50")));
+        let vrr = Options { vrr: true, ..Options::default() };
+        let env: Vec<(&str, String)> = super::env(&l, &vrr, false).into_iter().map(|(k, v)| (k, v.to_string_lossy().into_owned())).collect();
+        assert!(env.contains(&("WHISKEY_FRAME_CAP", "vrr".to_owned())), "under the screen's rate on a G-Sync or FreeSync screen");
+        let both = Options { vrr: true, frame_rate: 50, ..Options::default() };
+        let env: Vec<(&str, String)> = super::env(&l, &both, false).into_iter().map(|(k, v)| (k, v.to_string_lossy().into_owned())).collect();
+        assert!(env.contains(&("WHISKEY_FRAME_CAP", "50".to_owned())), "a cap chosen wins");
     }
 
     #[test]

@@ -68,6 +68,9 @@ pub struct Options {
     /// Whether each picture waits for the screen (`WHISKEY_VSYNC=1`): no tearing on a screen of
     /// a fixed rate, at the cost of a little delay.
     pub vsync: bool,
+    /// Whether the layer's clock is kept a little under the screen's rate (`WHISKEY_FRAME_CAP=vrr`),
+    /// so a G-Sync or FreeSync screen stays in its range.
+    pub vrr: bool,
     /// The textures' sharpness under an upscaler (`WHISKEY_MIP_BIAS`): the title's own, or
     /// finer levels the smaller the game renders.
     pub mip_bias: MipBias,
@@ -80,6 +83,8 @@ pub struct Options {
     pub pad_symbols: PadSymbols,
     /// A DualSense's adaptive triggers, light bar and the PS5's own rumble.
     pub adaptive_triggers: bool,
+    /// How strong the triggers' effects are: 0 strong (the game's own), 1 medium, 2 weak.
+    pub trigger_strength: u8,
     /// A DualSense's haptics (its actuators play the game's own haptic sounds).
     pub haptics: bool,
     /// What a PlayStation pad's touchpad does.
@@ -176,11 +181,13 @@ impl Default for Options {
             amd_compatibility: true,
             shader_wait_needed: false,
             vsync: false,
+            vrr: false,
             mip_bias: MipBias::Off,
             anisotropy: 0,
             dlss_preset: None,
             pad_symbols: PadSymbols::Auto,
             adaptive_triggers: true,
+            trigger_strength: 0,
             haptics: true,
             touchpad: Touchpad::On,
             performance_panel: false,
@@ -278,6 +285,11 @@ shader_wait = all
 ; FreeSync.
 vsync = off
 
+; For a G-Sync or FreeSync screen: on keeps the frame rate a little under the screen's own rate,
+; so the screen stays in the range where it follows the game (no tearing, no VSync delay). Leave
+; vsync off with it.
+vrr = off
+
 ; The textures' sharpness when DLSS or FSR renders the game smaller than the screen: off (the
 ; game's own), soft, or auto (finer texture levels the smaller the game renders, as the upscalers'
 ; makers advise). Sharper ground and walls at a distance; fine patterns can shimmer more.
@@ -297,6 +309,9 @@ pad_symbols = auto
 
 ; A DualSense's adaptive triggers, with its light bar and the PS5's own rumble: on or off.
 adaptive_triggers = on
+
+; How strong the adaptive triggers' effects are: strong (the game's own), medium or weak.
+trigger_strength = strong
 
 ; A DualSense's haptics, the game's own haptic sounds on its actuators: on or off. They need the
 ; pad on a USB cable.
@@ -444,6 +459,15 @@ impl Options {
                     }
                 }
                 "vsync" => o.vsync = on_off("vsync", &value)?,
+                "vrr" => o.vrr = on_off("vrr", &value)?,
+                "trigger_strength" => {
+                    o.trigger_strength = match value.as_str() {
+                        "strong" => 0,
+                        "medium" => 1,
+                        "weak" => 2,
+                        _ => return Err(format!("trigger_strength is strong, medium or weak, not {value}")),
+                    }
+                }
                 "mip_bias" => {
                     o.mip_bias = match value.as_str() {
                         "off" => MipBias::Off,
@@ -538,6 +562,8 @@ impl Options {
             ("amd_compatibility", if self.amd_compatibility { "on" } else { "off" }.to_owned()),
             ("shader_wait", if self.shader_wait_needed { "needed" } else { "all" }.to_owned()),
             ("vsync", on(self.vsync)),
+            ("vrr", on(self.vrr)),
+            ("trigger_strength", ["strong", "medium", "weak"][usize::from(self.trigger_strength.min(2))].to_owned()),
             (
                 "mip_bias",
                 match self.mip_bias {
@@ -764,6 +790,8 @@ mod tests {
             amd_compatibility: false,
             shader_wait_needed: true,
             vsync: true,
+            vrr: true,
+            trigger_strength: 2,
             mip_bias: MipBias::Auto,
             anisotropy: 16,
             dlss_preset: Some('k'),

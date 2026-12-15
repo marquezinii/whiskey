@@ -1,189 +1,178 @@
 <p align="center">
-  <img src=".github/logo.png" alt="Whiskey" width="160">
+  <img src=".github/assets/banner.png" alt="Whiskey" width="720">
 </p>
 
-<h1 align="center">Whiskey</h1>
-
 <p align="center">
-  <a href="https://github.com/marquezinii/whiskey/releases/latest"><b>Download the latest release</b></a>
+  <a href="https://github.com/marquezinii/whiskey/releases/latest"><b>Download</b></a>
   ·
-  <a href="#for-weaker-pcs">Settings for weaker PCs</a>
+  <a href="README.pt-BR.md">Português</a>
+  ·
+  <a href="#for-weaker-pcs">Weaker PCs</a>
+  ·
+  <a href="CONTRIBUTING.md">Contribute</a>
   ·
   <a href="CREDITS.md">Credits</a>
 </p>
 
-Whiskey, by **yotikz_0**, runs an Xbox Series title on a Windows PC, from a copy of the game
-you own. It is tuned for average PCs (an 8 GB graphics card, 16 GB of RAM, a 6-core CPU) and
-comes with its own launcher: unpack it, start it, press PLAY.
+Whiskey runs an Xbox Series title on a Windows PC, from a copy of the game you own. It is a
+compatibility layer and a launcher of its own, made to be comfortable: one installer, a light
+native app in English and Portuguese, settings picked for your PC, your pad as it is, and
+everything kept up to date for you.
 
 **This repository contains no game files, code or assets.** You need your own copy of the
-game. Whiskey is not affiliated with or endorsed by the game's developer or publisher.
+game. Whiskey is not affiliated with or endorsed by the game's developer or publisher, nor by
+Microsoft, Sony, NVIDIA, AMD or Intel.
 
-## What's new in v2.7
+<p align="center">
+  <img src=".github/assets/launcher-home.png" alt="Whiskey's launcher" width="820">
+</p>
 
-- **AMD graphics cards: no more freeze after entering the town.** The ray-tracing structures the
-  layer builds from the game's data leave out values that are not finite numbers, which an AMD
-  card's ray tracing could walk without end. If an AMD card still stops answering,
-  `ray_tracing = off` in `options.ini` plays without it, and the log now names what the card was
-  running.
-- From v2.6: AMD textures no longer black. From v2.5: more fps in town, fewer drops while the city
-  loads, no more blocky shadows, `fast_math = max`, a camera that turns freely.
+## Install
 
-Releases are numbered since v2.5 (the earlier ones are v1.0, then v2.0 to v2.4):
-[all releases](https://github.com/marquezinii/whiskey/releases).
-
-## Features
-
-### An optimized launcher
-
-`Whiskey.exe` sets everything up and starts the game; no script, no terminal.
-
-- It finds the game's folder on its own.
-- It reads the graphics card and the RAM and picks the settings the PC can take. On an AMD
-  card it has the shaders made the way NVIDIA's take them (`amd_compatibility`).
-- At its first start it finds an earlier Whiskey and offers to bring everything over (options,
-  saves, settings, downloads, caches), then a short card says what it does, or what is new
-  after an update.
-- If the graphics driver crashes while the shaders are prepared, it starts the game again by
-  itself, and the preparation goes on.
-- When you agree, it downloads DLSS, Streamline and FSR from NVIDIA's and AMD's own GitHub
-  repositories, and checks each file.
-- It writes the NVIDIA driver setting the game needs, with one administrator prompt.
-- A green PLAY starts the game, full screen (or in a window: Settings, Display; Alt+Enter
-  switches in the game).
-- **Import saves** brings the saves of another launcher of the game (larp, an earlier Whiskey,
-  another fork), found on the PC or in a folder you pick, so you go on where you stopped.
-  Whiskey's own saves are copied aside first.
-- A light **check** on the home page: the files the game needs, a folder it can write, free
-  disk space, video memory and RAM. A missing file stops PLAY with what to do.
-- A settings page holds every option, saved at once.
-- The window can be resized and maximized, and takes a background picture of yours: choose
-  one, or drop it on the window.
-
-### Smooth from the first start
-
-- **No freeze when a new scene appears.** Whiskey remembers the pipelines each run draws
-  with and prepares them while the menu shows, so they are ready before you play. Without
-  that, arriving in the world alone was a 4-second stop.
-- **The package carries the lists of the test runs,** so even the first start benefits.
-- **Every processor thread prepares the shaders while the game waits for them,** as long as
-  the PC has memory free (1.5 GB); once you play, three quarters of them go on in the
-  background.
-- **Every stop of 250 ms or more is logged with its cause** (`hitch:` lines), so what is left
-  can be found and fixed.
-
-### Lighter on memory
-
-- **RAM:** pipelines checked at the start no longer translate their shaders until a draw
-  needs them. That is about 0.8 GB less RAM, and a start held about 25 s in place of 70.
-- **Video memory:** on a card with less than 10 GB, the game's texture budget is set to stay
-  under the card's own (3000 MB, or 2500 MB with frame generation), unless you choose one.
-  Past the budget, Windows moves memory to the PC's and frames slow down.
-- **Frame generation lets its memory go when you turn it off** on such a card.
-
-### A sharper picture
-
-The game's interface is drawn at your screen's size, and the window shows it as it is. It
-used to be drawn at 4K whatever the screen and then shrunk: more work for the card and a
-softer picture.
-
-### Ultrawide screens
-
-The output sizes 2560x1080, 3440x1440, 3840x1600 and 5120x1440 (Settings, Output size). The
-game's view takes the screen's whole width, with the same height of view as on a 16:9 screen
-and more on the sides; the game's interface stays 16:9, in the middle of the screen. A wider
-view draws more, so it costs the card more than a 16:9 one of the same height.
-
-### And more
-
-- A pipeline the graphics driver's compiler crashes on (seen once on an AMD card, at the first
-  start) is left out at the next start: start the game again and it goes on, the one effect
-  missing. `cache\pipelines\crashed.txt` lists them; delete it after a driver update.
-- `shader_wait = needed` in `options.ini`: a shorter first start, the shaders the first scenes
-  do not need being prepared while you play (short pauses are possible until then).
-- A 50 fps cap beside the game's own 30, 40 and 60.
-- Frame generation is never locked: the menu in the game (F10) always turns it on or off.
-- The log says how busy the card is and how much video memory and RAM are in use;
-  `WHISKEY_CARD_TIMES=1` says where the card's time goes.
-- In-game settings (F10) and performance panel (F9) with their own look.
-
-## Playing
-
-1. Download the latest zip from [Releases](https://github.com/marquezinii/whiskey/releases/latest)
-   and unpack it anywhere, on an SSD with about 10 GB free for the caches.
-2. Start `Whiskey.exe`. It looks for the game, reads your PC and asks two questions: whether
-   to download DLSS, Streamline and FSR, and whether to write the NVIDIA driver setting.
+1. Download `Whiskey-Setup-<version>.exe` from the
+   [latest release](https://github.com/marquezinii/whiskey/releases/latest) and run it. It
+   needs no administrator rights. Pick a folder on an SSD with about 10 GB free for the caches.
+2. Start Whiskey. It finds your game, reads your PC and picks a preset, offers to download
+   DLSS, Streamline and FSR from NVIDIA's and AMD's own repositories, and, on an NVIDIA card,
+   to write the one driver setting the game needs.
 3. Press **PLAY**.
 
-The first start prepares the game's shaders before the menu takes input, which can take 15
-to 30 minutes; the progress shows at the top of the screen. Later starts take under a minute.
+The first start prepares the game's shaders before the menu takes input, which can take 15 to
+30 minutes; the progress shows at the top of the screen. Later starts take under a minute.
 
-In the game: **F10** opens the settings (upscaler, frame generation, Reflex, the game's own
-graphics options) and **F9** the performance panel.
+Prefer no installer? `whiskey-v<version>-windows-x64.zip` from the same release unpacks
+anywhere; start `Whiskey.exe`. Coming from another launcher? Whiskey brings your saves, and
+everything from an earlier Whiskey or Yotikz install (options, saves, caches).
 
-Beside `Whiskey.exe`:
+Windows may warn about an app it has not seen before: the files are not signed with a paid
+certificate. Each release lists the SHA-256 of its files so you can check what you downloaded.
 
-| | |
-| --- | --- |
-| `options.ini` | what the launcher starts the game with (its settings page writes it) |
-| `bindings.ini` | the mouse and keyboard bindings |
-| `logs\play.log` | the last run's log (*Open logs* in the launcher) |
-| `data\` | your saves and the game's settings |
-| `cache\` | translated shaders, compiled pipelines and decompressed game data |
+## The launcher
+
+A native Windows app: no web view, no background service, nothing running while you play but
+the game.
+
+- **Home:** PLAY, the quick options under it (size, frame rate, display, preset), how long you
+  have played, and a card that says what this PC still needs.
+- **Graphics:** presets for your PC (Light, Balanced, Quality) at any time; output size
+  including ultrawide; full screen or window; frame-rate cap; VSync; a cap for G-Sync and
+  FreeSync screens; upscaler, mode and sharpening; frame generation; Reflex; DLSS's model; ray
+  tracing; texture budget; texture sharpness and anisotropic filtering; shader math; game
+  priority; the performance panel.
+- **Game:** intro video, what the launcher does once the game starts, a desktop shortcut that
+  plays without the window (`Whiskey.exe --play`), the game's folder, add-ons you own, mouse
+  and keyboard with their bindings.
+- **Controller:** the pads connected now, the button symbols the game shows (Xbox or
+  PlayStation), and a DualSense's adaptive triggers, their strength, haptics and touchpad.
+- **Mods:** installed and kept up to date by the launcher, each from its author's own
+  releases.
+- **Saves:** bring saves from another launcher or everything from an earlier install; back
+  them up with one click.
+- **System:** your graphics card and its driver, a check of the install, the libraries,
+  Whiskey's own versions (update, or go back to any earlier one), language, background
+  picture, logs, caches.
+- **Help:** report a problem, the community, and a support bundle (your log and options in one
+  zip, without your name).
+
+In the game: **F10** opens its settings and **F9** the performance panel.
+
+## Pads
+
+- **Xbox pads** work as they are, trigger rumble included.
+- **DualSense, DualSense Edge and DualShock 4** are read directly, by cable or Bluetooth, with
+  no other program: the game's own PS5 trigger effects on the adaptive triggers, the light
+  bar, the PS5's rumble, haptics on the pad's actuators (by USB), the touchpad, and
+  PlayStation symbols on the game's button prompts. Close Steam Input and DS4Windows for the
+  game, or they hide the pad from it.
+- **Mouse and keyboard** play as a pad with a 1:1 aim; the bindings are in `bindings.ini`.
+
+## Smooth, and light on your PC
+
+- **No freeze when a new scene appears:** the pipelines each run draws with are remembered
+  and prepared while the menu shows; the package carries the lists of its test runs, so the
+  first start benefits too.
+- **Memory kept in check:** on a card with less than 10 GB the game's texture budget is set
+  to stay under the card's own, and frame generation lets its memory go when turned off.
+- **AMD cards:** shaders made the way AMD's driver takes them; a pipeline the driver's
+  compiler crashes on is left out at the next start, which the launcher does by itself.
+- **Every stop of 250 ms or more is logged with its cause** (`hitch:` lines in
+  `logs\play.log`), so what is left can be found and fixed.
+- **G-Sync and FreeSync:** the layer presents the way a variable-rate screen needs, and can
+  hold the frame rate just under the screen's own.
 
 ## For weaker PCs
 
-What frees the most with the least change to the picture, tried on an RTX 4060 8 GB:
+The **Light** preset sets most of this for you. What frees the most with the least change to
+the picture, tried on an RTX 4060 8 GB:
 
 | Where | Setting | What it does |
 | --- | --- | --- |
-| Launcher | Console: Series S | less memory for everything |
-| Launcher | Frame-rate cap: 30 | the game's own rate; steadier than chasing 60 |
-| Launcher | Output size: 1664x936 or 1280x720 | the game renders at half of it: less work, a softer picture |
-| Launcher | Texture budget: 2500 MB | keeps a 6 to 8 GB card under its budget |
-| Launcher | Frame generation: off under 30 fps | under that, generated pictures smear edges and cost the processor |
-| F10, Picture | Upscaler mode: performance, or ultra performance | ultra performance is softer |
+| Graphics | Console: Series S | less memory for everything |
+| Graphics | Frame-rate cap: 30 | the game's own rate; steadier than chasing 60 |
+| Graphics | Output size: 1664x936 or 1280x720 | less work for the card, a softer picture |
+| Graphics | Texture budget: 2500 MB | keeps a 6 to 8 GB card under its budget |
+| Graphics | Frame generation: off under 30 fps | under that, generated pictures smear edges and cost the processor |
+| Graphics | Upscaler mode: performance | ultra performance is softer still |
+| Graphics | Fast shader math: on | less work for the card in the heaviest draws |
 | F10, Untested | Small object cull size: 2 (4 on a slow processor) | small far objects are not drawn |
 | F10, Untested | Particle shadows: off | hardly visible |
-| `options.ini` | `fast_math = on` | less work for the card in the heaviest draws, the same picture to the eye |
-| `options.ini` | `fast_math = max` | about 2.5% less again; go back to `on` if black or white specks show |
-
-Leave **Object detail distance** and the **texture distances** at their defaults: lower, they
-can break textures (the water's). The F10 menu's other pages: the right arrow key.
 
 If the game is slow while the graphics card is far from busy (the F9 panel, or `card about N%
 busy` in `logs\play.log`), the processor is the limit: close other programs, keep the 30 cap
-and frame generation off.
+and frame generation off, and try *Game priority: High*.
 
 ## Requirements
 
 - Windows 10 or 11, 64-bit.
 - A processor with AVX2 (most from 2013 on); the launcher checks it.
 - A DirectX 12 graphics card with 8 GB of memory or more; DLSS and its frame generation need
-  an NVIDIA RTX card (frame generation an RTX 40 or 50), FSR works on any. On an AMD card,
-  keep the driver up to date.
+  an NVIDIA RTX card (frame generation an RTX 40 or 50), FSR works on any. Keep the driver up
+  to date: *System* shows its version and where to get the newest.
 - 16 GB of RAM. Close other programs while you play: the game uses 6 to 8 GB.
 - Your own copy of the game.
 
+## Beside `Whiskey.exe`
+
+| | |
+| --- | --- |
+| `options.ini` | what the launcher starts the game with, every option explained in it |
+| `bindings.ini` | the mouse and keyboard bindings |
+| `logs\play.log` | the last run's log |
+| `data\` | your saves and the game's settings |
+| `cache\` | translated shaders, compiled pipelines and decompressed game data |
+| `mods\` | the mods |
+
 ## Building
 
-Requirements: Windows 10/11 x64, Rust (the version `rust-toolchain.toml` pins), the MSVC C++
-build tools, and `dxc` (the one `DXC` names, else the newest of the Windows Kits, else `dxc`
-on the path), which compiles the replacement shaders in `shaders/replace`.
+Windows 10/11 x64, Rust (the version `rust-toolchain.toml` pins), the MSVC C++ build tools,
+and `dxc` (the one `DXC` names, else the newest of the Windows Kits), which compiles the
+replacement shaders in `shaders/replace`.
 
 ```powershell
 cargo build --release -p whiskey -p whiskey-launcher
-cargo test -p whiskey-launcher
+cargo test -p whiskey-launcher -p whiskey-core
+scripts\release.ps1    # dist\: the package and, with NSIS installed, the installer
 ```
 
-`scripts\package.ps1 -Redist <folder> -Out <folder>` makes the package: the launcher, the
-layer, the replacement shaders, the pipeline lists and the redistributables the script names.
+Work happens on the `dev` branch; a merge into `main` that raises the version publishes the
+release by itself. [CONTRIBUTING.md](CONTRIBUTING.md) has the rest, [AGENTS.md](AGENTS.md)
+what AI agents must follow, and [GOVERNANCE.md](GOVERNANCE.md) how the project is run.
+Contributions made with AI are welcome when they say so.
 
-## Credits
+## Community
 
-Whiskey is made by **yotikz_0**. Its layer is built on larp, a modified [VIctory](https://github.com/Marvisak/VIctory).
-[CREDITS.md](CREDITS.md) names everyone whose work is in Whiskey.
+- [Issues](https://github.com/marquezinii/whiskey/issues/new/choose) for crashes, graphics
+  faults and slow scenes.
+- [Discussions](https://github.com/marquezinii/whiskey/discussions) for ideas, questions and
+  how a release runs on your PC.
+- [SECURITY.md](SECURITY.md) for anything that should not be public yet.
 
-## License
+## Credits and licence
+
+Whiskey stands on other people's work: its layer comes from Yotikz by yotikz_0, built on larp,
+a modified [VIctory](https://github.com/Marvisak/VIctory), with parts from Darner, VODKA and
+larp. [CREDITS.md](CREDITS.md) names everyone, and
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) the files the package carries that are not
+Whiskey's.
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
