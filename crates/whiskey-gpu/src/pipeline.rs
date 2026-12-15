@@ -1012,6 +1012,7 @@ mod crashed;
 mod created;
 pub(crate) mod host;
 mod make;
+mod prune;
 pub(crate) mod sampler_order;
 
 /// Has the blobs' writer append to the lists of the title's creations
@@ -1034,8 +1035,10 @@ pub fn stacks_at_stall(dump: fn()) {
 }
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
-/// creates, in `dir` (a folder of the cache) across runs.
+/// creates, in `dir` (a folder of the cache) across runs, and lets go of
+/// the sets there of hosts no longer run ([`prune`]).
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
+    prune::start(&dir);
     blobs::use_pipeline_cache(dir);
 }
 

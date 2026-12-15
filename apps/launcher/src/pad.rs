@@ -1,7 +1,9 @@
 //! The pads' switches: what `options.ini` says of the button symbols, a DualSense's adaptive
-//! triggers and haptics and a PlayStation pad's touchpad, as the layer takes them.
+//! triggers and haptics, a PlayStation pad's touchpad, the vibration that follows the device in
+//! use and the accessibility options (face buttons swapped, the sticks' curve), as the layer takes
+//! them.
 
-use crate::options::{Options, PadSymbols, Touchpad};
+use crate::options::{Options, PadSymbols, StickCurve, Touchpad};
 use std::ffi::OsString;
 
 /// The layer's switches for the pads. A feature left on is left to the layer (on while a
@@ -34,6 +36,17 @@ pub fn env(o: &Options) -> Vec<(&'static str, OsString)> {
         }
         .into(),
     ));
+    if !o.vibration_follows_input {
+        env.push(("WHISKEY_VIBRATION_FOLLOWS_INPUT", "0".into()));
+    }
+    if o.swap_face_buttons {
+        env.push(("WHISKEY_SWAP_FACE_BUTTONS", "1".into()));
+    }
+    match o.stick_curve {
+        StickCurve::Default => {}
+        StickCurve::Smooth => env.push(("WHISKEY_STICK_CURVE", "smooth".into())),
+        StickCurve::SmoothAim => env.push(("WHISKEY_STICK_CURVE", "smooth_aim".into())),
+    }
     env
 }
 
@@ -128,11 +141,22 @@ mod tests {
         let read = |o: &Options| env(o).into_iter().map(|(k, v)| (k, v.to_string_lossy().into_owned())).collect::<Vec<_>>();
         let plain = read(&Options::default());
         assert_eq!(plain, [("WHISKEY_PROMPTS", "auto".to_owned()), ("WHISKEY_DS_TOUCHPAD", "on".to_owned())]);
-        let o = Options { adaptive_triggers: false, haptics: false, pad_symbols: PadSymbols::PlayStation, trigger_strength: 2, ..Options::default() };
+        let o = Options {
+            adaptive_triggers: false,
+            haptics: false,
+            pad_symbols: PadSymbols::PlayStation,
+            trigger_strength: 2,
+            vibration_follows_input: false,
+            swap_face_buttons: true,
+            stick_curve: StickCurve::Smooth,
+            ..Options::default()
+        };
         let set = read(&o);
         let get = |k: &str| set.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("WHISKEY_PROMPTS"), Some("playstation"));
         assert_eq!((get("WHISKEY_DS_TRIGGERS"), get("WHISKEY_DS_HAPTICS")), (Some("0"), Some("0")));
+        assert_eq!(get("WHISKEY_VIBRATION_FOLLOWS_INPUT"), Some("0"));
+        assert_eq!((get("WHISKEY_SWAP_FACE_BUTTONS"), get("WHISKEY_STICK_CURVE")), (Some("1"), Some("smooth")));
         assert_eq!(get("WHISKEY_DS_TRIGGER_STRENGTH"), None, "no strength for triggers that are off");
         let weak = read(&Options { trigger_strength: 1, ..Options::default() });
         assert!(weak.contains(&("WHISKEY_DS_TRIGGER_STRENGTH", "medium".to_owned())));

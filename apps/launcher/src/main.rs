@@ -52,7 +52,7 @@ mod update;
 use canvas::{Canvas, Surface};
 use github::Release;
 use lang::tr;
-use options::{ADDONS, ANISOTROPY, AfterLaunch, DLSS_PRESETS, FRAME_RATES, Language, MipBias, Options, PadSymbols, Priority, RESOLUTIONS, STREAM_BUDGETS, ShaderWait, Touchpad};
+use options::{ADDONS, ANISOTROPY, AfterLaunch, DLSS_PRESETS, FRAME_RATES, Language, MipBias, Options, PadSymbols, Priority, RESOLUTIONS, STREAM_BUDGETS, ShaderWait, StickCurve, Touchpad};
 use play::Layout;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -1127,6 +1127,9 @@ fn step(o: &mut Options, id: Id, back: bool) -> bool {
         Id::AdaptiveTriggers => o.adaptive_triggers = !o.adaptive_triggers,
         Id::Haptics => o.haptics = !o.haptics,
         Id::Touchpad => o.touchpad = around(&[Touchpad::On, Touchpad::Map, Touchpad::Split, Touchpad::Off], &o.touchpad, back),
+        Id::VibrationFollowsInput => o.vibration_follows_input = !o.vibration_follows_input,
+        Id::SwapFaceButtons => o.swap_face_buttons = !o.swap_face_buttons,
+        Id::StickCurve => o.stick_curve = around(&[StickCurve::Default, StickCurve::Smooth, StickCurve::SmoothAim], &o.stick_curve, back),
         Id::AutoUpdate => o.check_updates = !o.check_updates,
         Id::Language => o.language = around(&[Language::Auto, Language::English, Language::Portuguese], &o.language, back),
         _ => return false,
@@ -1329,6 +1332,15 @@ fn act(hwnd: HWND, id: Id, part: Part) {
                     });
                     repaint();
                 });
+            }
+        }
+        Id::Exclusions => {
+            if back {
+                let cache = app(|a| a.folder("cache"));
+                let _ = std::fs::create_dir_all(&cache);
+                open(hwnd, &cache, None);
+            } else {
+                open_windows_security(hwnd);
             }
         }
         Id::Report => open_address(hwnd, &format!("{}/issues/new/choose", brand::WEBSITE)),
@@ -1547,6 +1559,15 @@ fn open_address(hwnd: HWND, address: &str) {
         return;
     }
     let (verb, address) = (wide("open"), wide(address));
+    // SAFETY: NUL-terminated strings that outlive the call.
+    unsafe { ShellExecuteW(hwnd, verb.as_ptr(), address.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
+}
+
+/// Opens Windows Security at its virus and threat protection settings, where the player can add
+/// an exclusion by hand. Only this one fixed address: the launcher adds none itself.
+fn open_windows_security(hwnd: HWND) {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let (verb, address) = (wide("open"), wide("windowsdefender://threatsettings"));
     // SAFETY: NUL-terminated strings that outlive the call.
     unsafe { ShellExecuteW(hwnd, verb.as_ptr(), address.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
 }
@@ -2229,6 +2250,9 @@ mod tests {
             Id::AdaptiveTriggers,
             Id::Haptics,
             Id::Touchpad,
+            Id::VibrationFollowsInput,
+            Id::SwapFaceButtons,
+            Id::StickCurve,
             Id::AutoUpdate,
             Id::Language,
         ] {

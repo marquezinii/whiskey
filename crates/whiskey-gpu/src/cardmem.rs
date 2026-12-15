@@ -165,6 +165,7 @@ fn look() -> (Option<Figures>, u64) {
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    TARGET_SEEN.store(l.figures.map_or(0, |f| f.target()), Relaxed);
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
@@ -172,6 +173,16 @@ fn look() -> (Option<Figures>, u64) {
         add(LOOKS_OVER, 1);
     }
     (l.figures, l.heaps)
+}
+
+/// [`Figures::target`] at the last look, 0 before one or with no figures:
+/// for the F9 panel, which reads it without a look of its own (the first
+/// look of a frame asks the system, behind the present too).
+static TARGET_SEEN: AtomicU64 = AtomicU64::new(0);
+
+/// [`TARGET_SEEN`], if a look gave one.
+pub(crate) fn target_seen() -> Option<u64> {
+    Some(TARGET_SEEN.load(Relaxed)).filter(|&t| t > 0)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the

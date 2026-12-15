@@ -35,8 +35,13 @@ Each ported file says where it came from, at its top.
   releases and open pull requests by its contributors (the staging slots of exited threads, unset
   root views, the stream pager's count, the heaps' list, a pipeline's first bind, the fed heap's
   12-byte views, the shader cache on a full disk, the final gather at 4K, the pieces' free runs,
-  the relay, and others); each commit names its origin. Also the design of the XMA decoder's
-  lead, hold and refill and of the Opus and convolution work on threads of their own (VODKA at
+  the relay, and others); each commit names its origin. Also comforts from its open pull
+  requests, written anew: prompts a held key no longer pulls back (2680), the watchdog fed while
+  no frame begins (2983), the cursor hidden while a pad is played (2743), the vibration that
+  follows the device in use (2767), A/B and X/Y swapped (2733) and the eased stick (2812), other
+  hosts' pipeline sets let go of (2607), and the note on Defender's exclusions (3017). Also the
+  design of the XMA decoder's lead, hold and refill and of the Opus and convolution work on
+  threads of their own (VODKA at
   commit 926b76c; the latter from LarpCity #3858 and #5132), the heaps of 4 MiB for ray tracing's and
   geometry's chunks (pull request 2457 by Arkenoz, and LarpCity #5692 as VODKA carries it) and
   the DLSS feature let go before its replacement is made (pull request 1666), and the back

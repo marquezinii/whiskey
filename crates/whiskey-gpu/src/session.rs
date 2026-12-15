@@ -58,6 +58,10 @@ pub struct Figures {
     /// Frames of more than twice the mean frame's time, and of 100 ms or more.
     pub hitches: u64,
     pub long: u64,
+    /// The median frame's time, and the frames of more than twice it: the
+    /// mean moves with the hitches it counts, the median hardly does.
+    pub median: f64,
+    pub past_twice_median: u64,
 }
 
 /// The figures from a histogram like [`TIMES`] (`counts`), the frames' time
@@ -97,6 +101,22 @@ fn figures(counts: &[u32], total_us: u64, long_us: u64, longest_us: u64) -> Opti
         .map(|(_, &c)| u64::from(c))
         .sum();
     let long = counts[(100_000 / BUCKET_US) as usize..].iter().map(|&c| u64::from(c)).sum();
+    // The median's bucket: the first at which half the frames are counted.
+    let (mut seen, mut median_at) = (0u64, last);
+    for (i, &c) in counts.iter().enumerate() {
+        seen += u64::from(c);
+        if seen * 2 >= frames {
+            median_at = i;
+            break;
+        }
+    }
+    let median_us = mean_of(median_at);
+    let past_twice_median = counts
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i as f64 * BUCKET_US as f64 >= 2.0 * median_us)
+        .map(|(_, &c)| u64::from(c))
+        .sum();
     Some(Figures {
         frames,
         seconds: total_us as f64 / 1e6,
@@ -106,6 +126,42 @@ fn figures(counts: &[u32], total_us: u64, long_us: u64, longest_us: u64) -> Opti
         longest: longest_us as f64 / 1000.0,
         hitches,
         long,
+        median: median_us / 1000.0,
+        past_twice_median,
+    })
+}
+
+/// What a window of frames was like (the log's line every few seconds,
+/// `crate::host`'s meter), from the times between their presents in
+/// microseconds, shortest first: the lows as [`figures`] has them (the mean
+/// of the slowest `share`, one frame at least), the median and the longest,
+/// in milliseconds, and the frames of more than twice the median.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Window {
+    pub low_1: f64,
+    pub low_01: f64,
+    pub median: f64,
+    pub longest: f64,
+    pub past_twice_median: usize,
+}
+
+/// [`Window`] of `sorted` (shortest first); none for no frames. No
+/// allocation: the caller sorts what it already keeps.
+pub(crate) fn window(sorted: &[u32]) -> Option<Window> {
+    let (&longest, n) = (sorted.last()?, sorted.len());
+    let low = |share: f64| {
+        let k = ((n as f64 * share).ceil() as usize).clamp(1, n);
+        sorted[n - k..].iter().map(|&us| f64::from(us)).sum::<f64>() / k as f64 / 1000.0
+    };
+    let median = sorted[n / 2];
+    // The first frame past twice the median, and all after it.
+    let past = n - sorted.partition_point(|&us| u64::from(us) <= 2 * u64::from(median));
+    Some(Window {
+        low_1: low(0.01),
+        low_01: low(0.001),
+        median: f64::from(median) / 1000.0,
+        longest: f64::from(longest) / 1000.0,
+        past_twice_median: past,
     })
 }
 
@@ -121,8 +177,9 @@ pub fn summary() -> Option<String> {
     let [made, loaded, _, _] = crate::pipeline::host_counts();
     Some(format!(
         "whiskey: this run: {} frames in {:.0} s, mean {:.1} fps ({:.2} ms); slowest 1% {:.2} ms ({:.1} fps), \
-         slowest 0.1% {:.2} ms ({:.1} fps), longest {:.1} ms; {} hitches past twice the mean, {} frames of 100 ms or \
-         more; host pipelines {made} made here and {loaded} loaded from disk",
+         slowest 0.1% {:.2} ms ({:.1} fps), longest {:.1} ms; {} hitches past twice the mean, {} frames past twice \
+         the median ({:.2} ms), {} frames of 100 ms or more; host pipelines {made} made here and {loaded} loaded from \
+         disk",
         f.frames,
         f.seconds,
         f.mean_fps,
@@ -133,6 +190,8 @@ pub fn summary() -> Option<String> {
         1000.0 / f.low_01,
         f.longest,
         f.hitches,
+        f.past_twice_median,
+        f.median,
         f.long,
     ))
 }
@@ -217,5 +276,41 @@ mod tests {
     #[test]
     fn a_run_without_frames_says_nothing() {
         assert!(figures(&[0; BUCKETS], 0, 0, 0).is_none());
+    }
+
+    #[test]
+    fn frames_past_twice_the_median_are_counted_whatever_the_mean() {
+        // Many long frames raise the mean past half their time: twice the
+        // mean misses them, twice the median does not.
+        let (c, t, l, m) = histogram(&[(16_700, 990), (40_000, 10)]);
+        let f = figures(&c, t, l, m).unwrap();
+        assert!((f.median - 16.75).abs() < 0.06, "{f:?}");
+        assert_eq!((f.past_twice_median, f.hitches), (10, 10), "{f:?}");
+        let (c, t, l, m) = histogram(&[(16_700, 600), (40_000, 400)]);
+        let f = figures(&c, t, l, m).unwrap();
+        assert_eq!((f.past_twice_median, f.hitches), (400, 0), "{f:?}");
+    }
+
+    #[test]
+    fn a_window_has_its_lows_its_median_and_the_frames_past_twice_it() {
+        let mut times: Vec<u32> = vec![16_700; 297];
+        times.extend([40_000, 50_000, 90_000]);
+        times.sort_unstable();
+        let w = window(&times).unwrap();
+        // 300 frames: the slowest hundredth is the three long ones, the
+        // thousandth the longest alone.
+        assert!((w.low_1 - 60.0).abs() < 1e-9, "{w:?}");
+        assert!((w.low_01 - 90.0).abs() < 1e-9, "{w:?}");
+        assert!((w.median - 16.7).abs() < 1e-9 && (w.longest - 90.0).abs() < 1e-9);
+        assert_eq!(w.past_twice_median, 3);
+    }
+
+    #[test]
+    fn a_frame_of_exactly_twice_the_median_is_not_past_it() {
+        let w = window(&[10_000, 10_000, 10_000, 20_000]).unwrap();
+        assert_eq!(w.past_twice_median, 0);
+        assert!(window(&[]).is_none());
+        let one = window(&[33_000]).unwrap();
+        assert_eq!((one.low_1, one.low_01, one.past_twice_median), (33.0, 33.0, 0));
     }
 }
