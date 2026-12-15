@@ -289,6 +289,16 @@ impl Locked {
         // SAFETY: as above.
         unsafe { (self.0.used as *mut u64).write_volatile(v) }
     }
+    /// `bytes` leave the title's count. Never below 0: a count that wrapped
+    /// would stand far past the budget, and the title would stream nothing
+    /// more for the rest of the run.
+    fn release_used(&self, bytes: u64) {
+        let used = self.used();
+        if bytes > used {
+            breach(format_args!("a release of {bytes:#x} bytes exceeds the {used:#x} bytes counted"));
+        }
+        self.set_used(used.saturating_sub(bytes));
+    }
     fn budget(&self) -> u64 {
         // SAFETY: as above.
         unsafe { (self.0.budget as *const u64).read_volatile() }
@@ -324,6 +334,19 @@ struct Block {
     kind: Kind,
     /// Its first pages that are committed: its chunk's.
     committed: u32,
+}
+
+impl Block {
+    /// The bytes it was counted for: its committed pages.
+    fn counted(&self) -> u64 {
+        u64::from(self.committed) * PAGE as u64
+    }
+
+    /// Whether a release of `bytes` as `kind` is of this block: its kind,
+    /// and the pages it was counted for.
+    fn releases(&self, kind: Kind, bytes: u64) -> bool {
+        self.kind == kind && bytes.div_ceil(PAGE as u64) == u64::from(self.committed)
+    }
 }
 
 /// A small page: whether it holds GPU chunks, and which of its 16 slots are
@@ -586,18 +609,22 @@ impl State {
             breach(format_args!("{what}: {address:#x}+{bytes:#x} is no block handed out; nothing is given back"));
             return None;
         };
-        if b.kind != kind || (PAGE << b.order) < round64k(bytes) as usize {
+        // The pages it was counted for, not the buddy block's size: three
+        // pages take a block of four, and a release of four would take a
+        // page more than was counted. (Checked before any rounding, which
+        // wraps for a size near the top.)
+        if !b.releases(kind, bytes) {
             breach(format_args!(
                 "{what}: {address:#x}+{bytes:#x} does not match the block handed out there ({:?}, {:#x} bytes); \
                  nothing is given back",
                 b.kind,
-                PAGE << b.order
+                b.counted()
             ));
             return None;
         }
         self.blocks.remove(&page);
         self.give(page, b.order as usize, b.committed);
-        self.counted = self.counted.saturating_sub(round64k(bytes));
+        self.counted = self.counted.saturating_sub(b.counted());
         // The buffers whose memory lies in it have their pieces released, and the
         // ray-tracing structures named in it end.
         crate::pieces::released(address, PAGE << b.order);
@@ -717,7 +744,7 @@ impl State {
         self.index(page, self.small[&page], false);
         self.small.remove(&page);
         self.give(page, 0, 1);
-        t.set_used(t.used().wrapping_sub(PAGE as u64));
+        t.release_used(PAGE as u64);
         self.counted = self.counted.saturating_sub(PAGE as u64);
         add(SMALL_EMPTIED, 1);
         // The title's pager unmaps it for both processors.
@@ -871,11 +898,11 @@ pub unsafe fn free_map(map: *mut u8) {
             add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
             continue;
         }
-        let bytes = round64k(size);
-        if st.unblock(at, bytes, if gpu { Kind::Gpu } else { Kind::Cpu }, "a map's chunk").is_none() {
+        let Some(block) = st.unblock(at, size, if gpu { Kind::Gpu } else { Kind::Cpu }, "a map's chunk") else {
             continue;
-        }
-        t.set_used(t.used().wrapping_sub(bytes));
+        };
+        let bytes = block.counted();
+        t.release_used(bytes);
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
         if gpu {
             crate::texevents::unmapped(at, bytes as usize);
@@ -1038,4 +1065,24 @@ pub(crate) fn line(frames: f64) {
         mb(crate::mips::given_up_bytes()),
         BREACHES.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::{Block, Kind, PAGE};
+
+    #[test]
+    fn a_block_is_released_for_the_pages_it_was_counted_for_not_its_buddy_size() {
+        let page = PAGE as u64;
+        // Three pages counted, in a buddy block of four.
+        let b = Block { order: 2, kind: Kind::Cpu, committed: 3 };
+        assert_eq!(b.counted(), 3 * page);
+        for bad in [4 * page, 2 * page, u64::MAX, 0] {
+            assert!(!b.releases(Kind::Cpu, bad), "{bad:#x}");
+        }
+        assert!(!b.releases(Kind::Gpu, 3 * page));
+        assert!(b.releases(Kind::Cpu, 3 * page));
+        // A size that rounds up to the same three pages.
+        assert!(b.releases(Kind::Cpu, 2 * page + 1));
+    }
 }
