@@ -65,7 +65,10 @@
 //!
 //! Memory of their own is taken where the bytes it costs fit the card's room
 //! ([`fits`]; else the layout is made without, and the log says so), or
-//! whatever it costs where a variable names the formats.
+//! whatever it costs where a variable names the formats. Asked for
+//! (`WHISKEY_ALIAS_BYTES=1`, [`bytes_on`]), any two overlap by no more than
+//! the bytes they have in common on the console's pages, at the cost of
+//! some hundreds of MB more.
 //!
 //! Lock order: [`STATE`] is taken under a texture's own lock
 //! (`crate::resource` `hosted`); a buffer's copy asks for its place with no
@@ -478,10 +481,17 @@ fn lay_out(
     let slots: Vec<Slot> =
         ones.iter().map(|o| Slot { size: o.size, alignment: o.alignment, heap: o.heap, address: o.address }).collect();
     let heaps_n = if one_heap { 1 } else { 3 };
+    // With `WHISKEY_ALIAS_BYTES=1`, how far two may overlap ([`room`]).
+    let room = bytes_on().then(|| room(&common, &ones.iter().map(|o| (o.size, o.bytes)).collect::<Vec<_>>()));
     // Largest first, each at the lowest offset (0, or the end of one
     // placed) where everything placed that it would overlap shares a page
-    // with it and may overlap it; the members `own` overlap none.
-    let packed = |own: &[bool]| pack(&slots, heaps_n, |i, j, _| shares[i][j] && !own[i] && !own[j] && !apart(i, j));
+    // with it and may overlap it (by no more than their room, where that is
+    // asked); the members `own` overlap none.
+    let packed = |own: &[bool]| {
+        pack(&slots, heaps_n, |i, j, bytes| {
+            shares[i][j] && !own[i] && !own[j] && !apart(i, j) && room.as_ref().is_none_or(|r| bytes <= r[i][j])
+        })
+    };
     let total = |placed: &[Vec<(u64, u64, usize)>]| placed.iter().map(|there| heap_size(there, &slots).0).sum::<u64>();
     let mut own: &[bool] = &wanted;
     let (offsets, placed) = if wanted != forced {
@@ -606,6 +616,44 @@ fn sharing(spans: &[&[Span]]) -> (Vec<Vec<bool>>, Vec<Vec<u64>>) {
         }
     }
     (shares, common)
+}
+
+/// How far the host copies of two members may overlap, in bytes (`[i][j]`),
+/// with `WHISKEY_ALIAS_BYTES=1` ([`bytes_on`]): the bytes the two have in
+/// common on the console's pages (`common`, [`sharing`]), scaled to each
+/// one's host copy (`sizes`: host bytes, title bytes), the smaller of the
+/// two. Two with no byte in common get none.
+fn room(common: &[Vec<u64>], sizes: &[(u64, u64)]) -> Vec<Vec<u64>> {
+    let host = |bytes: u64, k: usize| (u128::from(bytes) * u128::from(sizes[k].0) / u128::from(sizes[k].1.max(1))) as u64;
+    (0..sizes.len()).map(|i| (0..sizes.len()).map(|j| host(common[i][j], i).min(host(common[i][j], j))).collect()).collect()
+}
+
+/// Whether two members overlap by no more than their bytes in common
+/// ([`room`]): `WHISKEY_ALIAS_BYTES=1`; off unless asked.
+///
+/// Where the console leaves part of a member's memory to it alone, what it
+/// held there is still there at its next use, and the title may read it
+/// whatever its barriers say: overlapping two anywhere they share a page
+/// left coloured outlines along edges, on cards that share the pool. Kept
+/// within their bytes in common, the pool grows: on an 8 GB card's limits
+/// (Series S, 1440p) it came to 1,928 MB against 1,287 MB, the card's use
+/// to 7.8 GB against 7.1 GB, past the layer's target of 6.7 GB, frame rates
+/// the same (clancy-larp's runs). So it is a choice for a card with memory
+/// to spare, not checked against the card's room. From clancy-larp
+/// (ka1qux/clancy-larp, GPL-3.0-or-later) af2b98c and f09c5c2, VODKA's
+/// overlap limit (skuza-oss/vodka, GPL-3.0-or-later).
+fn bytes_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = std::env::var("WHISKEY_ALIAS_BYTES").is_ok_and(|v| matches!(v.trim(), "1" | "on"));
+        if on {
+            tracing::info!(
+                "alias pool: members overlap by no more than the bytes they share on the console (WHISKEY_ALIAS_BYTES=1): \
+                 more card memory"
+            );
+        }
+        on
+    });
+    *ON
 }
 
 /// What [`pack`] needs of a member: its host copy's size and alignment, its
@@ -893,6 +941,29 @@ mod kept_apart_tests {
         for other in [mask, drawn, sampled] {
             assert!(!kept_apart((&storage, full), (&other, part), part));
         }
+    }
+
+    #[test]
+    fn members_overlap_by_no_more_than_the_bytes_they_share_on_the_console() {
+        // Page A: member 0 has all of it, member 1 its first 16 KiB. Page B:
+        // member 1 alone. Member 2 has a page of its own.
+        let a = [([0, 1], 0, 0x10000)];
+        let b = [([0, 1], 0, 0x4000), ([0, 2], 0, 0x10000)];
+        let c = [([0, 3], 0, 0x8000)];
+        let (_, common) = sharing(&[&a, &b, &c]);
+        // Host copies the size of the title's, but member 1's twice its.
+        let room = room(&common, &[(0x10000, 0x10000), (0x28000, 0x14000), (0x8000, 0x8000)]);
+        // 16 KiB in common: 16 KiB of member 0's copy, 32 KiB of member 1's;
+        // the smaller.
+        assert_eq!((room[0][1], room[1][0]), (0x4000, 0x4000));
+        assert_eq!((room[0][2], room[2][1]), (0, 0));
+        // Packed with that room: member 1 goes past member 0's first 48 KiB.
+        let slot = |size: u64, address: usize| Slot { size, alignment: 0x4000, heap: 0, address };
+        let slots = [slot(0x10000, 0), slot(0x28000, 1)];
+        let (offsets, _) = pack(&slots, 1, |i, j, bytes| bytes <= room[i][j]);
+        assert_eq!(offsets, [0x28000, 0]);
+        let (offsets, _) = pack(&slots, 1, |_, _, _| true);
+        assert_eq!(offsets, [0, 0]);
     }
 
     #[test]
