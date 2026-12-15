@@ -12935,6 +12935,7 @@ impl Meter {
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
             crate::pipeline::presented(now - before);
+            crate::session::frame(now - before);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "whiskey_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -13807,6 +13808,7 @@ impl Host {
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
+        crate::session::card_memory(own.Budget, own.CurrentUsage, shared.CurrentUsage);
         if last[0] != 0 && last[0].abs_diff(own.Budget) >= (256u64 << 20) {
             tracing::debug!(
                 "card memory: the system changed its budget from {} MB to {} MB (frame {}); at the last look {} MB of \

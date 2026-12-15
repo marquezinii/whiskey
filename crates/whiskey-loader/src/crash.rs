@@ -49,11 +49,37 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
     }
 }
 
+/// What other parts of the layer add to every crash report: their state,
+/// read without a lock (a thread that faulted may hold any).
+static NOTES: std::sync::RwLock<Vec<fn() -> String>> = std::sync::RwLock::new(Vec::new());
+
+/// Adds `note` to every crash report from now on: lines (each ending in a
+/// newline) saying the state of a part of the layer. It must take no lock.
+pub fn add_crash_note(note: fn() -> String) {
+    NOTES.write().unwrap_or_else(|e| e.into_inner()).push(note);
+}
+
+/// The notes of [`add_crash_note`]; nothing if they are being added to.
+fn notes() -> String {
+    NOTES.try_read().map(|n| n.iter().map(|note| note()).collect()).unwrap_or_default()
+}
+
+/// Appends `text` to the file `name` beside the crash log (a line for each
+/// run, say), if the crash log has a place.
+pub fn log_beside(name: &str, text: &str) {
+    use std::io::Write;
+    let Some(file) = LOG.get() else { return };
+    let opened = std::fs::OpenOptions::new().create(true).append(true).open(file.with_file_name(name));
+    if let Ok(mut f) = opened {
+        let _ = writeln!(f, "{text}");
+    }
+}
+
 /// Appends a failure that is not an exception (the host GPU's) to the crash
 /// log, with the title's last debug output, and prints it.
 pub fn log_crash(text: &str) {
     let text = format!("{text}
-{}", title_output());
+{}{}", notes(), title_output());
     eprint!("{text}");
     append_to_log(&text);
 }
@@ -523,7 +549,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         }
     }
     if to_file {
-        let said = title_output();
+        let said = notes() + &title_output();
         eprint!("{said}");
         text.push_str(&said);
         append_to_log(&text);

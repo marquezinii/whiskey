@@ -237,6 +237,7 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 /// the code and the caller, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
+    say_the_run();
     // A DualSense keeps its last trigger effect: let go before ending.
     super::gameinput::shutdown();
     host::exit(code)
@@ -259,6 +260,26 @@ pub extern "C" fn terminate() -> ! {
 pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
     tracing::error!(from = %host::callers(), "title: passed an invalid parameter");
     host::abort()
+}
+
+/// Puts the layer's state in every crash report (the frame, the card's memory,
+/// the pipelines being made: `whiskey_gpu::session`).
+pub fn report_layer_state() {
+    whiskey_loader::add_crash_note(whiskey_gpu::session::crash_note);
+}
+
+/// Says what the run was like as the title ends: in the log, and as a line of
+/// `runs.log` beside the crash log, where the runs of one build and another
+/// can be compared. Once, whichever way the title ends.
+fn say_the_run() {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let Some(run) = whiskey_gpu::session::summary() else { return };
+    tracing::info!("{run}");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    whiskey_loader::log_beside("runs.log", &format!("unix time {now}, version {}: {run}", env!("CARGO_PKG_VERSION")));
 }
 
 /// Logs where the host C runtime's `abort` was called from: an exit with
@@ -321,6 +342,7 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
+        say_the_run();
         super::gameinput::shutdown();
     }
     host::terminate_process(process, code)

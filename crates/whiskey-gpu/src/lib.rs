@@ -101,6 +101,7 @@ mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
+pub mod session;
 mod memory;
 mod mip_bias;
 mod shadow;

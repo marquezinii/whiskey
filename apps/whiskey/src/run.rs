@@ -148,6 +148,7 @@ pub fn run(
     whiskey_loader::report_crashes();
     whiskey_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     whiskey_hle::modules::kernel::report_host_aborts();
+    whiskey_hle::modules::kernel::report_layer_state();
     whiskey_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     whiskey_hle::modules::d3d12x::stacks_at_stall(whiskey_loader::dump_stacks);
