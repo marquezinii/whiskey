@@ -3148,9 +3148,11 @@ fn constant_bytes(size: u32) -> u32 {
 /// filter is changed for what it was, whatever the bias. Only the samplers
 /// of descriptor heaps come through here, when their host descriptors are
 /// made: static samplers (`crate::pipeline`) stay the title's, and none is
-/// made again because the render scale changed.
-fn title_sampler(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
-    crate::aniso::adjust(crate::mip_bias::adjust(desc))
+/// made again because the render scale changed. `upscaler_bias`: a console
+/// description that carries the title's upscaler bias
+/// (`crate::sampler::upscaler_bias`), which the automatic bias leaves alone.
+fn title_sampler(desc: D3D12_SAMPLER_DESC, upscaler_bias: bool) -> D3D12_SAMPLER_DESC {
+    crate::aniso::adjust(crate::mip_bias::adjust(desc, upscaler_bias))
 }
 
 /// Makes the host descriptor for `view` at `at`: the host resource it
@@ -3299,17 +3301,14 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = title_sampler(unsafe {
-                std::ptr::from_ref(words)
-                    .cast::<D3D12_SAMPLER_DESC>()
-                    .read_unaligned()
-            });
+            let words = unsafe { std::ptr::from_ref(words).cast::<D3D12_SAMPLER_DESC>().read_unaligned() };
+            let desc = title_sampler(words, false);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
         }
         View::ConsoleSampler(words) => {
-            let desc = title_sampler(crate::sampler::console(words));
+            let desc = title_sampler(crate::sampler::console(words), crate::sampler::upscaler_bias(words));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
