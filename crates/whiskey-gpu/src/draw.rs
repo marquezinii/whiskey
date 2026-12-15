@@ -1741,14 +1741,38 @@ pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
 
 fn forget_heap_at(at: usize) {
     // Taken out under the lock and dropped after it: a large heap's picks
-    // hold tens of thousands of entries and copies, and every recording
-    // thread passes through this lock.
-    let gone = HEAP_PICKS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_mut()
-        .and_then(|kept| kept.remove(&at));
+    // hold tens of thousands of entries and copies. A pass holds the lock
+    // for as long as it looks at slots (tens of milliseconds at a heap's
+    // first), and the title's release of a heap is not made to wait that
+    // long: while one runs, the next pass takes the entry out
+    // ([`take_forgotten`]), before it looks up any heap's, so a heap made
+    // later at this address still starts from nothing.
+    let mut kept = match HEAP_PICKS.try_lock() {
+        Ok(kept) => kept,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner()).push(at);
+            return;
+        }
+    };
+    let gone = kept.as_mut().and_then(|kept| kept.remove(&at));
+    drop(kept);
     drop(gone);
+}
+
+/// Heaps the title destroyed while a pass held [`HEAP_PICKS`], whose picks
+/// the next pass takes out ([`forget_heap_at`]).
+static FORGOTTEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// The picks of the heaps [`FORGOTTEN`] names, taken out of `kept` (the
+/// map under [`HEAP_PICKS`]'s lock) for the caller to drop once it lets the
+/// lock go.
+fn take_forgotten(kept: &mut std::collections::HashMap<usize, Picks>) -> Vec<Picks> {
+    let mut forgotten = FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
+    if forgotten.is_empty() {
+        return Vec::new();
+    }
+    forgotten.drain(..).filter_map(|at| kept.remove(&at)).collect()
 }
 
 /// The views of [`Picks`]' slots that read one host copy: where they begin
@@ -3682,7 +3706,10 @@ impl State {
         // copies of its memory changed (`descriptor::stage::changes_in`).
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
+        // Declared before the lock's guard so that they are dropped after it.
+        let forgotten;
         let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        forgotten = take_forgotten(kept.get_or_insert_with(Default::default));
         let picks = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
@@ -7426,10 +7453,34 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 
 #[cfg(test)]
 mod heap_picks_tests {
-    use super::{HEAP_PICKS, Picks, forget_heap_at};
+    use super::{HEAP_PICKS, Picks, forget_heap_at, take_forgotten};
+
+    /// The two tests share [`HEAP_PICKS`]: one at a time, or one would see
+    /// the other's lock held.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn a_heap_forgotten_during_a_pass_is_taken_out_by_the_next() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (gone, kept) = (usize::MAX - 3, usize::MAX - 4);
+        let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        let picks = guard.get_or_insert_with(Default::default);
+        picks.insert(gone, Picks::default());
+        picks.insert(kept, Picks::default());
+        // A pass holds the lock: the release does not wait for it.
+        forget_heap_at(gone);
+        let picks = guard.get_or_insert_with(Default::default);
+        assert!(picks.contains_key(&gone), "left for the next pass");
+        assert_eq!(take_forgotten(picks).len(), 1);
+        assert!(!picks.contains_key(&gone));
+        assert!(picks.contains_key(&kept));
+        assert!(take_forgotten(picks).is_empty(), "taken out once");
+        picks.remove(&kept);
+    }
 
     #[test]
     fn forgetting_a_heap_drops_its_picks_and_no_other() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let (gone, kept) = (usize::MAX - 1, usize::MAX - 2);
         {
             let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
