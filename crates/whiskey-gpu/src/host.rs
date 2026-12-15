@@ -13553,6 +13553,7 @@ impl Host {
                 let _zone = whiskey_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 let (interval, flags) = present_params();
+                leave_dxgi_fullscreen(&p.swap_chain);
                 presented(p.swap_chain.Present(interval, flags));
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
@@ -13580,6 +13581,7 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let mut factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let plain = factory.clone();
             // With Streamline, its proxy: the swap chain made through it is
             // Streamline's, which presents and paces DLSS-G's frames.
             if let Some(proxy) = crate::streamline::upgrade_factory(&factory) {
@@ -13617,13 +13619,29 @@ impl Host {
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the
             // title's picture. The layer takes the key itself
-            // ([`alt_enter`]). On the factory the swap chain names as its
-            // parent, which is the one whose association counts.
-            let associated = swap_chain
-                .GetParent::<IDXGIFactory1>()
-                .and_then(|parent| parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER));
-            if let Err(e) = associated {
-                tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
+            // ([`alt_enter`]). The association counts on the factory the
+            // swap chain names as its parent; Streamline's proxy may take
+            // the call without passing it on, or name the system's factory
+            // as the parent, so each of the three is told, once.
+            let mut told: Vec<*mut std::ffi::c_void> = Vec::with_capacity(3);
+            let parent = swap_chain.GetParent::<IDXGIFactory1>();
+            let factories = [
+                ("the swap chain's parent", parent.as_ref().ok().cloned()),
+                ("the factory it was made with", factory.cast::<IDXGIFactory1>().ok()),
+                ("the system's factory", plain.cast::<IDXGIFactory1>().ok()),
+            ];
+            for (which, f) in factories {
+                let Some(f) = f else { continue };
+                if told.contains(&f.as_raw()) {
+                    continue;
+                }
+                told.push(f.as_raw());
+                if let Err(e) = f.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) {
+                    tracing::warn!(error = %e, which, "window: DXGI may still handle Alt+Enter (its full-screen state shows nothing)");
+                }
+            }
+            if let Err(e) = parent {
+                tracing::warn!(error = %e, "window: the swap chain names no parent factory");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
             // Full screen from the start where asked, once a run (a second
@@ -13691,6 +13709,40 @@ fn title_window() -> Option<HWND> {
 
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Set by the picture's window when it is activated or sized ([`alt_enter`]):
+/// the presenter then asks whether DXGI put the swap chain in its own full
+/// screen after all ([`leave_dxgi_fullscreen`]). DXGI is asked on the
+/// presenter's thread only, and a frame with no such event pays one load.
+static CHECK_FULLSCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether an event asked for a check (which it then takes) and `query`
+/// says the swap chain is in DXGI's full screen.
+fn exclusive_after_event(pending: &std::sync::atomic::AtomicBool, query: impl FnOnce() -> Option<bool>) -> bool {
+    pending.swap(false, Ordering::Relaxed) && query() == Some(true)
+}
+
+/// Before a present: the swap chain back to windowed if DXGI's full screen
+/// took it in spite of the window association (a flip-model swap chain
+/// there presents nothing that is seen); the layer's borderless window is
+/// its full screen.
+fn leave_dxgi_fullscreen(swap_chain: &IDXGISwapChain3) {
+    let exclusive = exclusive_after_event(&CHECK_FULLSCREEN, || {
+        let mut full = windows::core::BOOL(0);
+        // SAFETY: a live swap chain and a BOOL to write; no output asked.
+        unsafe { swap_chain.GetFullscreenState(Some(&mut full), None) }.ok()?;
+        Some(full.as_bool())
+    });
+    if !exclusive {
+        return;
+    }
+    // SAFETY: the presenter's own swap chain, on its thread; windowed takes
+    // no output.
+    match unsafe { swap_chain.SetFullscreenState(false, None) } {
+        Ok(()) => tracing::info!("display mode: the swap chain left DXGI's full screen"),
+        Err(e) => tracing::warn!(error = %e, "display mode: the swap chain could not leave DXGI's full screen"),
+    }
+}
 
 /// The DPI of the monitor the picture's window is on, and the height of the
 /// window's client area in that monitor's pixels: for the size of what the
@@ -14348,6 +14400,9 @@ extern "system" fn window_proc(
 /// a window of any size, so neither the copy into them nor frame
 /// generation (made for the picture's size) is told anything.
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    if matches!(message, WM_ACTIVATE | WM_SIZE) && hwnd as usize != 0 && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
+        CHECK_FULLSCREEN.store(true, Ordering::Relaxed);
+    }
     // The start's full screen ([`fullscreen_message`]): the switch Alt+Enter makes.
     if message == fullscreen_message() {
         if hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
@@ -14664,5 +14719,25 @@ mod tests {
     fn a_copy_all_later_ones_write_is_left_out_and_an_overlap_begins_a_run() {
         let c = [(1, 0, 10), (1, 0, 4), (1, 4, 6), (1, 20, 5), (1, 22, 5), (2, 22, 5)];
         assert_eq!(copy_runs(&c), vec![vec![1, 2, 3], vec![4, 5]]);
+    }
+}
+
+#[cfg(test)]
+mod fullscreen_tests {
+    use super::exclusive_after_event;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    #[test]
+    fn dxgi_is_asked_about_its_full_screen_only_once_after_a_window_event() {
+        let pending = AtomicBool::new(false);
+        assert!(!exclusive_after_event(&pending, || panic!("asked with no event")));
+        pending.store(true, Relaxed);
+        assert!(exclusive_after_event(&pending, || Some(true)));
+        assert!(!pending.load(Relaxed));
+        assert!(!exclusive_after_event(&pending, || panic!("asked twice for one event")));
+        pending.store(true, Relaxed);
+        assert!(!exclusive_after_event(&pending, || Some(false)));
+        pending.store(true, Relaxed);
+        assert!(!exclusive_after_event(&pending, || None));
     }
 }
