@@ -1042,7 +1042,7 @@ pub fn landed(into: Destination, ok: bool) {
         }
         let Ok(r) = record_in(&mut m.slots, handle) else { return None };
         let id = b.change?;
-        let cpu = r.range.cpu_read;
+        let cpu = pending_cpu_slices(r).is_some();
         let origin = (r.range.kind, r.range.shifted);
         let c = r.changes.iter_mut().find(|c| c.id == id)?;
         if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
@@ -1120,12 +1120,9 @@ pub fn landed(into: Destination, ok: bool) {
         if let Some(upload) = d.upload {
             queue([upload]);
         }
-        for (slice, image) in d.cpu {
-            r.cpu_slices.insert(slice, image);
-        }
-        if r.range.cpu_read && r.cpu_image.is_none() {
-            r.cpu_image = cpu_image_of(r, &shape);
-        }
+        // Another completion may have finished the image while this one was
+        // detiled outside the lock.
+        commit_cpu_slices(r, d.cpu, |r| cpu_image_of(r, &shape));
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
         c.done.extend(d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
@@ -1390,6 +1387,41 @@ fn detile(
     d
 }
 
+/// Where level 0's detiled slices of `r` go, while its plain image is still
+/// to be made: none once it is (the image is never made again), or for a
+/// texture the title does not read. Asked before a detile, whether to make
+/// the CPU's copy, and again when it is kept: another completion may have
+/// finished the image in between.
+fn pending_cpu_slices(r: &mut Record) -> Option<&mut BTreeMap<u32, Vec<u8>>> {
+    (r.range.cpu_read && r.cpu_image.is_none()).then_some(&mut r.cpu_slices)
+}
+
+/// Keeps `incoming` slices while the image is to be made, then makes it if
+/// they are all there (`finish`). A slice that came after the image was
+/// kept with the handle until its release, never read.
+fn commit_cpu_slices(
+    r: &mut Record,
+    incoming: Vec<(u32, Vec<u8>)>,
+    finish: impl FnOnce(&mut Record) -> Option<CpuImage>,
+) {
+    if let Some(slices) = pending_cpu_slices(r) {
+        slices.extend(incoming);
+        r.cpu_image = finish(r);
+    }
+}
+
+/// The slices in order, in one allocation: the first's when there is one.
+fn join_cpu_slices(slices: BTreeMap<u32, Vec<u8>>) -> Vec<u8> {
+    let remaining = slices.values().skip(1).map(Vec::len).sum();
+    let mut parts = slices.into_values();
+    let mut bytes = parts.next().unwrap_or_default();
+    bytes.reserve_exact(remaining);
+    for part in parts {
+        bytes.extend_from_slice(&part);
+    }
+    bytes
+}
+
 /// The plain image of level 0 of `r` (of `shape`'s layout), once each of its
 /// slices was detiled.
 fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
@@ -1398,8 +1430,7 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
         return None;
     }
     let m = layout.mips.first()?;
-    let slices = std::mem::take(&mut r.cpu_slices);
-    let bytes: Vec<u8> = slices.into_values().flatten().collect();
+    let bytes = join_cpu_slices(std::mem::take(&mut r.cpu_slices));
     Some(CpuImage {
         bytes: bytes.into(),
         width: layout.desc.width,
@@ -2697,5 +2728,63 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod cpu_image_tests {
+    use super::*;
+
+    #[test]
+    fn a_late_completion_does_not_reopen_a_finished_cpu_image() {
+        let mut r = Record {
+            range: Range {
+                kind: Kind::Whole,
+                texinfo: 0,
+                class: 0,
+                desc: [0; 14],
+                first: 0,
+                size: 1,
+                cpu_read: false,
+                shifted: false,
+                content: None,
+            },
+            key: [0; 14],
+            shown: None,
+            shown_name: None,
+            shown_whole: false,
+            shown_hashes: None,
+            target: 0,
+            changes: VecDeque::new(),
+            next_change: 0,
+            cpu_slices: BTreeMap::new(),
+            cpu_image: None,
+            loaded: None,
+        };
+        commit_cpu_slices(&mut r, vec![(0, vec![99])], |_| panic!("the title does not read it"));
+        assert!(r.cpu_slices.is_empty());
+        r.range.cpu_read = true;
+        // Two completions both found the image still to be made.
+        assert!(pending_cpu_slices(&mut r).is_some());
+        commit_cpu_slices(&mut r, vec![(0, vec![7])], |r| {
+            let bytes = join_cpu_slices(std::mem::take(&mut r.cpu_slices));
+            Some(CpuImage { bytes: bytes.into(), width: 1, height: 1, depth: 1, row_bytes: 1, rows: 1 })
+        });
+        commit_cpu_slices(&mut r, vec![(0, vec![9])], |_| panic!("the late one made the image again"));
+        assert!(pending_cpu_slices(&mut r).is_none());
+        assert!(r.cpu_slices.is_empty());
+        assert_eq!(&*r.cpu_image.unwrap().bytes, &[7]);
+    }
+
+    #[test]
+    fn slices_are_joined_in_order_in_the_first_ones_storage() {
+        let one = vec![1, 2, 3];
+        let storage = one.as_ptr();
+        let bytes = join_cpu_slices(BTreeMap::from([(0, one)]));
+        assert_eq!(bytes.as_ptr(), storage);
+        assert_eq!(bytes, [1, 2, 3]);
+        let array = BTreeMap::from([(2, vec![5]), (0, vec![1, 2]), (1, vec![3, 4])]);
+        assert_eq!(join_cpu_slices(array), [1, 2, 3, 4, 5]);
+        assert!(join_cpu_slices(BTreeMap::new()).is_empty());
     }
 }
