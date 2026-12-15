@@ -220,8 +220,26 @@ pub fn driver_crashed(l: &Layout) -> bool {
 /// The layer's switches for measuring and trying, taken over from the launcher's own environment:
 /// where the card's time goes (`WHISKEY_CARD_TIMES`), the log's filter, the performance panel from
 /// the start, and the title's recording threads (`WHISKEY_SUBRENDER_WORKERS`; at the title's own 5
-/// its asynchronous compute stays on).
-const MEASURES: [&str; 4] = ["WHISKEY_CARD_TIMES", "WHISKEY_LOG", "WHISKEY_PERF_OVERLAY", "WHISKEY_SUBRENDER_WORKERS"];
+/// its asynchronous compute stays on). And the ones that take back a change of the audio's and of
+/// the card's memory that could not be played through before it was made, so that each can be
+/// tried on and off in the same place: the work of the audio's decoders on other threads
+/// (`WHISKEY_AUDIO_ASYNC`), the XMA voices' lead, wait and refill (`WHISKEY_AUDIO_BUFFER_MS`,
+/// `WHISKEY_XMA_HOLD_MS`, `WHISKEY_XMA_REFILL`), and the card's pool of the lists' constants,
+/// heaps of the chunks and fit of the textures (`WHISKEY_CARD_CONST_POOL`,
+/// `WHISKEY_FIXED_TILE_HEAP`, `WHISKEY_TEXHEAP_FIT`).
+const MEASURES: [&str; 11] = [
+    "WHISKEY_CARD_TIMES",
+    "WHISKEY_LOG",
+    "WHISKEY_PERF_OVERLAY",
+    "WHISKEY_SUBRENDER_WORKERS",
+    "WHISKEY_AUDIO_ASYNC",
+    "WHISKEY_AUDIO_BUFFER_MS",
+    "WHISKEY_XMA_HOLD_MS",
+    "WHISKEY_XMA_REFILL",
+    "WHISKEY_CARD_CONST_POOL",
+    "WHISKEY_FIXED_TILE_HEAP",
+    "WHISKEY_TEXHEAP_FIT",
+];
 
 /// Starts the game, its output in `logs\play.log` (written anew each start, after a heading that
 /// says what it was started with).
