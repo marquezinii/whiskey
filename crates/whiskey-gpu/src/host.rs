@@ -1206,7 +1206,11 @@ pub(crate) fn retire<T: 'static>(object: T) {
     let started = STARTED.load(Ordering::Acquire);
     if started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
+        if drops_aside() {
+            drop_aside(vec![(started, Retired(Box::new(object)))]);
+        } else {
+            drop(object);
+        }
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
@@ -1229,7 +1233,78 @@ fn bury(finished: u64) {
         *retired = keep;
         done
     };
-    drop(done);
+    if !done.is_empty() {
+        drop_aside(done);
+    }
+}
+
+/// `WHISKEY_DROP_ASIDE` (on unless `0` or `off`): what [`retire`] and
+/// [`bury`] let go of is dropped by a thread of its own.
+///
+/// A drop of a host object can be the host destroying it: a buffer or
+/// texture's memory taken out of the card's address space, a heap of up to
+/// 128 MiB given back, each a call into the graphics kernel. They came in
+/// bursts where they were dropped: on the thread landing flights (at
+/// HIGHEST priority, which the title's fence waits follow), on the
+/// submitting title thread after a settle (the sweep's let-go windows), on a
+/// title thread rewriting a descriptor slot. The thread here does the same
+/// drops in the same order, a moment later; nothing waits for an object to be
+/// gone (the module's notes at [`bury`]'s calls). Off: dropped where they
+/// were, as before.
+fn drops_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::perf_flags::switch("WHISKEY_DROP_ASIDE", true);
+        if !on {
+            tracing::info!("retired host objects: dropped where they are let go of (WHISKEY_DROP_ASIDE)");
+        }
+        on
+    })
+}
+
+/// Objects sent to the dropping thread and not dropped yet.
+static DROPS_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Past this many objects waiting, the thread is behind: whoever lets go of
+/// more drops them itself, so freed memory never piles up behind it.
+const DROPS_WAITING_MOST: usize = 8192;
+
+/// Drops `batch` by the dropping thread ([`drops_aside`]), or here when the
+/// switch is off, the thread could not be made or it is behind
+/// ([`DROPS_WAITING_MOST`]).
+fn drop_aside(batch: Vec<(u64, Retired)>) {
+    static SEND: OnceLock<Option<std::sync::mpsc::Sender<Vec<(u64, Retired)>>>> = OnceLock::new();
+    if !drops_aside() || !aside_takes(DROPS_WAITING.load(Ordering::Relaxed), batch.len()) {
+        drop(batch);
+        return;
+    }
+    let send = SEND.get_or_init(|| {
+        let (send, take) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
+        let drops = move || {
+            while let Ok(batch) = take.recv() {
+                let n = batch.len();
+                drop(batch);
+                DROPS_WAITING.fetch_sub(n, Ordering::Relaxed);
+            }
+        };
+        std::thread::Builder::new().name("whiskey-drops".into()).spawn(drops).ok().map(|_| send)
+    });
+    let n = batch.len();
+    DROPS_WAITING.fetch_add(n, Ordering::Relaxed);
+    let refused = match send {
+        Some(send) => send.send(batch).err().map(|e| e.0),
+        None => Some(batch),
+    };
+    if let Some(batch) = refused {
+        DROPS_WAITING.fetch_sub(n, Ordering::Relaxed);
+        drop(batch);
+    }
+}
+
+/// Whether the dropping thread takes `n` more objects with `waiting` sent
+/// to it and not dropped yet.
+fn aside_takes(waiting: usize, n: usize) -> bool {
+    waiting.saturating_add(n) <= DROPS_WAITING_MOST
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -14776,6 +14851,15 @@ fn pump() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_dropping_thread_takes_no_more_once_it_is_behind() {
+        assert!(aside_takes(0, 1));
+        assert!(aside_takes(DROPS_WAITING_MOST - 10, 10));
+        assert!(!aside_takes(DROPS_WAITING_MOST - 10, 11), "dropped by whoever lets go of them");
+        assert!(!aside_takes(0, DROPS_WAITING_MOST + 1), "a batch past the bound alone");
+        assert!(!aside_takes(usize::MAX, 1));
+    }
 
     #[test]
     fn the_sweep_settles_the_flights_first_only_behind_them_and_unless_asked_not_to() {
