@@ -322,7 +322,44 @@ impl Account {
         pools.sort_by_key(|&(_, b)| std::cmp::Reverse(b));
         pools
     }
+
+    /// The card's part of the five-second line (`crate::host`'s frame-rate line), in GB: what
+    /// the layer holds on the card, its [`CARD_POOLS_SAID`] largest pools (the rest summed), the
+    /// kept mip textures among the streamed ones (`kept`, a cache: nothing shown), the free space
+    /// of the layer's heaps there and of it the streamed textures', and of the card's memory in
+    /// use by the system's count (`used`) what no pool names (the runtime's and the driver's,
+    /// DLSS's and frame generation's own, the swap chain, pipelines, descriptor heaps). Said
+    /// every five seconds so that a run past the card's budget tells which of them grew; the
+    /// account's own line (every 30 s, at debug) has the classes and what was given up.
+    pub(crate) fn card_line(&self, kept: u64, used: Option<u64>) -> String {
+        let gb = |b: u64| b as f64 / 1e9;
+        let pools = self.largest(Place::Card);
+        let mut said: Vec<String> = pools
+            .iter()
+            .take(CARD_POOLS_SAID)
+            .map(|&(p, b)| match p {
+                Pool::Streamed => format!("{} {:.2} (kept {:.2})", p.name(), gb(b), gb(kept.min(b))),
+                _ => format!("{} {:.2}", p.name(), gb(b)),
+            })
+            .collect();
+        let rest: u64 = pools.iter().skip(CARD_POOLS_SAID).map(|&(_, b)| b).sum();
+        if rest > 0 {
+            said.push(format!("others {:.2}", gb(rest)));
+        }
+        let total = self.total(Place::Card);
+        let unnamed = used.map_or_else(String::new, |u| format!(", in no pool {:.2}", gb(u.saturating_sub(total))));
+        format!(
+            "; on the card the layer's {:.2} GB ({}), free in its heaps {:.2} (streamed {:.2}){unnamed}",
+            gb(total),
+            said.join(", "),
+            gb(self.free[Place::Card as usize]),
+            gb(self.streamed_free),
+        )
+    }
 }
+
+/// How many of the card's pools [`Account::card_line`] names.
+const CARD_POOLS_SAID: usize = 6;
 
 /// Reads the account: atomics, and D3D12 Memory Allocator's own counts
 /// (`crate::texheap::bytes`, under the allocator's budget lock, which it
@@ -562,7 +599,37 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Duration, SEEN_FRESH, kept_will_do};
+    use super::{Account, Duration, N, Place, Pool, SEEN_FRESH, kept_will_do};
+
+    #[test]
+    fn the_card_line_names_the_largest_pools_the_kept_textures_and_what_no_pool_names() {
+        const GB: u64 = 1_000_000_000;
+        let mut pools = [[0u64; 2]; N];
+        let mut on_card = |p: Pool, b: u64| pools[p as usize][Place::Card as usize] = b;
+        on_card(Pool::Streamed, 5 * GB);
+        on_card(Pool::AliasPool, 2 * GB);
+        on_card(Pool::Copies, GB);
+        on_card(Pool::Textures, GB / 2);
+        on_card(Pool::FedHeap, GB / 4);
+        on_card(Pool::RayTracing, GB / 5);
+        on_card(Pool::Geometry, GB / 10);
+        on_card(Pool::Bind, GB / 100);
+        // The PC's memory is not the card's.
+        pools[Pool::Upload as usize][Place::Pc as usize] = 7 * GB;
+        let a = Account { pools, free: [GB / 2, 0], streamed_free: GB / 5 };
+        let line = a.card_line(3 * GB / 2, Some(10 * GB));
+        // 9.06 of pools and 0.50 free: 9.56 on the card, 0.44 of the system's 10 in no pool.
+        assert!(line.starts_with("; on the card the layer's 9.56 GB (streamed textures 5.00 (kept 1.50), "), "{line}");
+        assert!(line.contains("alias pool, shared 2.00, title memory copies 1.00, texture objects 0.50"), "{line}");
+        // Six pools named, the last two summed.
+        assert!(line.contains("ray tracing 0.20, others 0.11)"), "{line}");
+        assert!(line.ends_with("free in its heaps 0.50 (streamed 0.20), in no pool 0.44"), "{line}");
+        assert!(!line.contains("upload"), "{line}");
+        // No figures from the system: nothing said of what no pool names.
+        assert!(!a.card_line(0, None).contains("in no pool"));
+        // Kept bytes never said past the streamed pool's.
+        assert!(a.card_line(9 * GB, None).contains("(kept 5.00)"));
+    }
 
     #[test]
     fn the_look_s_figures_stand_only_while_its_thread_makes_it_and_they_are_fresh() {

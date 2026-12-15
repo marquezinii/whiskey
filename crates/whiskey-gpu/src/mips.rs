@@ -1682,6 +1682,7 @@ impl Store {
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            KEPT_SEEN.store(self.kept_bytes, Relaxed);
             add(FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
@@ -1703,6 +1704,7 @@ impl Store {
             }
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            KEPT_SEEN.store(self.kept_bytes, Relaxed);
             add(SUPERSEDED, 1);
         }
         self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
@@ -1726,6 +1728,7 @@ impl Store {
         (s.since, s.bytes) = (self.tick, bytes);
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
+        KEPT_SEEN.store(self.kept_bytes, Relaxed);
         add(KEPT_ENTERED, 1);
         self.trim();
     }
@@ -1771,6 +1774,7 @@ impl Store {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        KEPT_SEEN.store(self.kept_bytes, Relaxed);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
@@ -1784,6 +1788,15 @@ impl Store {
 /// handles' lock.
 pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
+}
+
+/// [`Store::kept_bytes`] as the store last set it, read without the handles' lock: for the
+/// five-second line, on the thread that presents, which waits for no lock of the streaming's.
+static KEPT_SEEN: AtomicU64 = AtomicU64::new(0);
+
+/// [`KEPT_SEEN`].
+pub(crate) fn kept_seen() -> u64 {
+    KEPT_SEEN.load(Relaxed)
 }
 
 /// The store's look at the card's memory once a submission
