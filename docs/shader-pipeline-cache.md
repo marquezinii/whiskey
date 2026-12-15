@@ -170,9 +170,14 @@ earlier runs.
      or damaged one, or one the driver refuses, is compiled again and replaced. A write that
      fails is counted and the pipeline compiled again by the next run.
    - Lists: appended; a record cut short ends the reading, and the next append writes over it.
-   - Nothing is ever deleted to make room: the cache grows with each driver whose blobs differ
-     only under Wine (a folder each), and with each translator change (blobs of the old code
-     stay). Deleting the cache folder is the way back to an empty one.
+   - Under Wine, where each host has a folder of blobs (`blobs-` and 16 hex digits), the
+     folders of hosts no longer run are deleted (`pipeline/prune.rs`): once a run has written
+     in exactly one host folder, every other host folder but the most recently written is let
+     go of, with a log line of what it freed (`WHISKEY_CACHE_PRUNE=0` keeps them). Nothing
+     else is ever deleted to make room: on Windows a new driver replaces blobs in place, and
+     the cache grows with each translator change (translations are named by their content, so
+     an old translator's cannot be told from the current one's; blobs of the old code stay).
+     Deleting the cache folder is the way back to an empty one.
 10. **Several versions or installs.** All share one cache folder unless `WHISKEY_CACHE_DIR` sets
     another. Translations of different translators sit side by side; blobs are shared by name;
     each build keeps its own names file, so two versions run in turn (a version put back from
@@ -183,6 +188,7 @@ earlier runs.
 - `WHISKEY_SHADER_WAIT=all|needed`: what a start's hold waits for (above). Unset, the choice is
   made at each start.
 - `WHISKEY_CACHE_DIR`: the cache folder.
+- `WHISKEY_CACHE_PRUNE=0`: the blob folders of hosts no longer run are kept (Wine).
 - `WHISKEY_SKIP_PIPELINES`: pipelines not made (for finding a faulty one).
 
 ## Looked at and left out
@@ -204,6 +210,6 @@ earlier runs.
 - **Deleting entries not used for a while** (VODKA's open #2607, DarlingLucia's pruning): an
   age counted in days deletes everything of a player who comes back after a month, who then
   waits as at a first start. Worth doing counted in runs, or by what the current build can
-  still name.
+  still name. What is done instead is by name: under Wine, the folders of other hosts (above).
 - **Lists stamped with the game's build**, so that a game update's old records are not made and
   kept: not done; their cost is a blob read each.

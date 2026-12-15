@@ -109,6 +109,11 @@ publishes that version's section as the release's notes. The format follows
 - A pad left aside no longer rumbles, and a DualSense's triggers no longer push back, while you
   play on the keyboard and the mouse: the feedback follows the device in use and comes back
   with the pad's next press. *Controller › Vibration › Only on the pad in use* turns it off.
+- Under Linux (Proton, Wine), the shader cache no longer keeps every old driver's or Proton's
+  set of compiled pipelines: once a run has written its own, the sets of hosts no longer run
+  are deleted, all but the most recent other, and the log says how much was freed
+  (`WHISKEY_CACHE_PRUNE=0` keeps them). On Windows nothing changes: a new driver already
+  replaces its entries in place, and translated shaders cannot be told apart by version.
 
 > Ideas from VODKA's open pull requests, written again for Whiskey. Built and unit-tested; **not
 > yet played in the game**.
