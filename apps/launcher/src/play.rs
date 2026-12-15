@@ -246,8 +246,9 @@ pub fn driver_crashed(l: &Layout) -> bool {
 /// (`WHISKEY_MEMORY_LOOK_ASIDE`). And the card memory given back: view heaps let go only once the
 /// card is done with them (`WHISKEY_HEAP_RETIRE`), heaps left free given back when the card is
 /// short of room (`WHISKEY_HEAP_RETIRE_IDLE`), the upload arenas trimmed (`WHISKEY_STAGING_TRIM`,
-/// off), and draws that run no work let go of (`WHISKEY_SKIP_EMPTY_WORK`, off).
-const MEASURES: [&str; 20] = [
+/// off), and draws that run no work let go of (`WHISKEY_SKIP_EMPTY_WORK`, off). And the wet weathers'
+/// rain, to try the game with and without it (`WHISKEY_WEATHER_FIX`, `0` or `1`).
+const MEASURES: [&str; 21] = [
     "WHISKEY_CARD_TIMES",
     "WHISKEY_LOG",
     "WHISKEY_PERF_OVERLAY",
@@ -268,6 +269,7 @@ const MEASURES: [&str; 20] = [
     "WHISKEY_HEAP_RETIRE_IDLE",
     "WHISKEY_STAGING_TRIM",
     "WHISKEY_SKIP_EMPTY_WORK",
+    "WHISKEY_WEATHER_FIX",
 ];
 
 /// The names of the layer's variables a start gives the game: the launcher's own switches
