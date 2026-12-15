@@ -212,6 +212,17 @@ fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
         .then(|| unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) })
 }
 
+/// [`heap_bytes`] for a thread that must not wait: `None` as well when the heap's lock is held
+/// (the decoder is between two blocks).
+fn try_heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
+    let heap = HEAP.try_lock().ok()?;
+    let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
+    let offset = (apu - start) as usize;
+    (offset + len <= heap.blocks[&host].size)
+        // SAFETY: as in `heap_bytes`.
+        .then(|| unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) })
+}
+
 pub extern "system" fn ApuAlloc(
     out: *mut *mut c_void,
     apu: *mut u32,
@@ -364,9 +375,44 @@ const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
 /// Error status: the input ran out.
 const INPUT_INVALID: u32 = 4;
 
+/// How the decoder and the mixer share the work of a ring, read once. The switches are for going
+/// back to the plainer decoder: `WHISKEY_AUDIO_BUFFER_MS=0`, `WHISKEY_XMA_HOLD_MS=0`,
+/// `WHISKEY_XMA_REFILL=0`.
+struct Tuning {
+    /// Milliseconds of decoded samples a voice keeps beyond what its ring holds, so that the
+    /// next block exists when the ring has room again.
+    lead_ms: u32,
+    /// How long a voice whose input ran out waits for more before it is taken as ended. The
+    /// title hands over its next buffer from a thread that load can delay; a voice ended in
+    /// that gap stayed silent for good.
+    hold: std::time::Duration,
+    /// Whether input that arrives after the voice ended starts it again, and whether the
+    /// title's mixer, when it takes blocks, writes the next one itself from the lead (it cannot
+    /// wait for the decoder, which a busy processor may not run in time).
+    refill: bool,
+}
+
+fn tuning() -> &'static Tuning {
+    static TUNING: OnceLock<Tuning> = OnceLock::new();
+    TUNING.get_or_init(|| {
+        let millis = |name: &str, default: u32, most: u32| match std::env::var(name).ok().as_deref().map(str::trim) {
+            None => default,
+            Some("off") => 0,
+            Some(value) => value.parse::<u32>().map_or(default, |ms| ms.min(most)),
+        };
+        Tuning {
+            lead_ms: millis("WHISKEY_AUDIO_BUFFER_MS", 60, 500),
+            hold: std::time::Duration::from_millis(u64::from(millis("WHISKEY_XMA_HOLD_MS", 50, 1000))),
+            refill: !matches!(std::env::var("WHISKEY_XMA_REFILL").ok().as_deref().map(str::trim), Some("0" | "off")),
+        }
+    })
+}
+
 struct Voice {
     decoder: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
+    /// Since when the input has been out (`Tuning::hold`).
+    dry_since: Option<Instant>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -515,6 +561,11 @@ impl Context {
     fn channels(self) -> usize {
         1 + self.field(1, 29, 1) as usize
     }
+
+    /// Samples a second per channel.
+    fn sample_rate(self) -> u32 {
+        [24_000, 32_000, 44_100, 48_000][self.field(1, 27, 2) as usize]
+    }
 }
 
 impl Xma {
@@ -538,6 +589,7 @@ impl Xma {
         *voice = Some(Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            dry_since: None,
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -632,7 +684,24 @@ impl Xma {
             }
         }
         drop(taken);
+        if tuning().refill {
+            self.refill(index, context);
+        }
         wake_decoder();
+    }
+
+    /// Writes the blocks the ring has room for from the samples decoded ahead, on the thread that
+    /// advanced the read block (the title's mixer): it only tries the locks, so it never waits
+    /// for the decoder, and what it cannot write the decoder writes, as before.
+    fn refill(&self, index: u32, context: Context) {
+        let slot = &self.slots[index as usize];
+        let Ok(mut voice) = slot.voice.try_lock() else { return };
+        let Some(voice) = voice.as_mut() else { return };
+        for _ in 0..context.field(0, 22, 5) {
+            if !write_block(context, voice, &slot.ring, true) {
+                break;
+            }
+        }
     }
 
     /// Fills every enabled context's output as far as it has room, going
@@ -705,9 +774,20 @@ fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>) ->
         );
     }
     // Full. Only the decoder clears "writable", so room seen here without the ring's lock is
-    // still there when the block is written.
+    // still there when the block is written. A full ring is the time to decode ahead, two
+    // frames at a time so that no voice holds the others back, up to the lead: the next block
+    // is then ready when the title takes this ring's (the mixer writes it itself, `refill`).
     if context.field(1, 31, 1) == 0 {
-        return false;
+        let tuning = tuning();
+        let want = (context.sample_rate() as usize * tuning.lead_ms as usize / 1000) * context.channels();
+        let mut busy = false;
+        for _ in 0..2 {
+            if tuning.lead_ms == 0 || voice.pcm.len() >= want || !decode(context, voice) {
+                break;
+            }
+            busy = true;
+        }
+        return busy;
     }
     // One decode step can leave less than a block (a switch of input buffer, a start skip
     // of whole subframes), so it is repeated until a block is there or the stream ends; a
@@ -716,7 +796,7 @@ fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>) ->
     while voice.pcm.len() < SAMPLES_PER_BLOCK {
         let before = voice.pcm.len();
         if !decode(context, voice) {
-            if voice.pcm.is_empty() {
+            if voice.pcm.is_empty() || !voice.ended {
                 return false;
             }
             break;
@@ -730,12 +810,43 @@ fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>) ->
             empty_steps = 0;
         }
     }
+    write_block(context, voice, ring, false)
+}
+
+/// Writes the next output block from the voice's samples and moves the write block on; false
+/// when it wrote none: the ring has no room, the samples do not make a block (a shorter tail
+/// goes out only once the input has ended, padded with zeros: before, the rest of the block
+/// would be the silence of a gap), or `mixer` and a lock was not free. The caller holds the
+/// voice's lock. `mixer`: the title's mixer thread, which may not wait for anything.
+fn write_block(context: Context, voice: &mut Voice, ring: &Mutex<Taken>, mixer: bool) -> bool {
+    let size = context.field(0, 22, 5);
+    if size == 0
+        || context.field(1, 31, 1) == 0
+        || voice.pcm.is_empty()
+        || (voice.pcm.len() < SAMPLES_PER_BLOCK && !voice.ended)
+    {
+        return false;
+    }
     // The write block is the decoder's alone to move, and the title takes nothing past it:
     // the samples go in before the ring's lock.
     let write = context.field(0, 27, 5);
     let address = context.get(7) as usize + write as usize * BLOCK_BYTES;
-    let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
+    let out = if mixer {
+        try_heap_bytes(address as u32, BLOCK_BYTES)
+    } else {
+        heap_bytes(address as u32, BLOCK_BYTES)
+    };
+    let Some(out) = out else {
         return false;
+    };
+    let ring = if mixer {
+        match ring.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        }
+    } else {
+        lock(ring)
     };
     for pair in out.as_chunks_mut::<2>().0 {
         let sample = voice.pcm.pop_front().unwrap_or(0);
@@ -744,27 +855,56 @@ fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>) ->
     }
     voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
     let write = (write + 1) % size;
-    let _ring = lock(ring);
     context.set_field(0, 27, 5, write);
     if write == context.field(9, 0, 5) {
         // Full: nothing more until the title advances its read block.
         context.set_field(1, 31, 1, 0);
     }
+    drop(ring);
     true
 }
 
 /// Decodes the next frame of the current input into `voice.pcm`; false
 /// when there is nothing left to decode.
 fn decode(context: Context, voice: &mut Voice) -> bool {
-    if voice.ended {
-        return false;
-    }
     let channels = context.channels();
     let mut current = context.field(4, 31, 1);
     let valid = context.field(0, 20, 2);
+    if valid != 0 && (voice.ended || voice.dry_since.is_some()) {
+        // Input came after the voice ran out of it: whether it was only waiting (the hold) or
+        // had ended, it goes on from the new input, and the "input invalid" it was told is
+        // taken back.
+        if voice.ended && !tuning().refill {
+            return false;
+        }
+        voice.dry_since = None;
+        voice.ended = false;
+        voice.trace.ended_ms = None;
+        voice.trace.stall_said = false;
+        if context.field(2, 26, 5) == INPUT_INVALID {
+            context.set_field(2, 26, 6, 0);
+        }
+    }
+    if voice.ended {
+        return false;
+    }
     if valid & (1 << current) == 0 {
         if valid & (1 << (1 - current)) == 0 {
-            // Out of input: the overlap tail, then nothing.
+            // Out of input. The title is told at once, and waits for more for the hold (its
+            // thread that gives the next buffer may be late under load); then the overlap
+            // tail, and nothing.
+            let hold = tuning().hold;
+            if !hold.is_zero() {
+                let since = *voice.dry_since.get_or_insert_with(|| {
+                    context.set_field(2, 26, 5, INPUT_INVALID);
+                    context.set_field(2, 31, 1, 1);
+                    Instant::now()
+                });
+                if since.elapsed() < hold {
+                    return false;
+                }
+                voice.dry_since = None;
+            }
             if let Some(decoder) = &mut voice.decoder {
                 let mut tail = Vec::new();
                 decoder.flush(&mut tail);
@@ -1242,5 +1382,126 @@ mod tests {
         // Everything given back is one range again, from the base to the end.
         assert_eq!(heap.free.len(), 1);
         assert_eq!(heap.free.get(&APU_BASE), Some(&u32::MAX));
+    }
+
+    /// A context of `blocks` output blocks at 48 kHz mono whose ring is memory of the audio heap
+    /// (kept for the process: the tests share one heap), with "writable" set.
+    fn ring_context(words: &mut [u32; 16], blocks: u32) -> (Context, usize) {
+        let (ptr, apu) = heap_alloc(blocks as usize * BLOCK_BYTES, 256).expect("heap");
+        words[0] = blocks << 22;
+        words[1] = (3 << 27) | (1 << 31);
+        words[7] = apu;
+        (Context(words.as_mut_ptr()), ptr as usize)
+    }
+
+    fn voice_with(samples: impl IntoIterator<Item = i16>) -> Voice {
+        Voice {
+            decoder: None,
+            pcm: samples.into_iter().collect(),
+            dry_since: None,
+            skip: 0,
+            ended: false,
+            trace: Trace {
+                since: Instant::now(),
+                produced: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+                stall_said: false,
+            },
+        }
+    }
+
+    fn block_at(ring: usize, block: usize) -> Vec<i16> {
+        // SAFETY: inside the ring `ring_context` allocated, which nothing frees.
+        let bytes = unsafe { std::slice::from_raw_parts((ring + block * BLOCK_BYTES) as *const u8, BLOCK_BYTES) };
+        bytes.chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect()
+    }
+
+    #[test]
+    fn a_block_of_decoded_samples_goes_to_the_ring_and_moves_the_write_block_on() {
+        let mut words = [0u32; 16];
+        let (context, ring) = ring_context(&mut words, 4);
+        let mut voice = voice_with((1..=200).map(|n| n as i16));
+        let taken = Mutex::new(Taken::default());
+        assert!(write_block(context, &mut voice, &taken, false));
+        assert_eq!(block_at(ring, 0), (1..=128).map(|n| n as i16).collect::<Vec<_>>());
+        assert_eq!(context.field(0, 27, 5), 1);
+        assert_eq!(voice.pcm.len(), 72);
+        assert_eq!(context.field(1, 31, 1), 1, "room left");
+    }
+
+    #[test]
+    fn a_tail_shorter_than_a_block_waits_for_more_samples_until_the_input_has_ended() {
+        let mut words = [0u32; 16];
+        let (context, ring) = ring_context(&mut words, 4);
+        let mut voice = voice_with((1..=50).map(|n| n as i16));
+        let taken = Mutex::new(Taken::default());
+        assert!(!write_block(context, &mut voice, &taken, false), "no gap of silence in a block");
+        assert_eq!(context.field(0, 27, 5), 0);
+        voice.ended = true;
+        assert!(write_block(context, &mut voice, &taken, false));
+        let block = block_at(ring, 0);
+        assert_eq!(&block[..50], &(1..=50).map(|n| n as i16).collect::<Vec<_>>()[..]);
+        assert!(block[50..].iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn a_full_ring_takes_no_more_blocks_and_says_so() {
+        let mut words = [0u32; 16];
+        let (context, _) = ring_context(&mut words, 2);
+        let mut voice = voice_with(std::iter::repeat_n(7i16, 1000));
+        let taken = Mutex::new(Taken::default());
+        assert!(write_block(context, &mut voice, &taken, false));
+        assert!(write_block(context, &mut voice, &taken, false));
+        assert_eq!(context.field(1, 31, 1), 0, "not writable: the write block met the read block");
+        assert!(!write_block(context, &mut voice, &taken, false));
+    }
+
+    #[test]
+    fn the_mixer_does_not_wait_for_the_heap_or_the_ring() {
+        let mut words = [0u32; 16];
+        let (context, _) = ring_context(&mut words, 4);
+        let mut voice = voice_with(std::iter::repeat_n(7i16, 1000));
+        let taken = Mutex::new(Taken::default());
+        {
+            let _heap = HEAP.lock().unwrap();
+            assert!(!write_block(context, &mut voice, &taken, true));
+        }
+        {
+            let _ring = taken.lock().unwrap();
+            assert!(!write_block(context, &mut voice, &taken, true));
+        }
+        assert_eq!(voice.pcm.len(), 1000, "nothing was taken from the samples");
+        assert!(write_block(context, &mut voice, &taken, true));
+    }
+
+    #[test]
+    fn input_that_runs_out_is_waited_for_and_input_that_comes_late_goes_on() {
+        let mut words = [0u32; 16];
+        let (context, _) = ring_context(&mut words, 4);
+        let mut voice = voice_with([]);
+        // No valid input at all: the title is told at once, the voice has not ended.
+        assert!(!decode(context, &mut voice));
+        assert!(!voice.ended && voice.dry_since.is_some());
+        assert_eq!(context.field(2, 26, 5), INPUT_INVALID);
+        // New input comes within the hold: the voice goes on and the error is taken back.
+        context.set_field(0, 20, 2, 1);
+        decode(context, &mut voice);
+        assert!(voice.dry_since.is_none() && !voice.ended);
+        assert_eq!(context.field(2, 26, 5), 0);
+        // The hold passes with none: the voice ends, as it always did after its input.
+        context.set_field(0, 20, 2, 0);
+        assert!(!decode(context, &mut voice));
+        voice.dry_since = Some(Instant::now() - std::time::Duration::from_secs(5));
+        assert!(!decode(context, &mut voice));
+        assert!(voice.ended);
+        assert_eq!(context.field(2, 26, 5), INPUT_INVALID);
+        // Input after the end starts the voice again.
+        context.set_field(0, 20, 2, 1);
+        decode(context, &mut voice);
+        assert!(!voice.ended);
+        assert_eq!(context.field(2, 26, 5), 0);
     }
 }
