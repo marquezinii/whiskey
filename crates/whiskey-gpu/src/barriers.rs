@@ -909,6 +909,10 @@ pub(crate) enum Wait {
     /// After the clamp's dispatch, before the executions read its scratch
     /// (`crate::indirect`).
     ClampAfter,
+    /// After the distant windows' emissive cull (`CS_DistanceWindowEmissivesCulling`,
+    /// `a1f6cdf8874960a9`): its list and draw arguments, written as unordered access, before
+    /// any later work on the queue reads them ([`Wait::after_compute`]).
+    WindowVisibility,
     /// Before a copy on the card (`crate::list` `copy_owned`, the texture
     /// and buffer copies of memory the GPU owns).
     CopyBefore,
@@ -922,9 +926,20 @@ pub(crate) enum Wait {
 }
 
 impl Wait {
+    /// The wait after a dispatch of the program `hash`, for the one program whose output
+    /// later work reads with no barrier of the title's between that holds on the host: the
+    /// distant windows' emissive cull. Without it the lit windows of far towers flicker (seen
+    /// on AMD, on Windows and under Wine, and gone with the wait; larp measured under 0.15 ms
+    /// a frame for it).
+    pub(crate) fn after_compute(hash: &str) -> Option<Self> {
+        (hash == "a1f6cdf8874960a9").then_some(Self::WindowVisibility)
+    }
+
     /// The global barrier it is: from the accesses that may have written
     /// what follows reads, to the access that follows.
     /// - After the clamp: its compute writes before; the fetch after.
+    /// - After the window cull: its compute writes before; anything after,
+    ///   execute-indirect included.
     /// - Before a copy: earlier accesses, including copies and uploads
     ///   recorded outside this helper; the copy after, named by its sync.
     /// - Between the two copies through a list buffer: the first copy's
@@ -941,6 +956,10 @@ impl Wait {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
             },
+            Wait::WindowVisibility => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+            },
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
@@ -953,6 +972,7 @@ impl Wait {
     fn name(self) -> &'static str {
         match self {
             Wait::ClampAfter => "after a clamp",
+            Wait::WindowVisibility => "after the window visibility dispatch",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
@@ -964,6 +984,7 @@ impl Wait {
     fn site(self) -> usize {
         match self {
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
+            Wait::WindowVisibility => stats::SITE_WINDOW_VISIBILITY,
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
@@ -1430,7 +1451,8 @@ pub(crate) mod stats {
     pub(crate) const TWINS_IN: usize = 31;
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 34;
+    pub(crate) const SITE_WINDOW_VISIBILITY: usize = 34;
+    const COUNTERS: usize = 35;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -1598,7 +1620,7 @@ pub(crate) mod stats {
         tracing::debug!(
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before the dump's copies, {:.1} for pipeline syncs, {:.1} after a \
-             clamp; {:.1} of these between \
+             clamp, {:.1} after window visibility; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
              syncs seen: {:.1} 0x420, {:.1} 0x418",
             c[SITE_TITLE],
@@ -1608,6 +1630,7 @@ pub(crate) mod stats {
             c[SITE_DUMP],
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
+            c[SITE_WINDOW_VISIBILITY],
             c[BETWEEN_DRAWS],
             c[SYNC_420],
             c[SYNC_418],
@@ -1652,5 +1675,14 @@ mod tests {
             false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    #[test]
+    fn the_window_cull_orders_its_writes_for_everything_after_it() {
+        let order = Wait::after_compute("a1f6cdf8874960a9").unwrap().global();
+        assert!(order.global_takes() && order.orders_indirect());
+        assert_eq!(order.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
+        assert_eq!(order.access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
+        assert!(Wait::after_compute("577248728544d74b").is_none());
     }
 }
