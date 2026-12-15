@@ -1075,7 +1075,24 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
             ));
         }
     }
+    // The game's settings file is the F10 menu's while the game runs, which writes it whole: a
+    // change made here then would be lost, and the cap's would come back at the game's close.
+    if a.running {
+        for item in &mut all {
+            if let Item::Row(row) = item
+                && writes_title_settings(row.id)
+            {
+                row.enabled = false;
+            }
+        }
+    }
     all
+}
+
+/// Whether the row `id` writes the game's own settings file (`settings.ini`), which the F10 menu
+/// writes while the game runs.
+pub fn writes_title_settings(id: Id) -> bool {
+    id == Id::FrameRate || title_values(id).is_some()
 }
 
 /// What the driver row says.

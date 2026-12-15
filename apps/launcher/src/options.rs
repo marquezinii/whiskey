@@ -345,14 +345,15 @@ ray_tracing = on
 ; the shaders again once, at the next start. Other cards: no effect.
 amd_compatibility = on
 
-; What the game waits for at its start while it prepares its shaders. auto: every one it creates
-; (some 100,000) while your own runs have drawn with fewer than a thousand, so the first start is
-; long and has no pause for a shader in play; after that only those it draws with first, the rest
-; prepared while you play. every: every one at every start (long starts, never a pause for a
-; shader in play). needed: only the few thousand it draws with first, even at the first start (a
-; few minutes then); the rest are prepared while you play, a late one costing a short pause.
-; all, as earlier versions wrote it, is read as auto, which is what it did.
-shader_wait = auto
+; What the game waits for at its start while it prepares its shaders. all (the launcher's
+; Automatic; the name earlier versions gave it, kept so that they still read this file): every one
+; it creates (some 100,000) while your own runs have drawn with fewer than a thousand, so the first
+; start is long and has no pause for a shader in play; after that only those it draws with first,
+; the rest prepared while you play. every: every one at every start (long starts, never a pause
+; for a shader in play). needed: only the few thousand it draws with first, even at the first start
+; (a few minutes then); the rest are prepared while you play, a late one costing a short pause.
+; auto is read as all.
+shader_wait = all
 
 ; For busy scenes (traffic, crowds) on a 6- or 8-core processor. record_priority: on runs the
 ; threads the game records its drawing on above this PC's other work (off or on).
@@ -697,7 +698,9 @@ impl Options {
             (
                 "shader_wait",
                 match self.shader_wait {
-                    ShaderWait::Auto => "auto",
+                    // `all`, as earlier versions wrote it: a launcher taken back to one of them
+                    // reads it (they refuse `auto` and would not open).
+                    ShaderWait::Auto => "all",
                     ShaderWait::Every => "every",
                     ShaderWait::Needed => "needed",
                 }
@@ -922,7 +925,9 @@ mod tests {
     fn the_old_all_is_the_automatic_wait_it_always_was() {
         let o = Options::parse("shader_wait = all\n").unwrap();
         assert_eq!(o.shader_wait, ShaderWait::Auto);
-        assert!(o.write_into("shader_wait = all\n").contains("shader_wait = auto\n"));
+        // Written as earlier versions wrote it, so that one taken back to still opens.
+        assert!(o.write_into("shader_wait = auto\n").contains("shader_wait = all\n"));
+        assert_eq!(Options::parse("shader_wait = auto").unwrap().shader_wait, ShaderWait::Auto);
         for every in ["every", "all_starts", "Every"] {
             assert_eq!(Options::parse(&format!("shader_wait = {every}")).unwrap().shader_wait, ShaderWait::Every, "{every}");
         }

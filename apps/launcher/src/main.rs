@@ -1140,6 +1140,11 @@ fn step(o: &mut Options, id: Id, back: bool) -> bool {
 /// What a click on the part `part` of the row `id` does.
 fn act(hwnd: HWND, id: Id, part: Part) {
     let back = part == Part::Back;
+    // While the game runs its settings file is F10's (`ui::writes_title_settings`): the row is
+    // shown disabled, and a quick option for it does nothing either.
+    if ui::writes_title_settings(id) && app(|a| a.running) {
+        return;
+    }
     // An option of `options.ini`: its next value, saved at once.
     if app(|a| {
         let stepped = step(&mut a.options, id, back);
