@@ -7,7 +7,10 @@
 //! output buffer). Activation hands back a status block whose second word is
 //! the ticket of the last completed command and whose fourth is its result;
 //! the title checks it one block later and treats a late command as an
-//! overrun. Commands complete when submitted here.
+//! overrun. A convolution is computed by a worker thread
+//! ([`workers`](super::apu::workers): one or two that the streams share, a stream
+//! always on the same one), off the title's mixer thread, and completes there; with `WHISKEY_AUDIO_ASYNC=0` (and for the streams that are
+//! not convolutions) a command completes when submitted, as it always did.
 //!
 //! Mono convolutions of 1024-frame blocks are computed on the CPU ([`conv`]):
 //! the only streams the title activates (one wet-only convolution on each
@@ -20,18 +23,23 @@
 //! transform, so the layout is read off the assets, not off the code.
 // shortcut: stereo and 512-frame convolutions, and the other block
 // transforms, are not computed (the title activates none); their outputs
-// are zeros. A command is computed where it is submitted, on the title's
-// mixer thread.
+// are zeros, written where the command is submitted.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use super::apu::workers::{self, Kind, Lane, Workers};
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 
@@ -39,6 +47,10 @@ const CONVOLUTION: u32 = 1;
 /// Option bits that need a stereo stream, and one convolution refuses.
 const STEREO_OPTIONS: u32 = 2 | 8;
 const NOT_FOR_CONVOLUTION: u32 = 4;
+
+/// How long deactivating waits for a block that is running on a worker (a block takes well under
+/// a millisecond) before it stops waiting and has the blocks behind it give up.
+const DRAIN: Duration = Duration::from_secs(2);
 
 pub struct Dsp {
     max_streams: u32,
@@ -67,13 +79,56 @@ pub struct Status {
 
 pub struct Stream {
     dsp: *mut Dsp,
-    frames: u32,
-    channels: u32,
-    status: Box<Status>,
+    shared: Arc<Shared>,
+    /// Whether commands are convolved (a mono convolution of 1024-frame blocks, [`conv`]), and
+    /// otherwise write silence.
+    convolves: bool,
+    /// Where the blocks of a convolution are computed; `None` computes each where it is submitted.
+    pool: Option<&'static Workers>,
+    /// The stream's convolver, and its blocks in order.
+    lane: Arc<Lane<Core, Job>>,
+}
+
+/// What the title and the worker both reach: the status block the title polls, which lives as long
+/// as a block that is still to complete.
+struct Shared {
+    status: UnsafeCell<Status>,
+    /// Deactivating gave up waiting for a block: those still queued complete with an error and
+    /// leave the title's buffers alone.
+    cancelled: AtomicBool,
+}
+
+// SAFETY: the status block is read by title code on other threads, and written only through
+// volatile stores, the submitting thread's (`submitted`) and the one that runs the stream's
+// blocks (the rest), which the lane keeps to one at a time.
+unsafe impl Sync for Shared {}
+
+/// A stream's state on its lane, where only the running block touches it.
+struct Core {
     /// A mono convolution of 1024-frame blocks, computed here ([`conv`]);
     /// `None` for every other stream, whose output is silence.
     conv: Option<conv::Convolver>,
+    frames: u32,
+    channels: u32,
+    shared: Arc<Shared>,
 }
+
+/// One block of a stream.
+struct Job {
+    /// The block's input as it was when it was submitted, which the title may reuse as soon as
+    /// the command is submitted (or convolve in place): a copy, made where it is submitted.
+    input: Option<[f32; conv::BLOCK]>,
+    gains: [f32; 2],
+    output: *mut f32,
+    ticket: u32,
+    /// The status is set (`submitted`, `completed`) where the block is computed: it was not
+    /// already, at submission.
+    publish_submitted: bool,
+}
+
+// SAFETY: `output` is the title's buffer for this block, which it keeps until the block
+// completes; the stream's `Shared` and its convolver are the lane's own.
+unsafe impl Send for Job {}
 
 /// CPU convolution of mono 1024-frame blocks with a partitioned
 /// frequency-domain impulse response.
@@ -323,6 +378,18 @@ pub extern "system" fn XDspActivate(
     status: *mut *const Status,
     stream: *mut *mut Stream,
 ) -> HRESULT {
+    activate(dsp, desc, status, stream, workers::shared(Kind::Dsp))
+}
+
+/// Activates a stream whose convolution runs on `pool`, or where its blocks are submitted if there
+/// is none.
+fn activate(
+    dsp: *mut Dsp,
+    desc: *const StreamDesc,
+    status: *mut *const Status,
+    stream: *mut *mut Stream,
+    pool: Option<&'static Workers>,
+) -> HRESULT {
     if status.is_null() || stream.is_null() {
         return E_POINTER;
     }
@@ -361,21 +428,38 @@ pub extern "system" fn XDspActivate(
     } else {
         None
     };
-    let new = Box::new(Stream {
-        dsp,
-        conv,
-        frames: desc.frames,
-        channels: desc.channels,
-        status: Box::new(Status {
+    // Streams take the workers in turn: the two channels of a reverb are on different ones when
+    // there are two.
+    static IDS: AtomicU32 = AtomicU32::new(0);
+    let convolves = conv.is_some();
+    let shared = Arc::new(Shared {
+        status: UnsafeCell::new(Status {
             submitted: 0,
             completed: 0,
             reserved: 0,
             result: S_OK,
         }),
+        cancelled: AtomicBool::new(false),
+    });
+    let new = Box::new(Stream {
+        dsp,
+        shared: Arc::clone(&shared),
+        convolves,
+        pool: pool.filter(|_| convolves),
+        lane: Lane::new(
+            IDS.fetch_add(1, Ordering::Relaxed) as usize,
+            Core {
+                conv,
+                frames: desc.frames,
+                channels: desc.channels,
+                shared,
+            },
+            run,
+        ),
     });
     // SAFETY: checked non-null.
     unsafe {
-        status.write(&*new.status);
+        status.write(new.shared.status.get().cast_const());
         stream.write(Box::into_raw(new));
     }
     S_OK
@@ -385,16 +469,40 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     if stream.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: made by `XDspActivate`; deactivated once.
-    let stream = unsafe { Box::from_raw(stream) };
-    // SAFETY: the connection outlives its streams.
-    let dsp = unsafe { &*stream.dsp };
-    *dsp.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+    deactivate(stream, DRAIN);
     S_OK
 }
 
-/// Completes the command at once: a mono 1024-frame convolution's output is
-/// computed ([`conv`]); any other stream's is silence.
+/// Frees a stream once its blocks have run, waiting for one that is running on a worker no longer
+/// than `wait`.
+fn deactivate(stream: *mut Stream, wait: Duration) {
+    // SAFETY: made by `XDspActivate`; deactivated once.
+    let stream = unsafe { Box::from_raw(stream) };
+    // The blocks still to run write into the title's buffers, which it takes back once the stream
+    // is deactivated: they run now (here, if no worker has them) and are waited for if one is
+    // running. A block that is stuck is not waited for for good; its stream's state stays alive
+    // for it, and the blocks behind it leave the title's buffers alone.
+    if !stream.lane.settle(Instant::now() + wait) {
+        stream.shared.cancelled.store(true, Ordering::Release);
+        tracing::error!(
+            "audio DSP: a block was still running {}s after its stream was deactivated",
+            wait.as_secs()
+        );
+    }
+    // SAFETY: the connection outlives its streams.
+    let dsp = unsafe { &*stream.dsp };
+    *dsp.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+}
+
+/// Submits one block: a mono 1024-frame convolution is queued for its stream's worker, and
+/// completes there (`submitted` moves at once, `completed` when the block is done); any other
+/// stream's output is silence, written at once. With no workers (`WHISKEY_AUDIO_ASYNC=0`) the
+/// convolution is computed here and the block completes before this returns.
+///
+/// If the previous block of the stream has not completed when the next is submitted, its worker is
+/// a whole block behind (held up by the processor): this thread runs what is queued itself, in
+/// order. That bounds how far a worker can fall behind the mixer; it cannot promise the title a
+/// completed status when it reads one, which it does at a time we do not see.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -404,39 +512,82 @@ pub extern "system" fn XDspSubmitCommand(
         return E_INVALIDARG;
     }
     // SAFETY: a stream from `XDspActivate`, the title's command.
-    let (stream, command) = unsafe { (&mut *stream, &*command) };
-    if !command.output.is_null() {
-        if let (Some(c), false) = (stream.conv.as_mut(), command.input.is_null()) {
-            // SAFETY: the title's input and output buffers each hold one
-            // block of the stream (1024 mono frames) and are apart.
-            let (input, output) = unsafe {
-                (
-                    &*command.input.cast::<[f32; conv::BLOCK]>(),
-                    std::slice::from_raw_parts_mut(command.output, conv::BLOCK),
-                )
-            };
-            c.process(input, command.gains, output);
-        } else {
-            let samples = (stream.frames * stream.channels) as usize;
-            // SAFETY: the title's output buffer holds one block of the stream.
-            unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+    let (stream, command) = unsafe { (&*stream, &*command) };
+    let status = stream.shared.status.get();
+    // SAFETY: only the submitting thread writes `submitted`.
+    let next = unsafe { std::ptr::read_volatile(&raw const (*status).submitted) }.wrapping_add(1);
+    let input = (stream.convolves && !command.output.is_null() && !command.input.is_null())
+        // SAFETY: the title's input holds one block of the stream (1024 mono frames).
+        .then(|| unsafe { command.input.cast::<[f32; conv::BLOCK]>().read_unaligned() });
+    let job = Job {
+        input,
+        gains: command.gains,
+        output: command.output,
+        ticket: next,
+        publish_submitted: stream.pool.is_none(),
+    };
+    match stream.pool {
+        Some(pool) => {
+            // SAFETY: the status block is read by title code on other threads.
+            unsafe { std::ptr::write_volatile(&raw mut (*status).submitted, next) };
+            stream.lane.push(pool, job);
+            // SAFETY: as above; `completed` is written by whoever runs the stream's blocks.
+            let done = unsafe { std::ptr::read_volatile(&raw const (*status).completed) };
+            if next != 1 && done != next.wrapping_sub(1) {
+                static TAKEN: AtomicU32 = AtomicU32::new(0);
+                if stream.lane.drain() != 0 && TAKEN.fetch_add(1, Ordering::Relaxed) < 5 {
+                    tracing::debug!(ticket = next, "audio DSP: block run on the mixer thread, its worker was a block behind");
+                }
+            }
         }
-    }
-    // The output is written before the status says the command completed.
-    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-    let status = &mut *stream.status;
-    let next = status.submitted.wrapping_add(1);
-    // SAFETY: the status block is read by title code on other threads.
-    unsafe {
-        std::ptr::write_volatile(&mut status.submitted, next);
-        std::ptr::write_volatile(&mut status.result, S_OK);
-        std::ptr::write_volatile(&mut status.completed, next);
+        None => stream.lane.run_now(job),
     }
     if !ticket.is_null() {
         // SAFETY: optional out parameter.
         unsafe { ticket.write(next) };
     }
     S_OK
+}
+
+/// A block, run by whoever holds its stream's lane: the output is written, then the status says the
+/// block completed. A block always completes: with an error if it could not be computed.
+fn run(core: &mut Core, job: Job) {
+    let Job { input, gains, output, ticket, publish_submitted } = job;
+    let mut result = S_OK;
+    if core.shared.cancelled.load(Ordering::Acquire) {
+        result = E_FAIL;
+    } else if !output.is_null() {
+        match (core.conv.as_mut(), input.as_ref()) {
+            (Some(c), Some(block)) => {
+                // SAFETY: the title's output buffer holds one block of the stream (1024 mono
+                // frames); the input is a private copy, so the two cannot overlap.
+                let out = unsafe { std::slice::from_raw_parts_mut(output, conv::BLOCK) };
+                if catch_unwind(AssertUnwindSafe(|| c.process(block, gains, out))).is_err() {
+                    tracing::error!("audio DSP: convolution panicked; outputting silence and disabling the stream's reverb");
+                    out.fill(0.0);
+                    core.conv = None;
+                    result = E_FAIL;
+                }
+            }
+            _ => {
+                let samples = (core.frames * core.channels) as usize;
+                // SAFETY: the title's output buffer holds one block of the stream.
+                unsafe { std::ptr::write_bytes(output, 0, samples) };
+            }
+        }
+    }
+    // The output is written before the status says the command completed.
+    fence(Ordering::Release);
+    let status = core.shared.status.get();
+    // SAFETY: the status block is read by title code on other threads; the lane keeps one thread at
+    // a time here, so `completed` only moves forward.
+    unsafe {
+        if publish_submitted {
+            std::ptr::write_volatile(&raw mut (*status).submitted, ticket);
+        }
+        std::ptr::write_volatile(&raw mut (*status).result, result);
+        std::ptr::write_volatile(&raw mut (*status).completed, ticket);
+    }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -455,7 +606,13 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::conv::{BLOCK, Convolver};
+    use super::*;
+    use crate::modules::apu::workers::testing::{eventually, hold, pool, running, stall};
+
+    const SOON: Duration = Duration::from_secs(10);
 
     /// A response of one partition whose every bin is 1: a unit impulse.
     fn impulse() -> Convolver {
@@ -490,5 +647,303 @@ mod tests {
         let before = read();
         impulse().process(&[0.5; BLOCK], [1.0, 1.0], &mut vec![0f32; BLOCK]);
         assert_eq!(read(), before);
+    }
+
+    /// Samples that look like audio, the same for the same seed.
+    fn noise(seed: &mut u32) -> f32 {
+        *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (*seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+    }
+
+    /// A response of three partitions of noise, and the marker partition the title's assets end with.
+    fn response() -> Vec<f32> {
+        let mut seed = 7;
+        let mut ir: Vec<f32> = (0..3 * 2 * BLOCK * 2).map(|_| noise(&mut seed) * 0.05).collect();
+        ir.extend(std::iter::once(f32::from_bits(0xFFFF_ACE1)).chain(std::iter::repeat_n(0.0, 2 * BLOCK * 2 - 1)));
+        ir
+    }
+
+    fn connection() -> Dsp {
+        Dsp {
+            max_streams: 8,
+            active: Mutex::new(0),
+        }
+    }
+
+    fn open(dsp: &mut Dsp, ir: &[f32], pool: Option<&'static Workers>) -> (*const Status, *mut Stream) {
+        let desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: 0,
+            frames: BLOCK as u32,
+            channels: 1,
+            ir_floats: ir.len() as u32,
+            ir: ir.as_ptr(),
+        };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(activate(dsp, &desc, &mut status, &mut stream, pool), S_OK);
+        (status, stream)
+    }
+
+    fn completed(status: *const Status) -> u32 {
+        // SAFETY: the status block of a stream that is still active.
+        unsafe { std::ptr::read_volatile(&raw const (*status).completed) }
+    }
+
+    fn result_of(status: *const Status) -> HRESULT {
+        // SAFETY: as above.
+        unsafe { std::ptr::read_volatile(&raw const (*status).result) }
+    }
+
+    /// The same blocks as the convolver alone computes them, with the gains the tests submit.
+    const GAINS: [f32; 2] = [0.5, 1.0];
+
+    fn reference(ir: &[f32], inputs: &[[f32; BLOCK]]) -> Vec<Vec<u32>> {
+        let mut convolver = Convolver::new(ir).expect("a response");
+        inputs
+            .iter()
+            .map(|input| {
+                let mut out = vec![0f32; BLOCK];
+                convolver.process(input, GAINS, &mut out);
+                out.iter().map(|v| v.to_bits()).collect()
+            })
+            .collect()
+    }
+
+    fn blocks(count: usize) -> Vec<[f32; BLOCK]> {
+        let mut seed = 99;
+        (0..count)
+            .map(|n| {
+                let mut block = [0f32; BLOCK];
+                if n % 7 != 6 {
+                    block.iter_mut().for_each(|v| *v = noise(&mut seed));
+                }
+                block
+            })
+            .collect()
+    }
+
+    /// Submits `inputs` to a stream on `pool` (every third in place, as the title may; the others'
+    /// input buffers are scribbled on at once) and gives the bits of each block's output once they
+    /// are all complete; `paced` waits for each block
+    /// before the next, so that the workers (not the thread submitting) are the ones that run
+    /// them.
+    fn convolve(ir: &[f32], inputs: &[[f32; BLOCK]], pool: Option<&'static Workers>, paced: bool) -> Vec<Vec<u32>> {
+        let mut dsp = connection();
+        let (status, stream) = open(&mut dsp, ir, pool);
+        let mut buffers: Vec<Box<[f32; BLOCK]>> = inputs.iter().map(|b| Box::new(*b)).collect();
+        let mut outputs: Vec<Box<[f32; BLOCK]>> = inputs.iter().map(|_| Box::new([9.0; BLOCK])).collect();
+        for (n, (input, output)) in buffers.iter_mut().zip(outputs.iter_mut()).enumerate() {
+            let in_place = n % 3 == 2;
+            let command = Command {
+                gains: GAINS,
+                input: input.as_ptr(),
+                output: if in_place { input.as_mut_ptr() } else { output.as_mut_ptr() },
+                reserved: 0,
+            };
+            let mut ticket = 0;
+            assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+            assert_eq!(ticket, n as u32 + 1);
+            if pool.is_none() {
+                assert_eq!(completed(status), ticket, "a block completes when submitted without workers");
+            }
+            if paced {
+                assert!(eventually(SOON, || completed(status) == ticket), "block {n} did not complete");
+            }
+            if !in_place {
+                // The title takes its input buffer back as soon as the command is submitted: what
+                // the block is computed from is a copy.
+                input.fill(f32::NAN);
+            }
+        }
+        assert!(eventually(SOON, || completed(status) == inputs.len() as u32), "the blocks did not complete");
+        assert_eq!(result_of(status), S_OK);
+        let bits = buffers
+            .iter()
+            .zip(&outputs)
+            .enumerate()
+            .map(|(n, (input, output))| {
+                let block: &[f32; BLOCK] = if n % 3 == 2 { input } else { output };
+                block.iter().map(|v| v.to_bits()).collect()
+            })
+            .collect();
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(*dsp.active.lock().unwrap(), 0);
+        bits
+    }
+
+    #[test]
+    fn the_convolution_on_workers_is_the_synchronous_one_bit_for_bit() {
+        let ir = response();
+        let inputs = blocks(40);
+        let expected = reference(&ir, &inputs);
+        assert!(expected.iter().any(|b| b.iter().any(|&v| f32::from_bits(v) != 0.0)), "the blocks make sound");
+        assert!(convolve(&ir, &inputs, None, false) == expected, "synchronous");
+        let workers = pool(2);
+        assert!(convolve(&ir, &inputs, Some(workers), true) == expected, "on workers, one block at a time");
+        assert_eq!(workers.jobs_run(), inputs.len() as u64, "the workers computed every block");
+        assert!(convolve(&ir, &inputs, Some(pool(4)), false) == expected, "on workers, all at once");
+    }
+
+    #[test]
+    fn a_block_a_whole_block_late_is_computed_by_the_mixer_thread_in_order() {
+        let ir = response();
+        let inputs = blocks(3);
+        let expected = reference(&ir, &inputs);
+        let workers = pool(1);
+        let held = stall(workers, 0);
+        let mut dsp = connection();
+        let (status, stream) = open(&mut dsp, &ir, Some(workers));
+        let mut outputs: Vec<Vec<f32>> = inputs.iter().map(|_| vec![9.0; BLOCK]).collect();
+        let submit = |n: usize, out: &mut Vec<f32>| {
+            let command = Command {
+                gains: GAINS,
+                input: inputs[n].as_ptr(),
+                output: out.as_mut_ptr(),
+                reserved: 0,
+            };
+            assert_eq!(XDspSubmitCommand(stream, &command, std::ptr::null_mut()), S_OK);
+        };
+        // The worker is held: the first block waits, and says so in the status.
+        submit(0, &mut outputs[0]);
+        assert_eq!(completed(status), 0);
+        // The next submission finds the first still not complete a block later and runs both.
+        submit(1, &mut outputs[1]);
+        assert_eq!(completed(status), 2);
+        let bits = |out: &[f32]| out.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&outputs[0]), expected[0], "the first block was computed first");
+        assert_eq!(bits(&outputs[1]), expected[1]);
+        // A block submitted when the one before is complete is left to the worker.
+        submit(2, &mut outputs[2]);
+        assert_eq!(completed(status), 2, "left for the worker, which is held");
+        held.release();
+        assert!(eventually(SOON, || completed(status) == 3));
+        assert_eq!(bits(&outputs[2]), expected[2]);
+        assert_eq!(XDspDeactivate(stream), S_OK);
+    }
+
+    #[test]
+    fn deactivating_a_stream_runs_what_is_queued_and_does_not_wait_for_a_held_worker() {
+        let ir = response();
+        let inputs = blocks(2);
+        let expected = reference(&ir, &inputs);
+        let workers = pool(1);
+        let held = stall(workers, 0);
+        let mut dsp = connection();
+        let (_, stream) = open(&mut dsp, &ir, Some(workers));
+        let mut out = vec![9.0f32; BLOCK];
+        let command = Command {
+            gains: GAINS,
+            input: inputs[0].as_ptr(),
+            output: out.as_mut_ptr(),
+            reserved: 0,
+        };
+        assert_eq!(XDspSubmitCommand(stream, &command, std::ptr::null_mut()), S_OK);
+        let begun = Instant::now();
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert!(begun.elapsed() < Duration::from_secs(1), "deactivating waited for the held worker");
+        // The title takes its buffers back after this: the block is already in them.
+        assert_eq!(out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected[0]);
+        assert_eq!(*dsp.active.lock().unwrap(), 0);
+        held.release();
+    }
+
+    #[test]
+    fn deactivating_a_stream_whose_block_is_running_waits_only_until_the_deadline_and_cancels_the_rest() {
+        let ir = response();
+        let inputs = blocks(2);
+        let workers = pool(1);
+        let mut dsp = connection();
+        let (status, stream) = open(&mut dsp, &ir, Some(workers));
+        // SAFETY: the stream just activated.
+        let lane = Arc::clone(&unsafe { &*stream }.lane);
+        let mut outputs = vec![vec![9.0f32; BLOCK]; 2];
+        // The worker takes the first block's lane and stops at its state, which this test holds:
+        // the block is running, as far as anything else can tell, and cannot be taken over.
+        let hold = hold(&lane);
+        for (n, (input, output)) in inputs.iter().zip(outputs.iter_mut()).enumerate() {
+            let command = Command {
+                gains: GAINS,
+                input: input.as_ptr(),
+                output: output.as_mut_ptr(),
+                reserved: 0,
+            };
+            assert_eq!(XDspSubmitCommand(stream, &command, std::ptr::null_mut()), S_OK);
+            if n == 0 {
+                // The worker has the lane (the second submission, finding the first block late,
+                // would otherwise try to take it over, and stop at the state held here).
+                assert!(eventually(SOON, || running(&lane)));
+            }
+        }
+        let begun = Instant::now();
+        deactivate(stream, Duration::from_millis(50));
+        let waited = begun.elapsed();
+        assert!(waited >= Duration::from_millis(50) && waited < Duration::from_secs(5), "{waited:?}");
+        assert_eq!(*dsp.active.lock().unwrap(), 0);
+        // The block the worker had and the one behind it give up, and leave the buffers alone; the
+        // stream's state is still alive for them (the test's lane keeps it).
+        drop(hold);
+        assert!(eventually(SOON, || lane.is_idle()));
+        assert!(outputs.iter().all(|out| out.iter().all(|v| *v == 9.0)));
+        assert_eq!((completed(status), result_of(status)), (2, E_FAIL));
+    }
+
+    #[test]
+    fn a_stream_that_is_not_a_convolution_completes_at_once_with_silence_even_with_workers() {
+        let mut dsp = connection();
+        let desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: 0,
+            frames: 0x200,
+            channels: 1,
+            ir_floats: 0,
+            ir: std::ptr::null(),
+        };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(activate(&mut dsp, &desc, &mut status, &mut stream, Some(pool(1))), S_OK);
+        let mut out = vec![1.0f32; 0x200];
+        let command = Command {
+            gains: [1.0, 1.0],
+            // Not a block of the stream's size: it is never read.
+            input: std::ptr::null(),
+            output: out.as_mut_ptr(),
+            reserved: 0,
+        };
+        let mut ticket = 0;
+        assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+        assert_eq!((ticket, completed(status)), (1, 1));
+        assert!(out.iter().all(|v| *v == 0.0));
+        assert_eq!(XDspDeactivate(stream), S_OK);
+    }
+
+    #[test]
+    fn a_block_of_a_stream_that_gave_up_completes_with_an_error_and_leaves_the_buffer_alone() {
+        let shared = Arc::new(Shared {
+            status: UnsafeCell::new(Status {
+                submitted: 0,
+                completed: 0,
+                reserved: 0,
+                result: S_OK,
+            }),
+            cancelled: AtomicBool::new(true),
+        });
+        let mut core = Core {
+            conv: Convolver::new(&response()),
+            frames: BLOCK as u32,
+            channels: 1,
+            shared: Arc::clone(&shared),
+        };
+        let mut out = vec![9.0f32; BLOCK];
+        run(
+            &mut core,
+            Job {
+                input: Some([0.5; BLOCK]),
+                gains: [1.0, 1.0],
+                output: out.as_mut_ptr(),
+                ticket: 1,
+                publish_submitted: false,
+            },
+        );
+        assert!(out.iter().all(|v| *v == 9.0));
+        assert_eq!((completed(shared.status.get()), result_of(shared.status.get())), (1, E_FAIL));
     }
 }
