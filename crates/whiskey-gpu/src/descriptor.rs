@@ -505,6 +505,13 @@ struct Views {
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
+    /// Table entries of views with no resource, oldest first
+    /// ([`Views::entry`]). A placed view that no longer fits in a record
+    /// becomes one of these, and nothing else ever frees it.
+    ownerless: std::collections::VecDeque<(u32, u32)>,
+    /// One bit an entry: an entry of [`Views::ownerless`] asked for again
+    /// since it was queued or last passed over ([`Views::entry_kept`]).
+    asked_again: Vec<u64>,
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
     shapes: usize,
@@ -515,6 +522,8 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
+    ownerless: std::collections::VecDeque::new(),
+    asked_again: Vec::new(),
     shapes: 0,
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
@@ -742,6 +751,26 @@ fn mip_words(shape: u32, handle: u64) -> [u32; 2] {
     kind_words(MIP, u64::from(shape) << PLACED_ADDRESS_BITS | crate::mips::to_record(handle))
 }
 
+/// How many table entries of views without a resource are kept
+/// ([`Views::ownerless`]). Once the shapes of placed views are full (the
+/// title makes far more of them than it has kinds of textures when their
+/// padding is left as the stack held it: 4,194,304 after half an hour),
+/// every placed view it writes becomes such an entry, some 15,000 a second.
+/// Kept for the run they took 16.7 GB after 70 minutes and the frame time
+/// doubled, which is the slowdown and the stuttering sound after long play.
+/// A descriptor names the view it was written with for a frame or a few, so
+/// the oldest of a million are long out of use. `WHISKEY_OWNERLESS_VIEWS=<n>`
+/// keeps `n` (0: all, as before).
+fn ownerless_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("WHISKEY_OWNERLESS_VIEWS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1 << 20)
+    })
+}
+
 impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
@@ -765,6 +794,77 @@ impl Views {
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     fn entry(&mut self, view: View) -> [u32; 2] {
+        self.entry_kept(view, ownerless_cap())
+    }
+
+    /// [`entry`](Self::entry), keeping at most `cap` entries of views
+    /// without a resource (0: all).
+    ///
+    /// Past the cap the oldest entry goes, unless the title asked for its
+    /// view again since it was queued: that one is queued again (a second
+    /// chance) and the next oldest is looked at. Evicting by creation alone
+    /// dropped a view the title was still using, as on a drive back into
+    /// an area seen before, whose slots then read as no view (low mips). The
+    /// cap, and so the memory, stay as they were; each entry is passed over
+    /// at most once for each time it is asked for again.
+    fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
+        let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
+        let fresh = !self.index.contains_key(&view);
+        let words = self.entry_made(view);
+        if !ownerless {
+            return words;
+        }
+        let i = words[0] as usize;
+        let bit = 1u64 << (i % 64);
+        if !fresh {
+            if cap != 0 {
+                if self.asked_again.len() <= i / 64 {
+                    self.asked_again.resize(i / 64 + 1, 0);
+                }
+                self.asked_again[i / 64] |= bit;
+            }
+            return words;
+        }
+        if let Some(word) = self.asked_again.get_mut(i / 64) {
+            *word &= !bit;
+        }
+        // Room is made before the new entry is queued, so it is never the
+        // one passed over to.
+        while cap != 0 && self.ownerless.len() >= cap {
+            let (i, generation) = self.ownerless.pop_front().expect("as long as cap");
+            let (word, bit) = (i as usize / 64, 1u64 << (i % 64));
+            let current = self.list.get(i as usize).is_some_and(|&(_, g)| g == generation);
+            if current && self.asked_again.get(word).is_some_and(|bits| bits & bit != 0) {
+                self.asked_again[word] &= !bit;
+                self.ownerless.push_back((i, generation));
+            } else {
+                self.free_ownerless(i, generation);
+            }
+        }
+        self.ownerless.push_back((words[0], words[1]));
+        words
+    }
+
+    /// Frees entry `i` if it still holds the view it had at `generation`
+    /// (it may have been freed and made again for another view since).
+    /// A slot still naming that generation reads as no view. The host
+    /// descriptor stays until the title writes the slot again: these are
+    /// the oldest of a million, and a placed view is rewritten within a
+    /// frame, so telling the heap pass to remake them would null a slot
+    /// the title has not replaced yet.
+    fn free_ownerless(&mut self, i: u32, generation: u32) {
+        let Some((view, current)) = self.list.get(i as usize).cloned() else {
+            return;
+        };
+        if current != generation || self.index.get(&view) != Some(&i) {
+            return;
+        }
+        self.index.remove(&view);
+        self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        self.free.push(i);
+    }
+
+    fn entry_made(&mut self, view: View) -> [u32; 2] {
         let i = match self.index.get(&view) {
             Some(&i) => i,
             None => {
@@ -847,6 +947,7 @@ pub(crate) fn views_kept() -> [u64; 8] {
         views.free.len() as u64,
         views.list.capacity() as u64 * each
             + views.index.len() as u64 * each * 3 / 2
+            + views.asked_again.capacity() as u64 * 8
             + views.shapes.next_multiple_of(SHAPE_PAGE) as u64 * shape
             // (The index: a page for each shape until all its pages are touched.)
             + (views.shapes as u64 * 4096).min(SHAPES as u64 * 8),
@@ -1737,3 +1838,105 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+mod tests {
+    use super::{View, Views};
+
+    fn views() -> Views {
+        Views {
+            list: Vec::new(),
+            index: std::collections::BTreeMap::new(),
+            by_resource: std::collections::BTreeMap::new(),
+            free: Vec::new(),
+            ownerless: std::collections::VecDeque::new(),
+            asked_again: Vec::new(),
+            shapes: 0,
+        }
+    }
+
+    /// A view with no resource, told apart by `n`.
+    fn ownerless(n: u64) -> View {
+        View::Constant(0x1_0000 + n * 256, 256)
+    }
+
+    fn kept(views: &Views, n: u64) -> bool {
+        views.index.contains_key(&ownerless(n))
+    }
+
+    #[test]
+    fn unlimited_hits_do_not_allocate_second_chance_bits() {
+        let mut v = views();
+        for n in 0..130 {
+            let words = v.entry_kept(ownerless(n), 0);
+            assert_eq!(v.entry_kept(ownerless(n), 0), words);
+        }
+        assert_eq!(v.ownerless.len(), 130);
+        assert_eq!(v.asked_again.capacity(), 0);
+    }
+
+    #[test]
+    fn past_the_cap_the_oldest_view_not_asked_for_again_goes() {
+        let mut v = views();
+        for n in 0..4 {
+            v.entry_kept(ownerless(n), 4);
+        }
+        // View 0 is asked for again (the title came back to it); then a
+        // fifth is made: view 1, the oldest not asked for again, goes.
+        v.entry_kept(ownerless(0), 4);
+        v.entry_kept(ownerless(4), 4);
+        assert!(kept(&v, 0), "a view asked for again keeps its entry");
+        assert!(!kept(&v, 1));
+        assert!((2..5).all(|n| kept(&v, n)));
+        assert_eq!(v.ownerless.len(), 4);
+    }
+
+    #[test]
+    fn a_second_chance_is_used_up_when_not_asked_for_again() {
+        let mut v = views();
+        for n in 0..4 {
+            v.entry_kept(ownerless(n), 4);
+        }
+        v.entry_kept(ownerless(0), 4);
+        // Four new views: view 0 is passed over once, then goes in its turn.
+        for n in 4..8 {
+            v.entry_kept(ownerless(n), 4);
+        }
+        assert!(!kept(&v, 0));
+        assert!((4..8).all(|n| kept(&v, n)));
+        assert_eq!(v.ownerless.len(), 4);
+    }
+
+    #[test]
+    fn every_view_asked_for_again_still_keeps_the_cap() {
+        let mut v = views();
+        for n in 0..4 {
+            v.entry_kept(ownerless(n), 4);
+        }
+        for n in 0..4 {
+            v.entry_kept(ownerless(n), 4);
+        }
+        v.entry_kept(ownerless(4), 4);
+        assert_eq!(v.ownerless.len(), 4);
+        assert_eq!((0..5).filter(|&n| kept(&v, n)).count(), 4);
+        // All were passed over once; the oldest of them went.
+        assert!(!kept(&v, 0) && kept(&v, 4));
+    }
+
+    #[test]
+    fn a_freed_entry_made_again_for_another_view_starts_without_a_chance() {
+        let mut v = views();
+        for n in 0..2 {
+            v.entry_kept(ownerless(n), 2);
+        }
+        v.entry_kept(ownerless(1), 2);
+        // View 0 goes; its entry is made again for view 2.
+        v.entry_kept(ownerless(2), 2);
+        assert!(!kept(&v, 0));
+        let [i, _] = v.entry_kept(ownerless(3), 2);
+        // View 1 had a chance (passed over), view 2 had none: view 2 went
+        // now, and view 3 took its freed entry.
+        assert!(kept(&v, 1) && !kept(&v, 2) && kept(&v, 3));
+        assert_eq!(v.list[i as usize].0, ownerless(3));
+    }
+}
