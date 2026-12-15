@@ -2181,7 +2181,9 @@ pub(crate) struct HostList {
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
     /// A device-local buffer constant buffer views of the list read, filled by copies on the card ([`HostList::card_constants`]):
     /// the buffer, the bytes used, and whether it is in the constant buffer
-    /// state (it decays to the common state when a submission has run).
+    /// state (it decays to the common state when a submission has run). Taken from
+    /// [`CARD_CONST_SPARE`] at the first copy and given back when the list is
+    /// cleared (`WHISKEY_CARD_CONST_POOL=0`: kept for the list's life).
     card_constants: Mutex<Option<(ID3D12Resource, u64, bool)>>,
     /// What those copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
@@ -3041,6 +3043,61 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         }
     }
     // Freed outside the lock.
+    drop(freed);
+}
+
+/// The size of a list's buffer of constants on the card ([`HostList::card_constants_at`]).
+const CARD_CONST_SIZE: u64 = 1 << 20;
+/// The most bytes of those buffers kept while no list holds them, unless
+/// `WHISKEY_CARD_CONST_POOL` names another ([`card_const_most`]).
+const CARD_CONST_SPARE_MOST: u64 = 64 << 20;
+
+/// What `WHISKEY_CARD_CONST_POOL` asks of the pool of lists' constants buffers:
+/// unset or not a number, the default; a number of MiB, the most the pool keeps
+/// idle; `0`, no pool, each list keeping its own buffer for as long as it
+/// lives, as it did.
+fn card_const_most_of(value: Option<&str>) -> u64 {
+    match value.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(mib) => mib.saturating_mul(1 << 20),
+        None => CARD_CONST_SPARE_MOST,
+    }
+}
+
+/// [`card_const_most_of`] for the environment, read once.
+fn card_const_most() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| card_const_most_of(std::env::var("WHISKEY_CARD_CONST_POOL").ok().as_deref()))
+}
+
+/// Buffers of constants on the card that no list holds ([`HostList::clear`]
+/// gives them, [`HostList::card_constants_at`] takes one). A list that copied
+/// constants once kept 1 MiB of the card's memory for as long as it lived,
+/// used again or not, and a large place has lists by the hundred.
+///
+/// The idea is the `CardConstPool` of DarlingLucia (Praisser/DarlingLucia,
+/// pull request 17; vodka's tree at commit 926b76c has it), GPL-3.0, written
+/// anew on [`Spare`].
+static CARD_CONST_SPARE: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
+
+/// A buffer of constants for a list: one no list holds ([`CARD_CONST_SPARE`]),
+/// or a new one. Either way it is in the common state, with nothing in it the
+/// list reads before it copies there.
+fn take_card_constants(host: &Host) -> Option<ID3D12Resource> {
+    if card_const_most() != 0
+        && let Some(buffer) = CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(CARD_CONST_SIZE)
+    {
+        return Some(buffer);
+    }
+    let buffer = host.uav_buffer(Pool::Bind, CARD_CONST_SIZE)?;
+    name(&buffer, || "list constants on the card".into());
+    Some(buffer)
+}
+
+/// A list is done with its buffer of constants (it was reset or given back
+/// after its submissions ran): kept for the next list that copies constants,
+/// or freed past the pool's most. Freed outside the lock.
+fn give_card_constants(buffer: ID3D12Resource) {
+    let freed = CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner()).give(buffer, CARD_CONST_SIZE, card_const_most());
     drop(freed);
 }
 
@@ -10322,10 +10379,28 @@ impl HostList {
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
-        if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            // Every submission of the list has run: the buffer is free, and
-            // in the common state again.
-            (c.1, c.2) = (0, false);
+        {
+            let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
+            if card_const_most() == 0 {
+                if let Some(c) = c.as_mut() {
+                    // Every submission of the list has run: the buffer is
+                    // free, and in the common state again.
+                    (c.1, c.2) = (0, false);
+                }
+            } else if let Some((buffer, ..)) = c.take() {
+                // Every submission of the list has run (this function's
+                // contract; its callers wait for them, as for the scratch
+                // chunks given back below), so no copy into the buffer or
+                // read of it is left on a queue: another list may copy there.
+                // What it holds is no one's, as a list copies before it reads
+                // and its offsets begin at 0; its state is the common one it
+                // was reset to for this list's own next use. The slots that
+                // name it (`HostHeap::raw_at`) are the list's own and
+                // rewritten where a draw reads them. This list's lock goes
+                // before the pool's is taken.
+                drop(c);
+                give_card_constants(buffer);
+            }
         }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         {
@@ -10820,7 +10895,7 @@ impl HostList {
         address: u64,
         len: u64,
     ) -> Option<(ID3D12Resource, u64)> {
-        const SIZE: u64 = 1 << 20;
+        const SIZE: u64 = CARD_CONST_SIZE;
         let host = host()?;
         let offset = shadow.offset_in(address)?;
         if len == 0 || shadow.left(address) < len {
@@ -10829,9 +10904,7 @@ impl HostList {
         let room = len.next_multiple_of(256);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         if c.is_none() {
-            let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
-            name(&buffer, || "list constants on the card".into());
-            *c = Some((buffer, 0, false));
+            *c = Some((take_card_constants(host)?, 0, false));
         }
         let (buffer, used, readable) = c.as_mut()?;
         let buffer: &ID3D12Resource = buffer;
@@ -14814,5 +14887,46 @@ mod relay_tests {
         assert_eq!(line.line.as_ptr(), spare);
         assert!(line.line.is_empty());
         assert!(matches!(&line.in_hand[..], [(64, Written::GpuTimestamp, 8)]));
+    }
+}
+
+#[cfg(test)]
+mod card_constants_tests {
+    use super::*;
+
+    #[test]
+    fn a_buffer_given_back_is_the_next_one_taken_and_only_of_its_size() {
+        let mut spare: Spare<u32> = Spare::new();
+        assert!(spare.give(1, CARD_CONST_SIZE, CARD_CONST_SPARE_MOST).is_none());
+        assert!(spare.give(2, CARD_CONST_SIZE, CARD_CONST_SPARE_MOST).is_none());
+        assert_eq!(spare.take(CARD_CONST_SIZE / 2), None);
+        assert_eq!(spare.take(CARD_CONST_SIZE), Some(2));
+        assert_eq!(spare.take(CARD_CONST_SIZE), Some(1));
+        assert_eq!(spare.take(CARD_CONST_SIZE), None);
+        assert_eq!(spare.bytes, 0);
+    }
+
+    #[test]
+    fn buffers_past_the_most_the_pool_keeps_come_back_to_be_freed() {
+        let mut spare: Spare<u32> = Spare::new();
+        let most = 3 * CARD_CONST_SIZE;
+        for n in 0..3 {
+            assert!(spare.give(n, CARD_CONST_SIZE, most).is_none());
+        }
+        assert_eq!(spare.give(3, CARD_CONST_SIZE, most), Some(3));
+        assert_eq!(spare.bytes, most);
+        assert_eq!(spare.take(CARD_CONST_SIZE), Some(2));
+        // The room it left is taken by the next one given.
+        assert!(spare.give(4, CARD_CONST_SIZE, most).is_none());
+        assert_eq!(spare.give(5, CARD_CONST_SIZE, 0), Some(5), "a most of none keeps nothing");
+    }
+
+    #[test]
+    fn the_pool_of_constants_buffers_is_asked_for_in_mib_and_zero_is_none() {
+        assert_eq!(card_const_most_of(None), CARD_CONST_SPARE_MOST);
+        assert_eq!(card_const_most_of(Some("not a number")), CARD_CONST_SPARE_MOST);
+        assert_eq!(card_const_most_of(Some("0")), 0);
+        assert_eq!(card_const_most_of(Some(" 16 ")), 16 << 20);
+        assert_eq!(card_const_most_of(Some("18446744073709551615")), u64::MAX, "no overflow");
     }
 }
