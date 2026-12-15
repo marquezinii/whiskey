@@ -1288,8 +1288,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let title_list = read::<usize>(desc, 0x10) as This;
     // `FfxApiResource`: the resource first, 0x30 bytes each.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
-    let (color, depth, vectors, exposure, out) =
-        (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
+    let (color, depth, vectors, exposure, reactive, out) =
+        (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0xD8), resource(0x138));
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
@@ -1380,6 +1380,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
+        // The title's reactive mask, where it names one and it is asked for
+        // ([`reactive_on`]): not read otherwise.
+        let reactive = if reactive_on() { input(list, reactive) } else { None };
         let raw = list.list.as_raw();
         let wanted_render = feature_render(ctx.max_render, render, upscale);
         // The feature for these sizes, made on this list if it is not yet.
@@ -1442,6 +1445,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+            if reactive_on() {
+                // Set at every dispatch, null where the title names none: the map outlives
+                // the dispatch, and a mask of an earlier one must not stay.
+                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", reactive.unwrap_or(std::ptr::null_mut()));
+            }
             // No NaN or infinity reaches NGX: one spreads through the temporal history as
             // blobs of a flat colour that stay for many frames. (The pre-exposure is made
             // sound below, `usable_pre_exposure`.)
@@ -1560,6 +1568,23 @@ pub(crate) fn report(frames: f64) {
 /// flicker the picture DLSS hands back. Before, only an exact 0 was replaced.
 fn usable_pre_exposure(pre_exposure: f32) -> f32 {
     if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 }
+}
+
+/// Whether DLSS is handed the title's reactive mask (`WHISKEY_DLSS_REACTIVE=1`): the parts
+/// of the frame the title marks for its own upscaler to take more of the current frame for
+/// (particles, transparent and animated surfaces), as DLSS's bias towards the current colour.
+/// Off unless asked: that the title's mask means for DLSS what it means for the title's
+/// upscaler is not measured, and one read otherwise would change every DLSS player's
+/// picture. From victory-bogdy (ByBogdy/victory-bogdy, GPL-3.0-or-later) pull request 152.
+fn reactive_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("WHISKEY_DLSS_REACTIVE").is_ok_and(|v| matches!(v.trim(), "1" | "on"));
+        if on {
+            tracing::info!("DLSS: the title's reactive mask is its bias towards the current colour (WHISKEY_DLSS_REACTIVE=1)");
+        }
+        on
+    })
 }
 
 /// A jitter offset that is not finite is none (0).
