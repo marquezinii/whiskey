@@ -173,12 +173,21 @@ pub(crate) fn guard_making<T>(key: &str, shaders: &dyn std::fmt::Debug, make: im
         p.add(1).write_volatile(len as u8);
         p.write_volatile(COMPILING);
     }
+    // The slot is let go when the making ends, also when it panics (the
+    // making is caught, `super::make`, and the thread goes on): left marked,
+    // the next run would take the pipeline for one the driver crashed on,
+    // and this thread's makings would go unguarded.
+    struct Free(usize);
+    impl Drop for Free {
+        fn drop(&mut self) {
+            IN_USE.with(|u| u.set(false));
+            // SAFETY: as above.
+            unsafe { (self.0 as *mut u8).write_volatile(FREE) };
+        }
+    }
     IN_USE.with(|u| u.set(true));
-    let made = make();
-    IN_USE.with(|u| u.set(false));
-    // SAFETY: as above.
-    unsafe { (slot as *mut u8).write_volatile(FREE) };
-    made
+    let _free = Free(slot);
+    make()
 }
 
 /// A vectored handler, first: a fault on a thread whose slot is in use marks

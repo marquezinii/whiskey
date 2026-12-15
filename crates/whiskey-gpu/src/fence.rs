@@ -111,6 +111,15 @@ pub(crate) fn value(this: This) -> u64 {
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let _zone = whiskey_tracy::zone!("fence: SetEventOnCompletion");
     let fence = fence(this);
+    // A value already reached needs no place on the list: the event is set
+    // at once, without the lock every signal of this fence takes. On a miss
+    // it is read again under the lock, which `set` stores it under.
+    if fence.value.load(Ordering::Acquire) >= value {
+        if !event.is_null() {
+            set_event(event as usize);
+        }
+        return S_OK;
+    }
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if fence.value.load(Ordering::Acquire) >= value {
         if !event.is_null() {
