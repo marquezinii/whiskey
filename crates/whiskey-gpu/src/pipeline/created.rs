@@ -432,11 +432,13 @@ pub(super) fn carried(file: &str) -> String {
 /// draws asked for in earlier runs ([`DRAWN_FILE`], this cache's and the
 /// package's, [`carried`]), the [`DRAWN_MOST`] drawn with in the most runs,
 /// the latest first among equals (the cache's lines after the package's);
-/// and how many keys the lists name. A cache's file of more than
+/// how many keys the lists name; and how many this cache's own runs drew
+/// with (`make::quick_start`). A cache's file of more than
 /// [`DRAWN_FOLD_PAST`] lines is written anew with a line a key, its count
 /// after it.
-pub(crate) fn drawn() -> (HashSet<String>, usize) {
+pub(crate) fn drawn() -> (HashSet<String>, usize, usize) {
     let carried = carried(DRAWN_FILE);
+    let mut own_keys = 0;
     let own = match super::blobs::dir() {
         None => String::new(),
         Some(dir) => {
@@ -445,6 +447,7 @@ pub(crate) fn drawn() -> (HashSet<String>, usize) {
             let path = dir.join(DRAWN_FILE);
             let text = std::fs::read_to_string(&path).unwrap_or_default();
             let (ranked, lines) = rank_drawn(&text);
+            own_keys = ranked.len();
             if lines > DRAWN_FOLD_PAST {
                 // Least first, so that the order among equals stays the latest last.
                 let folded: String = ranked.iter().rev().map(|(key, runs)| format!("{key} {runs}\n")).collect();
@@ -460,7 +463,7 @@ pub(crate) fn drawn() -> (HashSet<String>, usize) {
     let both = format!("{carried}\n{own}");
     let (ranked, _) = rank_drawn(&both);
     let total = ranked.len();
-    (ranked.into_iter().take(DRAWN_MOST).map(|(key, _)| key.to_owned()).collect(), total)
+    (ranked.into_iter().take(DRAWN_MOST).map(|(key, _)| key.to_owned()).collect(), total, own_keys)
 }
 
 /// The keys of a [`DRAWN_FILE`]'s text with the runs that drew with each,

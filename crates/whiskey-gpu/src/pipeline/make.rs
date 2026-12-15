@@ -51,9 +51,9 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
-    /// Draws of earlier runs asked for it (`super::created::drawn`): made
-    /// at the start, ahead of the rest, and kept like one a draw asked for
-    /// ([`listed`]).
+    /// Draws of earlier runs asked for it (`super::created::drawn`), or it
+    /// is a compute pipeline ([`want`]): made at the start, ahead of the
+    /// rest, and kept like one a draw asked for ([`listed`]).
     wanted: AtomicBool,
     /// Counted among the wanted pipelines waiting ([`WANTED_WAITING`]), from
     /// its queueing until it is made.
@@ -369,34 +369,69 @@ const WAIT_BUDGET: Duration = Duration::from_millis(500);
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
-/// Of [`WAITING`], those draws of earlier runs asked for
-/// ([`Pending::wanted`]); and those of them made since the start: what a
-/// quick start holds the title for ([`quick_start`]).
+/// Of [`WAITING`], those wanted ([`Pending::wanted`]: draws of earlier runs
+/// asked for them, or they compute); and those of them made since the start:
+/// what a quick start holds the title for ([`quick_start`]).
 static WANTED_WAITING: AtomicU64 = AtomicU64::new(0);
 static WANTED_FINISHED: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the title is held only until the pipelines draws of earlier runs
-/// asked for are made (the package's lists on a first start: some 3,600 of
-/// the 100,000 the title creates, which took 39 minutes in all on a
-/// 12-thread PC), the rest made beside it by half the workers
-/// ([`takes_background`]): `WHISKEY_SHADER_WAIT=needed`. Otherwise, the
-/// default, it is held until every queued one is made, so that no draw waits
-/// in play. Only where draws wait for a pipeline being made
-/// ([`waits_for_all`]): a draw whose pipeline is not made yet has it made on
-/// its own thread, never dropped, so the picture is the same and a pipeline
-/// late costs a pause.
+/// Whether the title is held only until the pipelines it needs first are
+/// made ([`Pending::wanted`]: those draws of earlier runs asked for, and the
+/// compute ones), the rest made beside it ([`takes_background`]); else it is
+/// held until every queued one is made, so that no draw waits in play.
+///
+/// Held for all at a first start: the package's lists name some 3,200 of
+/// the 100,000 the title creates, too few to play on (39 minutes of
+/// compiles in all on a 12-thread PC). Held for those it needs once this
+/// cache's own runs have drawn with [`HISTORY`] pipelines or more: a later
+/// start finds the rest on disk and passes over them, so what it makes is
+/// what changed (an update whose translator makes other code, a new driver
+/// or graphics card, a new build of the title), and the player's own runs
+/// say what is drawn first. Before, every such start held the title as long
+/// as the first did. `WHISKEY_SHADER_WAIT=all` holds for all at every start,
+/// `needed` for those needed even at the first ([`hold_for_needed`]).
+///
+/// Only where draws wait for a pipeline being made ([`waits_for_all`]): a
+/// draw whose pipeline is not made yet has it made on its own thread, never
+/// dropped, so the picture is the same and a pipeline late costs a pause.
 fn quick_start() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let needed = std::env::var("WHISKEY_SHADER_WAIT").is_ok_and(|v| v.trim().eq_ignore_ascii_case("needed"));
-        let quick = needed && waits_for_all();
+        let asked = std::env::var("WHISKEY_SHADER_WAIT").ok();
+        let own = known().drawn_own;
+        let quick = hold_for_needed(asked.as_deref(), own, waits_for_all());
         tracing::info!(
             quick,
+            drawn_in_this_caches_runs = own,
             "pipelines: the title is held until {} are made",
-            if quick { "those draws of earlier runs asked for (the rest are made beside it)" } else { "all queued" }
+            if quick {
+                "those it needs first (drawn in earlier runs, and compute; the rest are made beside it)"
+            } else {
+                "all queued"
+            }
         );
         quick
     })
+}
+
+/// The pipelines this cache's own runs must have drawn with for a start to
+/// hold the title only for those it needs ([`quick_start`]): a run that
+/// reaches the world draws with thousands (some 5,200 in one), the
+/// package's lists name some 3,200.
+const HISTORY: usize = 1_000;
+
+/// Whether a start holds the title only for the pipelines it needs
+/// ([`quick_start`]): `asked` is `WHISKEY_SHADER_WAIT`, `own` the keys this
+/// cache's runs drew with, `waits` whether draws wait for a pipeline being
+/// made ([`waits_for_all`]).
+fn hold_for_needed(asked: Option<&str>, own: usize, waits: bool) -> bool {
+    let asked = asked.map(|v| v.trim().to_ascii_lowercase());
+    waits
+        && match asked.as_deref() {
+            Some("all") => false,
+            Some("needed") => true,
+            _ => own >= HISTORY,
+        }
 }
 
 /// What the title is held for now: the wanted pipelines waiting on a quick
@@ -952,23 +987,32 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 struct Known {
     drawn: HashSet<String>,
     drawn_listed: usize,
+    /// Keys this cache's own runs drew with (not the package's).
+    drawn_own: usize,
     quads: HashSet<String>,
 }
 
 fn known() -> &'static Known {
     static KNOWN: OnceLock<Known> = OnceLock::new();
     KNOWN.get_or_init(|| {
-        let (drawn, drawn_listed) = super::created::drawn();
-        Known { drawn, drawn_listed, quads: super::created::quads() }
+        let (drawn, drawn_listed, drawn_own) = super::created::drawn();
+        Known { drawn, drawn_listed, drawn_own, quads: super::created::quads() }
     })
 }
 
-/// Marks `p` [`Pending::wanted`] if draws of earlier runs asked for it;
-/// whether they did. Marked under the queue's lock, where a worker making it
-/// chooses to release it: one released before is queued again ([`queue`]),
-/// one released after is not.
+/// Marks `p` [`Pending::wanted`] if draws of earlier runs asked for it, or
+/// if it is a compute pipeline; whether it is. Marked under the queue's
+/// lock, where a worker making it chooses to release it: one released before
+/// is queued again ([`queue`]), one released after is not.
+///
+/// Every compute pipeline is wanted: the title creates its few thousand
+/// before its world and dispatches with them from its first frames, a
+/// dispatch's results last ([`Pending::lasting`]), and they are the slowest
+/// to make (a driver took up to 14 s for one, 90% under 2.6 s), so a quick
+/// start holds the title for them too ([`held_for`]); and made ahead of the
+/// graphics ones, the longest compiles are not the last of a hold.
 fn want(p: &Pending) -> bool {
-    if !known().drawn.contains(&p.key) {
+    if !p.computes() && !known().drawn.contains(&p.key) {
         return false;
     }
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1005,8 +1049,8 @@ fn listed() {
             .filter_map(|listed| Some(listed.graphics()?.target_set()))
             .collect();
         let [mut queued, mut variants, mut without_shader, mut wanted] = [0u64; 4];
-        // Those draws of earlier runs asked for are queued first and kept
-        // ([`want`]), the rest after them.
+        // Those draws of earlier runs asked for, and the compute ones, are
+        // queued first and kept ([`want`]), the rest after them.
         let mut later = Vec::with_capacity(list.len());
         let mut put = |p: Arc<Pending>| {
             if want(&p) {
@@ -1047,6 +1091,7 @@ fn listed() {
             their_target_sets = target_sets.len(),
             without_a_stored_shader = without_shader,
             drawn_with_in_earlier_runs = known().drawn_listed,
+            drawn_with_in_this_caches_runs = known().drawn_own,
             made_first_and_kept = wanted,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
@@ -1075,7 +1120,7 @@ static HOLD: AtomicBool = AtomicBool::new(false);
 /// more coming before a button is pressed. Held once: the pipelines the title creates
 /// later (the second batch of a first run, with no list; tens in play)
 /// are made beside the title. On a quick start ([`quick_start`]) "empty" is
-/// of the pipelines draws of earlier runs asked for ([`held_for`]).
+/// of the wanted pipelines ([`held_for`]).
 pub fn holding_input() -> bool {
     HOLD.load(Ordering::Relaxed)
 }
@@ -1099,9 +1144,9 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// returns at once; in a first run the title stands on its loading screen
 /// until the batch is made, the count at the top ([`progress`]).
 ///
-/// On a quick start ([`quick_start`]) it returns once the pipelines draws of
-/// earlier runs asked for are made ([`held_for`]); the rest of the batch is
-/// made beside the world.
+/// On a quick start ([`quick_start`]) it returns once the wanted pipelines
+/// are made ([`held_for`]: drawn in earlier runs, and compute); the rest of
+/// the batch is made beside the world.
 pub fn wait_until_all_made() {
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
@@ -1116,7 +1161,7 @@ pub fn wait_until_all_made() {
         still_queued = WAITING.load(Ordering::Relaxed),
         ms = began.elapsed().as_millis() as u64,
         "pipelines: the title's render phases are built, it was held until {}",
-        if quick_start() { "those draws of earlier runs asked for were made" } else { "every queued pipeline was made" }
+        if quick_start() { "those it needs first were made" } else { "every queued pipeline was made" }
     );
 }
 
@@ -1236,7 +1281,7 @@ fn progress() {
                         ram_gb = format_args!("{:.2}", crate::host::private_resident() as f64 / 1e9),
                         "pipelines: {}, the title gets its input",
                         if quick_start() {
-                            "those draws of earlier runs asked for are made (the rest are made beside the title)"
+                            "those it needs first are made (the rest are made beside the title)"
                         } else {
                             "every queued one is made"
                         }
@@ -1300,7 +1345,17 @@ fn progress_panel(label: &str, made: u64, of: u64, waits: bool) -> crate::overla
         ],
     };
     // While the title waits, a line on why; beside the game, the panel keeps to two rows.
-    let why = if waits { "Only the first start takes this long." } else { "" };
+    // A hold for all is a first start's, unless asked for ([`quick_start`]); a quick
+    // start's leaves the rest to the workers beside the game.
+    let why = if !waits {
+        ""
+    } else if quick_start() {
+        "The rest are made while you play."
+    } else if known().drawn_own < HISTORY {
+        "Only the first start takes this long."
+    } else {
+        "Made once, kept for the next starts."
+    };
     panel.rows.push(Row {
         band: Band::Plain,
         spans: vec![
@@ -1501,11 +1556,23 @@ fn memory_room() -> bool {
 /// and earlier runs did not want: every worker while the title is held (at
 /// its menu, [`holding_input`], or building its render phases,
 /// [`wait_until_all_made`]) or without a quick start; once a quick start has
-/// let the title go, half of them, the title keeping the other processors
-/// (a compile takes a processor for its whole time, and on a first start the
-/// rest is most of the 100,000).
+/// let the title go, a quarter of the logical processors' worth
+/// ([`in_play`]), the title keeping the others: a compile takes a processor
+/// for its whole time, and the rest is made only so that a draw in a place
+/// not played before finds its pipeline made. What a draw or dispatch asks
+/// for, and what is wanted, every steady worker takes at any time.
 fn takes_background(i: usize, steady: usize) -> bool {
-    HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed) || !quick_start() || i < steady.div_ceil(2)
+    HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed) || !quick_start() || i < in_play(steady)
+}
+
+/// The workers that make what nothing asked for while the title plays after
+/// a quick start: a quarter of the logical processors, at least one, at
+/// most the steady workers (3 on a 12-thread PC, 8 on a 32-thread one;
+/// half the steady workers before, 5 and 12, now that a quick start is the
+/// usual later start).
+fn in_play(steady: usize) -> usize {
+    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    (logical / 4).clamp(1, steady.max(1))
 }
 
 /// How many workers make pipelines: three quarters of the logical
@@ -1611,5 +1678,42 @@ fn say_drained() {
                 super::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
             "host pipelines: all made"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HISTORY, hold_for_needed, in_play};
+
+    #[test]
+    fn a_first_start_holds_for_every_pipeline() {
+        assert!(!hold_for_needed(None, 0, true));
+        assert!(!hold_for_needed(None, HISTORY - 1, true));
+    }
+
+    #[test]
+    fn a_player_with_runs_of_their_own_is_held_only_for_what_they_need() {
+        assert!(hold_for_needed(None, HISTORY, true));
+        assert!(hold_for_needed(Some("anything else"), HISTORY, true));
+    }
+
+    #[test]
+    fn the_switch_holds_for_all_or_for_the_needed_whatever_the_history() {
+        assert!(!hold_for_needed(Some("all"), 50_000, true));
+        assert!(!hold_for_needed(Some(" ALL "), 50_000, true));
+        assert!(hold_for_needed(Some("needed"), 0, true));
+    }
+
+    #[test]
+    fn without_draws_that_wait_the_title_is_held_for_all() {
+        assert!(!hold_for_needed(Some("needed"), 50_000, false));
+        assert!(!hold_for_needed(None, 50_000, false));
+    }
+
+    #[test]
+    fn some_worker_makes_the_rest_in_play_and_never_more_than_the_steady_ones() {
+        assert!(in_play(1) >= 1);
+        assert!(in_play(1) <= 1);
+        assert!(in_play(24) >= 1 && in_play(24) <= 24);
     }
 }
