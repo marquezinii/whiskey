@@ -1036,8 +1036,42 @@ unsafe impl Sync for Live {}
 /// [`Live`]s made, for the report.
 static TABLES: AtomicU64 = AtomicU64::new(0);
 
-/// The last [`Live`] made and the count of [`BOTTOMS`] it was made at.
+/// The last [`Live`] made and the count of [`BOTTOMS`] it was made at. One of an older count
+/// is let go of when a newer one is made ([`live`]), or by the sweep ([`trim_live_tables`]).
 static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
+
+/// [`Live`]s taken out of [`LIVE`] by [`trim_live_tables`], for the report.
+static TABLES_TRIMMED: AtomicU64 = AtomicU64::new(0);
+
+/// The kept table of `cache`, if it was already out of date at the sweep before this one
+/// (`previous`, which takes `current`, the count of [`BOTTOMS`] now): taken out, for the caller
+/// to let go of with no lock held. A table made since the last change of bottom levels, or one
+/// out of date for less than a sweep, stays: a top-level build soon after uses it. A cache that
+/// is busy (a table being made) is left alone.
+fn take_stale<T>(cache: &Mutex<Option<(u64, Arc<T>)>>, current: u64, previous: &AtomicU64) -> Option<Arc<T>> {
+    let cutoff = previous.swap(current, Ordering::Relaxed).min(current);
+    let mut kept = cache.try_lock().ok()?;
+    if kept.as_ref().is_none_or(|(at, _)| *at >= cutoff) {
+        return None;
+    }
+    kept.take().map(|(_, table)| table)
+}
+
+/// Once a sweep (`crate::host`, once a second): the table of bottom levels a change of bottom
+/// levels left out of date, where no top level has been built since. It holds every bottom
+/// level's buffer, slab range, span and positions' copy that was alive when it was made, and
+/// without a top-level build nothing replaces it: a world left can keep the memory of its
+/// structures for as long as no structure is built. The top levels and lists that use it hold
+/// it themselves; it is let go of once the submissions running now have finished.
+///
+/// Ported from vodka (skuza-oss/vodka, GPL-3.0), pull request 2892.
+pub(crate) fn trim_live_tables() {
+    static PREVIOUS: AtomicU64 = AtomicU64::new(0);
+    if let Some(old) = take_stale(&LIVE, BOTTOMS.load(Ordering::Relaxed), &PREVIOUS) {
+        TABLES_TRIMMED.fetch_add(1, Ordering::Relaxed);
+        crate::host::retire(old);
+    }
+}
 
 /// The bottom levels alive now ([`Live`]): the one made last while no bottom level changed
 /// since, else made here (the map is locked for the reading of its entries only).
@@ -4952,7 +4986,8 @@ pub(crate) fn report(frames: f64) {
     let lp = |k: usize| format!("{:.1} ({})", leaves[k] as f64 / frames, all[k]);
     tracing::debug!(
         "  host ray tracing (tier {}.{}), per frame: builds {:.2}, updates {:.2}, top-level builds \
-         {:.2} (the table of the bottom levels made again {:.2} times), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2}, quantised \
+         {:.2} (the table of the bottom levels made again {:.2} times; {} out of date let go of by the sweep \
+         since the last line), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2}, quantised \
          (format 16) geometries decoded {:.2} with {:.0} vertices; updates without a structure (full builds) {:.2}, \
          copies without a source {:.2}; refused: {}; instances naming no host structure {:.1}; structures alive \
          {alive} ({tops} top levels), {:.1} MB; the layer's scratch (rehydrates) at most {:.1} MB a call; frees {:.2} of a structure, {:.2} \
@@ -4966,6 +5001,7 @@ pub(crate) fn report(frames: f64) {
         per(C_UPDATES),
         per(C_TOPS),
         TABLES.swap(0, Ordering::Relaxed) as f64 / frames,
+        TABLES_TRIMMED.swap(0, Ordering::Relaxed),
         per(C_REHYDRATES),
         per(C_COPIES),
         per(C_IN_PLACE),
@@ -5231,6 +5267,52 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod live_table_tests {
+    use super::take_stale;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_table_goes_only_once_it_was_out_of_date_at_the_sweep_before() {
+        let cache = Mutex::new(None);
+        let previous = AtomicU64::new(0);
+        let table = Arc::new(7u32);
+        let held = Arc::downgrade(&table);
+        *cache.lock().unwrap() = Some((5, table));
+        // Made at the count there is: it stays, however many sweeps pass.
+        assert!(take_stale(&cache, 5, &previous).is_none());
+        assert!(take_stale(&cache, 5, &previous).is_none());
+        // The bottom levels change: at the first sweep after, it stays (a build may follow).
+        assert!(take_stale(&cache, 6, &previous).is_none());
+        // Out of date at the sweep before as well: taken out, and nothing else holds it.
+        let old = take_stale(&cache, 6, &previous).expect("stale");
+        assert!(cache.lock().unwrap().is_none());
+        drop(old);
+        assert!(held.upgrade().is_none());
+        assert!(take_stale(&cache, 7, &previous).is_none(), "nothing left to take");
+    }
+
+    #[test]
+    fn a_table_made_between_sweeps_stays_and_a_busy_cache_is_left_alone() {
+        let cache = Mutex::new(Some((5, Arc::new(50u32))));
+        let previous = AtomicU64::new(0);
+        assert!(take_stale(&cache, 6, &previous).is_none());
+        // A top-level build makes the table again at the new count.
+        *cache.lock().unwrap() = Some((6, Arc::new(60)));
+        assert!(take_stale(&cache, 6, &previous).is_none());
+        assert_eq!(cache.lock().unwrap().as_ref().map(|(at, t)| (*at, **t)), Some((6, 60)));
+        // A list that recorded with the table keeps it after the cache lets go of it.
+        let recording = cache.lock().unwrap().as_ref().map(|(_, t)| t.clone()).unwrap();
+        assert!(take_stale(&cache, 7, &previous).is_none());
+        let busy = cache.lock().unwrap();
+        assert!(take_stale(&cache, 7, &previous).is_none(), "a cache in use is skipped");
+        drop(busy);
+        assert!(take_stale(&cache, 7, &previous).is_some());
+        assert_eq!(*recording, 60);
     }
 }
 
