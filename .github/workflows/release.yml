@@ -42,6 +42,8 @@ jobs:
           "version=$version" >> $env:GITHUB_OUTPUT
           "publish=$($publish.ToString().ToLower())" >> $env:GITHUB_OUTPUT
           Write-Host "version $version, published already: $out, publishing now: $publish"
+          # "No such release" is an answer, not this step's failure.
+          exit 0
 
       - name: Tests that need no graphics card
         run: cargo test --locked --release -p whiskey-launcher -p whiskey-core
