@@ -269,9 +269,12 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS or FSR upscales, each side as a part of the output's: quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Render size while DLSS or FSR upscales, each side as a part of the output's: native 1 (DLAA under DLSS, FSR's native anti-aliasing), quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels. Native costs the card the most, and memory for targets of the output's size.",
         target: Target::UpscalerScale,
+        // Native: `whiskey_gpu::dlss` asks DLSS for DLAA at a ratio of 1. No ultra quality
+        // (0.77): DLSS would be asked for its quality mode at a size past that mode's.
         choices: &[
+            c("native", 1.0),
             c("quality", 2.0 / 3.0),
             c("balanced", 0.58),
             c("performance", 0.5),
@@ -541,7 +544,7 @@ pub const PORTUGUESE: &[Words] = &[
     w("resolution", "Resolução de saída", "Tamanho de saída em que o jogo renderiza: a janela, os back buffers e os alvos medidos pela saída (o tamanho de render é uma parte dele)."),
     w("frame_rate", "Limite de quadros", "Quadros por segundo que o jogo busca: o intervalo de quadro que ele pede e o menor passo do relógio do jogo."),
     w("upscaler", "Upscaler", "O que amplia a imagem: NVIDIA DLSS, ou AMD FSR (FSR 4 nas placas AMD que o têm, senão FSR 3.1), no lugar do upscaler do próprio jogo, que renderiza a dois terços da saída (desligado)."),
-    w("upscaler_mode", "Modo do upscaler", "Tamanho de render com DLSS ou FSR, cada lado como parte da saída: qualidade 0,667, equilibrado 0,58, desempenho 0,5, ultra desempenho 0,333, no múltiplo de 16 pixels mais próximo."),
+    w("upscaler_mode", "Modo do upscaler", "Tamanho de render com DLSS ou FSR, cada lado como parte da saída: nativo 1 (DLAA com DLSS, o anti-aliasing nativo do FSR), qualidade 0,667, equilibrado 0,58, desempenho 0,5, ultra desempenho 0,333, no múltiplo de 16 pixels mais próximo. O nativo é o que mais pesa na placa, e ocupa memória com alvos do tamanho da saída."),
     w("upscaler_sharpening", "Nitidez", "Nitidez da imagem ampliada: a do próprio FSR com FSR, a do NVIDIA Image Scaling com DLSS, nenhuma com o upscaler do jogo. A nitidez do próprio jogo nunca roda com um upscaler."),
     w("frame_generation", "Geração de quadros", "Imagens geradas entre os quadros do jogo: uma, duas ou três para cada (2x a 4x; o FSR gera uma). Precisa de DLSS ou FSR."),
     w("frame_generator", "Gerador de quadros", "O que gera as imagens entre os quadros do jogo: a geração de quadros do NVIDIA DLSS (pelo NVIDIA Streamline, que as mostra e cadencia; placas RTX 40 e 50) ou a do AMD FSR (qualquer placa; mostrada pela camada). Qualquer um funciona com qualquer upscaler."),

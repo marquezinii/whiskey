@@ -86,6 +86,9 @@ publishes that version's section as the release's notes. The format follows
   Portuguese. They are the same settings as the menu's, made from the same list: a change here
   or there, the last one is kept. One that a variable fixes for the game says so and is not
   changed; while the game runs they wait. The menu's untested options stay in the menu.
+- *Upscaler mode* has *Native (DLAA)*, in the launcher and in F10: DLSS or FSR at the output's
+  own size, for the sharpest picture at the highest cost to the card (and memory for targets of
+  the output's size). Off unless chosen; not yet played, and not tried on a Series S at 4K.
 
 ## [0.1.0] - 2026-12-15
 

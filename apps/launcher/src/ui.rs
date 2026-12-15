@@ -244,6 +244,7 @@ fn title_word(value: &str) -> String {
         "on" => tr("On", "Ligado").to_owned(),
         "dlss" => "DLSS".to_owned(),
         "fsr" => "FSR".to_owned(),
+        "native" => tr("Native (DLAA)", "Nativo (DLAA)").to_owned(),
         "quality" => tr("Quality", "Qualidade").to_owned(),
         "balanced" => tr("Balanced", "Equilibrado").to_owned(),
         "performance" => tr("Performance", "Desempenho").to_owned(),
@@ -301,7 +302,7 @@ fn mode_sizes(mode: &str, output: (u32, u32)) -> Option<String> {
 pub fn title_values(id: Id) -> Option<(&'static str, &'static str, &'static [&'static str])> {
     Some(match id {
         Id::Upscaler => ("picture", "upscaler", &["default", "dlss", "fsr", "off"]),
-        Id::UpscalerMode => ("picture", "upscaler_mode", &["default", "quality", "balanced", "performance", "ultra performance"]),
+        Id::UpscalerMode => ("picture", "upscaler_mode", &["default", "native", "quality", "balanced", "performance", "ultra performance"]),
         Id::Sharpening => ("picture", "upscaler_sharpening", &["default", "off", "0.2", "0.4", "0.6", "0.8", "1"]),
         // The layer's default is off. 3x and 4x on an NVIDIA card alone ([`FRAME_GENERATION_ELSEWHERE`]):
         // DLSS's on an RTX 50 makes them; the layer gives any other card the most it makes.
@@ -2280,6 +2281,12 @@ mod tests {
         assert_eq!(render_size((3840, 2160), mode_scale("ultra performance").unwrap()), (1280, 720));
         assert_eq!(render_size((3840, 2160), mode_scale("balanced").unwrap()), (2224, 1248));
         assert_eq!(mode_scale("nonsense"), None);
+        // Native: the output's own size, which DLSS takes as DLAA (a ratio of 1).
+        assert_eq!(render_size((3840, 2160), mode_scale("native").unwrap()), (3840, 2160));
+        assert_eq!(render_size((2560, 1080), mode_scale("native").unwrap()), (2560, 1072), "the grid, never past the output");
+        // Every mode the row goes through is one of the layer's.
+        let (_, _, modes) = title_values(Id::UpscalerMode).unwrap();
+        assert!(modes.iter().all(|m| mode_scale(m).is_some()), "{modes:?}");
         assert_eq!(mode_sizes("quality", (2560, 1440)).as_deref(), Some("1440p \u{2192} 960p"));
     }
 
