@@ -37,6 +37,60 @@ publishes that version's section as the release's notes. The format follows
 > Whiskey, and no frame rate, video memory or audio underrun was measured**. The switches above
 > reach the game from the launcher's own start as well.
 
+### Picture
+
+- Closer to the console, each a fix that ships on with a switch to go back: on a card under
+  10 GiB, the alias pool keeps apart the textures that must not share memory (dots on the
+  waterline, a blue fringe at the shore, bands in the Focus view; `WHISKEY_ALIAS_GUARDS`,
+  `WHISKEY_ALIAS_OWN`, `WHISKEY_ALIAS_OWN_SCREEN`, only within the budget) and starts a pooled
+  texture as D3D12 asks (`WHISKEY_ALIAS_INIT`); textures under an upscaler take the bias the game
+  sets on its own samplers (`WHISKEY_SECONDARY_BIAS`); the sampler heap's spare slots filter
+  again instead of reading as nearest texels; ray tracing waits for the geometry the game is still
+  writing and leaves out instances of no usable transform; a rectangle's fourth vertex is rounded
+  as the console rounds it.
+- In the shader translator, all in the one translation again below: half-precision interpolation
+  takes its upper half, clamp and output modifier; a ray query's negative start is taken as zero
+  and its hit read only after the test; a descriptor joined after a per-lane branch is read per
+  lane (`WHISKEY_DESCRIPTOR_JOINS=0` goes back); a cube map sampled with gradients keeps its
+  lowest level; dual-source blending leaves the other targets' blend off; a branch on a negated
+  condition goes the right way.
+- New and off by default, as each costs memory or speed: `WHISKEY_POOL_ZEROS=1` (coloured blocks
+  over the Focus view and water, about 3% slower under 10 GiB), `WHISKEY_ALIAS_BYTES=1` (coloured
+  outlines at edges, more video memory), `WHISKEY_DLSS_REACTIVE=1` (trails under DLSS on
+  particles) and `WHISKEY_CLAMP_HDR=1` (bright or dark dots).
+- The border colour of a sampler is kept within [0, 1], as D3D12 takes it; where the game asks
+  more of a float texture, that is less than the console.
+- BCPack textures go to fast-bcpack first and to Whiskey's own decoder where it refuses a stream
+  (`WHISKEY_FAST_BCPACK=0` goes back); it reads some streams the old decoder refused, so a texture
+  that was missing may now show.
+
+### Frame times
+
+- The log's line every five seconds gives the slowest 1% and 0.1% of frames, the longest one and
+  how many went past twice the median, with the run's lows so far; the F9 panel's detailed view
+  too. Pauses of two seconds or more are left out.
+- Less waiting on the frame's path: the log's line and the F9 panel read memory as the look on its
+  own thread saw it, a fence already reached answers without its lock, retired objects are dropped
+  by a thread of their own (`WHISKEY_DROP_ASIDE=0` goes back), a DirectStorage submit wakes one
+  worker per command, the title's reservations are found through an index, and the frame's
+  descriptors, picks and ray tracing lists allocate less.
+- New and off by default: `WHISKEY_SWEEP_BEHIND=1` runs the five-second sweep behind the work on
+  the card instead of waiting for all of it, which should take a spike out of the 0.1% low.
+
+### Stability
+
+- A view heap the game lets go is kept until the card is done with it, on every card
+  (`WHISKEY_HEAP_RETIRE=0` goes back); heaps left wholly free are given back when the card is short
+  of room (`WHISKEY_HEAP_RETIRE_IDLE=0`); barriers name only their texture's subresources and keep
+  it until the list is reset; a held fence wait keeps its fence; ray tracing keeps the old bottom
+  levels until a rebuild has run; DLSS resets its history after a missed evaluation; a panic in the
+  translator or in a pipeline's making is caught instead of ending the game; the audio heap stays
+  allocated while the decoder reads it.
+- The decoded-data cache of DirectStorage is marked as Whiskey's and made again once.
+
+> Built and unit-tested; **not yet played in Whiskey, and no frame rate, frame time or video
+> memory was measured**. The switches above reach the game from the launcher's start as well.
+
 ### Output size
 
 - A Series S with a 4K output starts: the block the game carves its back buffers from is sized
@@ -163,8 +217,9 @@ publishes that version's section as the release's notes. The format follows
 
 ### Shaders and loading
 
-- The layer is built with a newer Rust compiler, which is part of what keeps a translation: the
-  first start after this update translates the shaders again, once.
+- The layer is built with a newer Rust compiler, and the shader translator has the fixes under
+  *Picture*: both are part of what keeps a translation, so the first start after this update
+  translates the shaders again, once, and takes long.
 
 ## [0.1.0] - 2026-12-15
 
