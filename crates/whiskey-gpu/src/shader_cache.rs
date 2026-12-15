@@ -49,15 +49,17 @@ pub(crate) fn counts() -> (u64, u64) {
 /// program's key takes its own, [`cached`]), of this file's (the entries'
 /// encoding), of the compiler that built them, and of the translation
 /// settings it runs with (the loop limit, the view heap's null slot and the
-/// end of the title's slots there, the clean-up passes, and every
-/// `WHISKEY_` switch a translation reads, `whiskey_shader::SWITCHES`).
+/// end of the title's slots there, the clean-up passes, every `WHISKEY_`
+/// switch a translation reads, `whiskey_shader::SWITCHES`, and of the
+/// switches that are off unless asked for those that are on,
+/// `whiskey_shader::switch_key`).
 ///
 /// Not the package's version: with it every release translated every shader
 /// again at its first start, the translator changed or not (minutes of the
 /// menu's hold, and the blobs' names of the pipelines worked out anew with
 /// them, `pipeline::blobs`). The translator's sources are all it is made of,
 /// `whiskey_shader`'s tests see that `sources` names every file of the crate
-/// and `SWITCHES` every switch it reads.
+/// and `SWITCHES` with `OPT_IN_SWITCHES` every switch it reads.
 pub(crate) fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -92,14 +94,9 @@ pub(crate) fn build() -> &'static [u8; 32] {
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
-        for name in whiskey_shader::SWITCHES {
-            hash.update(name.as_bytes());
-            hash.update(b"=");
-            if let Some(value) = std::env::var_os(name) {
-                hash.update(value.as_encoded_bytes());
-            }
-            hash.update(&[0]);
-        }
+        // (An opt-in switch that is off adds nothing: a player who leaves it
+        // off keeps the key it would have without it.)
+        hash.update(&whiskey_shader::switch_key(|name| std::env::var_os(name)));
         // And which clean-up passes ran over the translated code.
         hash.update(&whiskey_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()

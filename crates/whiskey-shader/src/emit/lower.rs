@@ -2081,6 +2081,29 @@ fn fast_mul_plain() -> bool {
     *ON.get_or_init(|| std::env::var_os("WHISKEY_FAST_MATH").is_some_and(|v| v == "2"))
 }
 
+/// `WHISKEY_CLAMP_HDR=1`, off unless asked for: a pixel program's colour exports and the float
+/// image stores lose their NaNs (made 0), and the colour exports and the 16-bit float image
+/// stores are clamped to -60000..60000, inside a 16-bit float's range
+/// ([`Lower::sanitize_hdr`]). Not what the console does: it writes the values the program
+/// computed, NaNs and infinities too, and a later pass may count on them; the switch is for a
+/// run that shows specks or blocks that such values spread into. Off, nothing is emitted for
+/// it. Part of a kept translation's key only when on (`crate::OPT_IN_SWITCHES`), so a player
+/// who leaves it off keeps the key it would have without it.
+fn clamp_hdr() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CLAMP_HDR.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::opt_in_on("WHISKEY_CLAMP_HDR", std::env::var_os("WHISKEY_CLAMP_HDR").as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`clamp_hdr`], for its thread only.
+    pub(super) static TEST_CLAMP_HDR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -5067,6 +5090,40 @@ impl<'a> Lower<'a> {
         let abs = self.s.m.bin(c, Bin::And, bits, mask);
         let inf = self.s.m.i32(0x7F80_0000);
         self.s.m.cmp(c, pred::IUGT, abs, inf)
+    }
+
+    /// With [`clamp_hdr`]: `x` without a NaN (made 0) and, with `clamp`, inside
+    /// -60000..60000 (a 16-bit float's range, so a 16-bit or 11/10-bit float target never takes
+    /// an infinity from it); else `x` as it is, with nothing emitted. Without `clamp` only an
+    /// arithmetic NaN is replaced: the bits of `0xFFFFFFFF` and `0x7FFFFFFF`, integer markers a
+    /// program may store through a float view, are kept.
+    fn sanitize_hdr(&mut self, x: V, clamp: bool) -> V {
+        if !clamp_hdr() {
+            return x;
+        }
+        let c = self.cur;
+        let nan = self.is_nan_f32(x);
+        let nan = if clamp {
+            nan
+        } else {
+            let bits = self.as_int(x);
+            let mask = self.s.m.i32(0x7FFF_FFFF);
+            let abs = self.s.m.bin(c, Bin::And, bits, mask);
+            let marker = self.s.m.cmp(c, pred::EQ, abs, mask);
+            let t = self.s.m.bool(true);
+            let not_marker = self.s.m.bin(c, Bin::Xor, marker, t);
+            self.s.m.bin(c, Bin::And, nan, not_marker)
+        };
+        let zero = self.s.m.f32(0);
+        let mut x = self.s.m.select(c, nan, zero, x);
+        if clamp {
+            let (lo, hi) = (self.s.m.f32((-60000.0f32).to_bits()), self.s.m.f32(60000.0f32.to_bits()));
+            let under = self.s.m.cmp(c, pred::OLT, x, lo);
+            x = self.s.m.select(c, under, lo, x);
+            let over = self.s.m.cmp(c, pred::OGT, x, hi);
+            x = self.s.m.select(c, over, hi, x);
+        }
+        x
     }
 
     /// The median of three. With a NaN among them the hardware gives the
@@ -12694,8 +12751,15 @@ impl<'a> Lower<'a> {
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
                     let f32t = self.s.t.f32;
-                    self.s
-                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                    let f = self
+                        .s
+                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    self.sanitize_hdr(f, true)
+                } else if self.floats.contains_key(&v) {
+                    // (a value the program computed as a float; integer data is stored as
+                    // it is)
+                    let f = self.float_of(v)?;
+                    self.sanitize_hdr(f, false)
                 } else {
                     self.float_of(v)?
                 });
@@ -14017,6 +14081,7 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        let color = self.s.pixel && matches!(e.target, Target::Color(_));
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -14035,13 +14100,12 @@ impl<'a> Lower<'a> {
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
             let (suffix, x) = match el.comp {
-                9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
                     let f = match self.floats.get(&value) {
-                        Some(&f) => f,
-                        None => self.as_float(x),
+                        Some(&f) if half.is_none() => f,
+                        _ => self.as_float(x),
                     };
-                    (".f32", f)
+                    (".f32", if color { self.sanitize_hdr(f, true) } else { f })
                 }
                 _ => (".i32", x),
             };
@@ -15559,6 +15623,25 @@ mod translation_tests {
         assert_eq!(shl(&high), shl(&low) + 1, "`shl`s: high {}, low {}", shl(&high), shl(&low));
         validated(&low);
         validated(&high);
+    }
+
+    #[test]
+    fn the_hdr_clamp_changes_a_colour_export_only_when_asked_for() {
+        let has_float = |dxil: &[u8], value: f32| {
+            let mut found = false;
+            dxil_records(dxil, |blk, code, ops| {
+                found |= blk == Some(11) && code == 6 && ops.first() == Some(&u64::from(value.to_bits()));
+            });
+            found
+        };
+        let unset = interp_f16_ps(0, false, 0);
+        let off = crate::with_flag(&super::TEST_CLAMP_HDR, Some(false), || interp_f16_ps(0, false, 0));
+        let on = crate::with_flag(&super::TEST_CLAMP_HDR, Some(true), || interp_f16_ps(0, false, 0));
+        // Off, nothing is emitted for it: the translation is the one without the switch.
+        assert_eq!(off, unset);
+        assert!(!has_float(&off, 60000.0) && !has_float(&off, -60000.0));
+        assert!(has_float(&on, 60000.0) && has_float(&on, -60000.0));
+        validated(&on);
     }
 
     #[test]

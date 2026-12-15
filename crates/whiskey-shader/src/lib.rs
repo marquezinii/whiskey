@@ -127,7 +127,7 @@ pub fn sources() -> &'static [&'static str] {
 }
 
 /// The switches the translation of a shader reads (`WHISKEY_...`): part of
-/// what a kept translation was made with.
+/// what a kept translation was made with, set or not ([`switch_key`]).
 pub const SWITCHES: &[&str] = &[
     "WHISKEY_FAST_MATH",
     "WHISKEY_LIMIT_EXITS",
@@ -137,9 +137,49 @@ pub const SWITCHES: &[&str] = &[
     "WHISKEY_SHADER_OPT",
 ];
 
+/// Switches the translation reads that are off unless set to the value
+/// beside them, with which they are on: part of what a kept translation was
+/// made with only when on ([`switch_key`]), so that off (unset, as nearly
+/// every player leaves them, or set to anything else) they leave the key as
+/// it would be without them.
+pub const OPT_IN_SWITCHES: &[(&str, &str)] = &[("WHISKEY_CLAMP_HDR", "1")];
+
+/// Whether the switch `name` of [`OPT_IN_SWITCHES`] is on with `value`.
+pub(crate) fn opt_in_on(name: &str, value: Option<&std::ffi::OsStr>) -> bool {
+    OPT_IN_SWITCHES.iter().any(|&(n, on)| n == name && value.is_some_and(|v| v == on))
+}
+
+/// The switches' part of a kept translation's key (`whiskey-gpu`
+/// `shader_cache::build`), `value` giving each one's value (`None` unset):
+/// `name=value` and a zero byte for each of [`SWITCHES`], set or not, then
+/// the same for each of [`OPT_IN_SWITCHES`] that is on, and nothing for
+/// one that is off.
+pub fn switch_key(value: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<u8> {
+    let mut key = Vec::new();
+    let mut put = |name: &str, value: Option<std::ffi::OsString>| {
+        key.extend_from_slice(name.as_bytes());
+        key.push(b'=');
+        if let Some(value) = value {
+            key.extend_from_slice(value.as_encoded_bytes());
+        }
+        key.push(0);
+    };
+    for name in SWITCHES {
+        put(name, value(name));
+    }
+    for &(name, _) in OPT_IN_SWITCHES {
+        let v = value(name);
+        if opt_in_on(name, v.as_deref()) {
+            put(name, v);
+        }
+    }
+    key
+}
+
 #[cfg(test)]
 mod tests {
-    //! The kept translations' key is [`sources`] and [`SWITCHES`] and no
+    //! The kept translations' key is [`sources`], [`SWITCHES`] and the
+    //! [`OPT_IN_SWITCHES`] that are on ([`switch_key`]) and no
     //! version of the package (`whiskey-gpu` `shader_cache::build`): a file
     //! or a switch left out of them would let a changed translator serve
     //! what the old one made.
@@ -202,8 +242,43 @@ mod tests {
             }
         }
         assert!(!read.is_empty());
-        let unkeyed: Vec<&&str> =
-            read.iter().filter(|n| !super::SWITCHES.contains(n) && !NOT_TRANSLATION.contains(n)).collect();
-        assert!(unkeyed.is_empty(), "switches read and not in `SWITCHES`: {unkeyed:?}");
+        let unkeyed: Vec<&&str> = read
+            .iter()
+            .filter(|n| {
+                !super::SWITCHES.contains(n)
+                    && !super::OPT_IN_SWITCHES.iter().any(|o| o.0 == **n)
+                    && !NOT_TRANSLATION.contains(n)
+            })
+            .collect();
+        assert!(unkeyed.is_empty(), "switches read and not in `SWITCHES` or `OPT_IN_SWITCHES`: {unkeyed:?}");
+        assert!(super::OPT_IN_SWITCHES.iter().all(|o| !super::SWITCHES.contains(&o.0)), "a switch in both lists");
+    }
+
+    #[test]
+    fn an_opt_in_switch_that_is_off_adds_nothing_to_the_key() {
+        // Every switch unset: the key of `SWITCHES` alone, byte for byte as it was before the
+        // opt-in switches had a list of their own.
+        let unset = super::switch_key(|_| None);
+        let mut alone = Vec::new();
+        for name in super::SWITCHES {
+            alone.extend_from_slice(name.as_bytes());
+            alone.extend_from_slice(b"=\0");
+        }
+        assert_eq!(unset, alone);
+        for &(name, value) in super::OPT_IN_SWITCHES {
+            // Off, unset or set to another value: nothing.
+            for off in ["0", "", "2", "on"] {
+                assert_eq!(super::switch_key(|n| (n == name).then(|| off.into())), unset, "{name}={off}");
+            }
+            // On, it is keyed (after the others).
+            let on = super::switch_key(|n| (n == name).then(|| value.into()));
+            assert_ne!(on, unset, "{name}");
+            assert!(on.starts_with(&unset), "{name}");
+            assert!(super::opt_in_on(name, Some(std::ffi::OsStr::new(value))));
+            assert!(!super::opt_in_on(name, None));
+        }
+        // A switch of `SWITCHES` is keyed set or not.
+        let fast = super::switch_key(|n| (n == "WHISKEY_FAST_MATH").then(|| "1".into()));
+        assert_ne!(fast, unset);
     }
 }
