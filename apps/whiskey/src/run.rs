@@ -482,13 +482,57 @@ impl LoaderLock {
             }
             *owner = (Some(me), owner.1 + 1);
         }
-        let result = f();
-        let mut owner = lock();
-        owner.1 -= 1;
-        if owner.1 == 0 {
-            owner.0 = None;
-            self.free.notify_one();
+        // Let go on every way out of `f`, a panic's unwind too: else a
+        // panic inside a load left the count at 1 and the owner a thread
+        // that holds it no more, and every later load waited for good. (A
+        // panic inside a nested hold leaves it to the outer one's.)
+        struct Release<'a>(&'a LoaderLock);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                let mut owner = self.0.owner.lock().unwrap_or_else(|e| e.into_inner());
+                owner.1 -= 1;
+                if owner.1 == 0 {
+                    owner.0 = None;
+                    self.0.free.notify_one();
+                }
+            }
         }
-        result
+        let _release = Release(self);
+        f()
+    }
+}
+
+#[cfg(test)]
+mod loader_lock_tests {
+    use super::LoaderLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    #[test]
+    fn a_load_that_panics_lets_the_loader_lock_go() {
+        let lock = Arc::new(LoaderLock::default());
+        let panicked = {
+            let lock = lock.clone();
+            std::thread::spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lock.hold(|| panic!("a load that panics"))))
+            })
+            .join()
+            .expect("the thread catches its own panic")
+        };
+        assert!(panicked.is_err(), "the panic goes on out of hold");
+        let counter = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        let other = {
+            let (lock, counter) = (lock.clone(), counter.clone());
+            std::thread::spawn(move || {
+                lock.hold(|| counter.fetch_add(1, Ordering::SeqCst));
+                let _ = tx.send(());
+            })
+        };
+        // Fails rather than hangs if the lock was kept.
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok(), "the next hold waited for good");
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        let _ = other.join();
     }
 }
