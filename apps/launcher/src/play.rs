@@ -5,7 +5,7 @@
 
 use crate::find::GAME_EXE;
 use crate::libraries::{SETS, missing};
-use crate::options::{MipBias, Options, Priority, ShaderWait, game_frame_rate};
+use crate::options::{MipBias, Options, Priority, RayTracing, ShaderWait, game_frame_rate};
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::windows::process::CommandExt;
@@ -159,7 +159,9 @@ pub fn env(l: &Layout, o: &Options, amd: bool) -> Vec<(&'static str, OsString)> 
     if o.fullscreen {
         env.push(("WHISKEY_FULLSCREEN", "1".into()));
     }
-    if !o.ray_tracing {
+    // The game's minimum is the game's own settings (`settings.ini`): the card still traces, and
+    // nothing is passed for it.
+    if o.ray_tracing == RayTracing::Off {
         env.push(("WHISKEY_RAY_TRACING", "0".into()));
     }
     if amd && o.amd_compatibility {
@@ -352,6 +354,19 @@ pub fn start(l: &Layout, o: &Options, vram_mb: Option<u64>, amd: bool) -> Result
     if amd {
         let made = if o.amd_compatibility { "as for NVIDIA's, in waves of 32 lanes" } else { "in AMD's waves of 64 lanes" };
         let _ = writeln!(log, "launcher       an AMD card: shaders made {made} (amd_compatibility)");
+    }
+    // Who reads a player's log knows from this which of the two lesser pictures it was.
+    match o.ray_tracing {
+        RayTracing::On => {}
+        RayTracing::GameMinimum => {
+            let _ = writeln!(
+                log,
+                "launcher       ray tracing: the game's minimum, its ray-tracing settings at their least in settings.ini; the card traces"
+            );
+        }
+        RayTracing::Off => {
+            let _ = writeln!(log, "launcher       ray tracing: off, nothing traced (WHISKEY_RAY_TRACING=0)");
+        }
     }
     let err = log.try_clone().map_err(|e| format!("{} could not be opened: {e}", l.log().display()))?;
     let mut env = env(l, o, amd);
@@ -546,6 +561,20 @@ mod tests {
         };
         assert_eq!(async_audio(&Options::default()), None, "experimental: off unless asked for");
         assert_eq!(async_audio(&Options { audio_threads: true, ..Options::default() }).as_deref(), Some("1"));
+    }
+
+    /// Only off turns the card's ray tracing off; the game's minimum is the game's own settings,
+    /// with the card still tracing.
+    #[test]
+    fn only_off_turns_the_cards_ray_tracing_off() {
+        let l = layout();
+        let off = |ray_tracing: RayTracing| {
+            let o = Options { ray_tracing, ..Options::default() };
+            env(&l, &o, true).into_iter().find(|(k, _)| *k == "WHISKEY_RAY_TRACING").map(|(_, v)| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(off(RayTracing::On), None);
+        assert_eq!(off(RayTracing::GameMinimum), None, "the card still traces");
+        assert_eq!(off(RayTracing::Off).as_deref(), Some("0"));
     }
 
     #[test]

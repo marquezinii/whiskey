@@ -182,6 +182,33 @@ const QUALITY_KEYS: [(&str, &str, &str); 5] = [
     ("picture", "upscaler_mode", "quality"),
 ];
 
+/// The game's ray-tracing settings, keys of the layer's table (`crate::game_settings`), which the
+/// Graphics page's "Game's minimum" sets at their least (`crate::options::RayTracing`). The idea,
+/// and these five fields, are victory-bogdy's (V2.3: `scripts/ENV_AMD.ps1`, `RT_PRESET_FIELDS` in
+/// `crates/bogdy-hle/src/settings.rs`, tag v2.4.0, d38b4ba; GPL-3.0-or-later), where ray tracing
+/// "off" became the title's lowest ray-tracing settings with the card still tracing; no code of
+/// theirs is here.
+pub const RAY_TRACING_FIELDS: [&str; 5] =
+    ["bvh_quality", "rt_directional_shadows", "rt_local_shadows", "rt_lod_light_shadows", "rt_dynamic_shadows"];
+
+/// The value of the game's setting `key` that the settings file's `value` gives, as the layer
+/// reads it there (a choice's text in any case, or its number), written as the file writes it:
+/// `default`, or the choice's text. `None` for a value the layer does not take.
+pub fn title_choice(key: &str, value: &str) -> Option<&'static str> {
+    let s = crate::game_settings::SETTINGS.iter().find(|s| s.key == key)?;
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("default") {
+        return Some("default");
+    }
+    let by_text = s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(value));
+    by_text
+        .or_else(|| {
+            let n = value.parse::<f64>().ok()?;
+            s.choices.iter().find(|c| (c.value - n).abs() < 1e-4)
+        })
+        .map(|c| c.text)
+}
+
 impl Preset {
     /// QUALITY with more than 8 GB of video memory and more than 16 GB of RAM: a card sold as 8 GB
     /// shows about 8,000 MB of its own, a PC sold with 16 GB about 15,500 MB. LIGHT under either.

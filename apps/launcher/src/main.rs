@@ -52,7 +52,10 @@ mod update;
 use canvas::{Canvas, Surface};
 use github::Release;
 use lang::tr;
-use options::{ADDONS, ANISOTROPY, AfterLaunch, DLSS_PRESETS, FRAME_RATES, Language, MipBias, Options, PadSymbols, Priority, RESOLUTIONS, STREAM_BUDGETS, ShaderWait, StickCurve, Touchpad};
+use options::{
+    ADDONS, ANISOTROPY, AfterLaunch, DLSS_PRESETS, FRAME_RATES, Language, MipBias, Options, PadSymbols, Priority, RESOLUTIONS, RayTracing,
+    STREAM_BUDGETS, ShaderWait, StickCurve, Touchpad,
+};
 use play::Layout;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -1102,7 +1105,7 @@ fn step(o: &mut Options, id: Id, back: bool) -> bool {
         Id::Vrr => o.vrr = !o.vrr,
         Id::TriggerStrength => o.trigger_strength = around(&[0, 1, 2], &o.trigger_strength.min(2), back),
         Id::DlssPreset => o.dlss_preset = around(&DLSS_PRESETS, &o.dlss_preset, back),
-        Id::RayTracing => o.ray_tracing = !o.ray_tracing,
+        Id::RayTracing => o.ray_tracing = if o.ray_tracing == RayTracing::Off { RayTracing::On } else { RayTracing::Off },
         Id::TextureBudget => {
             let mut budgets: Vec<Option<u64>> = vec![None];
             budgets.extend(STREAM_BUDGETS.iter().map(|&mb| Some(mb)));

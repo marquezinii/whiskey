@@ -513,7 +513,7 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
                 Id::RayTracing,
                 tr("Ray tracing", "Ray tracing"),
                 tr("Off where the card stops answering in the game", "Desligue se a placa parar de responder no jogo"),
-                o.ray_tracing,
+                o.ray_tracing != crate::options::RayTracing::Off,
             ));
             all.push(cycle(
                 Id::TextureBudget,

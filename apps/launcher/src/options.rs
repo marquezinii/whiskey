@@ -69,9 +69,12 @@ pub struct Options {
     /// Whether the game's window covers the screen from the start, borderless (`WHISKEY_FULLSCREEN`);
     /// Alt+Enter switches in the game either way.
     pub fullscreen: bool,
-    /// Whether the graphics card traces the game's rays (`WHISKEY_RAY_TRACING=0` when off): off, the
-    /// game's ray-traced effects are not drawn, for a card whose ray tracing stops answering.
-    pub ray_tracing: bool,
+    /// The game's ray tracing: as the game has it, at the game's own least, or not traced.
+    pub ray_tracing: RayTracing,
+    /// The game's five ray-tracing settings (`crate::system::RAY_TRACING_FIELDS`) as its settings
+    /// file held them when the game's minimum was chosen, each as that file writes it: what
+    /// leaving the minimum puts back. Empty while there is nothing to put back.
+    pub ray_tracing_kept: Vec<(&'static str, &'static str)>,
     /// Whether an AMD card's shaders are made as for NVIDIA's, in waves of 32 lanes
     /// (`WHISKEY_HOST_MAX_WAVE`), not in AMD's waves of 64, under which AMD's compiler crashed.
     pub amd_compatibility: bool,
@@ -148,6 +151,23 @@ pub enum MipBias {
     /// Half of what the render size asks for: less shimmer on fine patterns.
     Soft,
     Auto,
+}
+
+/// The game's ray tracing. The file says it in two keys, `ray_tracing` (on or off, as every
+/// version has written it) and `ray_tracing_detail` (full or minimum), so that a launcher of an
+/// earlier version, which refuses any other value of `ray_tracing`, still opens a file this one
+/// wrote, and reads the minimum as what it is to the card: on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RayTracing {
+    /// The card traces, with the game's ray-tracing settings as they are: the console's picture.
+    On,
+    /// The card traces, with the game's five ray-tracing settings at their least in its settings
+    /// file: less detail than the console's, which the game draws knowing it, to be lighter.
+    GameMinimum,
+    /// Nothing traced (`WHISKEY_RAY_TRACING=0`): the layer makes no structures and drops the passes
+    /// that would trace them, without the game knowing; for a card whose ray tracing stops
+    /// answering.
+    Off,
 }
 
 /// What the game waits for at its start while its shader pipelines are made
@@ -238,7 +258,8 @@ impl Default for Options {
             frame_generation: false,
             fast_math: 0,
             fullscreen: true,
-            ray_tracing: true,
+            ray_tracing: RayTracing::On,
+            ray_tracing_kept: Vec::new(),
             amd_compatibility: true,
             shader_wait: ShaderWait::Auto,
             record_priority: false,
@@ -338,6 +359,18 @@ fullscreen = on
 ; picture freezes, then the game ends: device removed). Off, the game's ray-traced effects are
 ; not drawn.
 ray_tracing = on
+
+; With ray_tracing on, the game's own ray-tracing settings: full (as they are: the console's,
+; unless the menu in the game, F10, changed them) or minimum. The Graphics page's \"Game's minimum\"
+; writes minimum here and the game's five ray-tracing settings at their least in the game's
+; settings (in data\\), and puts back what they were when it is left. Less detail than the
+; console's, to be lighter, while the card still traces; not checked in the game yet. Where the
+; menu in the game has changed one of the five since, this reads as full.
+ray_tracing_detail = full
+
+; What the five were before minimum, which the launcher keeps to put back: none, or key:value
+; separated by commas. The launcher writes it.
+ray_tracing_kept = none
 
 ; On an AMD graphics card: on makes the game's shaders as for an NVIDIA card (in waves of 32
 ; lanes, which AMD's cards run too), the form every NVIDIA card plays with; off makes them in
@@ -457,6 +490,8 @@ impl Options {
     /// The options of `text`, each value checked but the game's folder, which may not be set yet.
     pub fn parse(text: &str) -> Result<Options, String> {
         let mut o = Options::default();
+        // Ray tracing's two keys, in either order.
+        let (mut traced, mut minimum) = (true, false);
         for line in text.trim_start_matches('\u{feff}').lines() {
             let t = line.trim();
             if t.is_empty() || t.starts_with([';', '#']) {
@@ -548,13 +583,15 @@ impl Options {
                         _ => return Err(format!("fullscreen is on or off, not {value}")),
                     }
                 }
-                "ray_tracing" => {
-                    o.ray_tracing = match value.as_str() {
-                        "on" => true,
-                        "off" => false,
-                        _ => return Err(format!("ray_tracing is on or off, not {value}")),
+                "ray_tracing" => traced = on_off("ray_tracing", &value)?,
+                "ray_tracing_detail" => {
+                    minimum = match value.as_str() {
+                        "full" => false,
+                        "minimum" => true,
+                        _ => return Err(format!("ray_tracing_detail is full or minimum, not {value}")),
                     }
                 }
+                "ray_tracing_kept" => o.ray_tracing_kept = ray_tracing_kept(&value)?,
                 "amd_compatibility" => {
                     o.amd_compatibility = match value.as_str() {
                         "on" => true,
@@ -676,6 +713,12 @@ impl Options {
                 _ => {}
             }
         }
+        // Off wins: an earlier launcher turned off over a file that said minimum keeps that line.
+        o.ray_tracing = match (traced, minimum) {
+            (false, _) => RayTracing::Off,
+            (true, true) => RayTracing::GameMinimum,
+            (true, false) => RayTracing::On,
+        };
         Ok(o)
     }
 
@@ -693,7 +736,10 @@ impl Options {
             ("frame_generation", if self.frame_generation { "on" } else { "off" }.to_owned()),
             ("fast_math", ["off", "on", "max"][usize::from(self.fast_math.min(2))].to_owned()),
             ("fullscreen", if self.fullscreen { "on" } else { "off" }.to_owned()),
-            ("ray_tracing", if self.ray_tracing { "on" } else { "off" }.to_owned()),
+            // On for the minimum too, which the card traces: what an earlier launcher reads.
+            ("ray_tracing", on(self.ray_tracing != RayTracing::Off)),
+            ("ray_tracing_detail", if self.ray_tracing == RayTracing::GameMinimum { "minimum" } else { "full" }.to_owned()),
+            ("ray_tracing_kept", ray_tracing_kept_value(&self.ray_tracing_kept)),
             ("amd_compatibility", if self.amd_compatibility { "on" } else { "off" }.to_owned()),
             (
                 "shader_wait",
@@ -838,6 +884,35 @@ fn licenses(value: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// The game's ray-tracing settings a `ray_tracing_kept` value holds: none, or `key:value`
+/// separated by commas, each key one of the five and each value one the game's settings file takes
+/// for it, as that file writes it.
+fn ray_tracing_kept(value: &str) -> Result<Vec<(&'static str, &'static str)>, String> {
+    let wrong = || {
+        format!(
+            "ray_tracing_kept is none, or key:value of {} separated by commas, not {value}",
+            crate::system::RAY_TRACING_FIELDS.join(", ")
+        )
+    };
+    if matches!(value, "none" | "") {
+        return Ok(Vec::new());
+    }
+    let mut out: Vec<(&'static str, &'static str)> = Vec::new();
+    for pair in value.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (key, v) = pair.split_once(':').ok_or_else(wrong)?;
+        let key = crate::system::RAY_TRACING_FIELDS.into_iter().find(|k| *k == key.trim()).ok_or_else(wrong)?;
+        let v = crate::system::title_choice(key, v.trim()).ok_or_else(wrong)?;
+        // The last of a key twice, as the reader of a settings file takes it.
+        out.retain(|(k, _)| *k != key);
+        out.push((key, v));
+    }
+    Ok(out)
+}
+
+fn ray_tracing_kept_value(kept: &[(&str, &str)]) -> String {
+    if kept.is_empty() { "none".to_owned() } else { kept.iter().map(|(k, v)| format!("{k}:{v}")).collect::<Vec<_>>().join(", ") }
+}
+
 fn licenses_value(names: &[String]) -> String {
     if names.is_empty() {
         "none".to_owned()
@@ -913,6 +988,11 @@ mod tests {
             "shader_wait = some",
             "audio_threads = 1",
             "language = klingon",
+            "ray_tracing = minimum",
+            "ray_tracing_detail = low",
+            "ray_tracing_kept = bvh_quality:extreme",
+            "ray_tracing_kept = gamma:15",
+            "ray_tracing_kept = bvh_quality",
             "frame_rate",
         ] {
             assert!(Options::parse(bad).is_err(), "{bad}");
@@ -932,6 +1012,46 @@ mod tests {
             assert_eq!(Options::parse(&format!("shader_wait = {every}")).unwrap().shader_wait, ShaderWait::Every, "{every}");
         }
         assert_eq!(Options::parse("shader_wait = needed").unwrap().shader_wait, ShaderWait::Needed);
+    }
+
+    /// An earlier version's file reads as it always did, and one written with the game's minimum
+    /// still says `ray_tracing = on`, the only values an earlier launcher takes there (its parser
+    /// refuses others, and keeps the new keys' lines as another version's).
+    #[test]
+    fn ray_tracing_reads_as_before_and_the_minimum_opens_in_an_earlier_launcher() {
+        assert_eq!(Options::parse("ray_tracing = on\n").unwrap().ray_tracing, RayTracing::On);
+        assert_eq!(Options::parse("ray_tracing = off\n").unwrap().ray_tracing, RayTracing::Off);
+        assert_eq!(Options::parse("").unwrap().ray_tracing, RayTracing::On);
+        let minimum = Options::parse("ray_tracing_detail = minimum\nray_tracing = on\n").unwrap();
+        assert_eq!(minimum.ray_tracing, RayTracing::GameMinimum, "either order");
+        assert_eq!(
+            Options::parse("ray_tracing = off\nray_tracing_detail = minimum\n").unwrap().ray_tracing,
+            RayTracing::Off,
+            "an earlier launcher turned it off over a minimum: off"
+        );
+        for (rt, host, detail) in
+            [(RayTracing::On, "on", "full"), (RayTracing::GameMinimum, "on", "minimum"), (RayTracing::Off, "off", "full")]
+        {
+            let o = Options { ray_tracing: rt, ..Options::default() };
+            let text = o.write_into("");
+            assert!(text.contains(&format!("\nray_tracing = {host}\n")), "{rt:?}");
+            assert!(text.contains(&format!("\nray_tracing_detail = {detail}\n")), "{rt:?}");
+            assert_eq!(Options::parse(&text).unwrap().ray_tracing, rt);
+        }
+        // An earlier version's file gains the new keys at its end when written, its lines kept.
+        let old = "; mine\nray_tracing = off\n";
+        let written = Options::parse(old).unwrap().write_into(old);
+        assert!(written.starts_with("; mine\nray_tracing = off\n") && written.contains("\nray_tracing_detail = full\n"));
+    }
+
+    /// What the launcher keeps of the game's five ray-tracing settings is read as the game's
+    /// settings file takes it, each value written as that file writes it.
+    #[test]
+    fn the_kept_ray_tracing_settings_are_read_as_the_games_file_takes_them() {
+        let o = Options::parse("ray_tracing_kept = bvh_quality:HIGH, rt_lod_light_shadows:1, rt_local_shadows:default, bvh_quality:ultra\n").unwrap();
+        assert_eq!(o.ray_tracing_kept, [("rt_lod_light_shadows", "on"), ("rt_local_shadows", "default"), ("bvh_quality", "ultra")]);
+        assert_eq!(Options::parse("ray_tracing_kept = none").unwrap().ray_tracing_kept, []);
+        assert!(o.write_into("").contains("\nray_tracing_kept = rt_lod_light_shadows:on, rt_local_shadows:default, bvh_quality:ultra\n"));
     }
 
     /// A key this version does not know (another version's) is left alone, its line kept.
@@ -964,7 +1084,8 @@ mod tests {
             frame_generation: true,
             fast_math: 2,
             fullscreen: false,
-            ray_tracing: false,
+            ray_tracing: RayTracing::GameMinimum,
+            ray_tracing_kept: vec![("bvh_quality", "high"), ("rt_dynamic_shadows", "default")],
             amd_compatibility: false,
             shader_wait: ShaderWait::Every,
             record_priority: true,
