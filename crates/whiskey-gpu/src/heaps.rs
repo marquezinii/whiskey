@@ -51,6 +51,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -112,21 +113,72 @@ impl Heap {
     }
 }
 
-#[derive(Default)]
+/// Whether a kind of heap may be made. A growth that fails for want of memory only pauses new
+/// heaps of the kind for a second (the ranges already made stay in use): in a large place under
+/// pressure the room comes back as textures are let go, and one failure that left every later
+/// buffer committed for the rest of the run took that room's worth of placement with it. Any
+/// other failure stops it for good, as it always did. Epochs tell an attempt begun before a
+/// failure, still in the driver, from the ones after.
+///
+/// From DarlingLucia (Praisser/DarlingLucia) commit ffa230a, GPL-3.0.
+enum Growth {
+    Ready(u64),
+    Cooling(u64, Instant),
+    Retrying(u64),
+    Refused,
+}
+
+impl Growth {
+    /// The attempt's number, if a heap may be made now.
+    fn begin(&mut self, now: impl FnOnce() -> Instant) -> Option<u64> {
+        match *self {
+            Self::Ready(epoch) => Some(epoch),
+            Self::Cooling(epoch, due) if now() >= due => {
+                *self = Self::Retrying(epoch);
+                Some(epoch)
+            }
+            _ => None,
+        }
+    }
+
+    fn success(&mut self, attempt: u64) {
+        if matches!(*self, Self::Retrying(epoch) if epoch == attempt) {
+            *self = Self::Ready(attempt);
+        }
+    }
+
+    /// What to say about a failed attempt, if anything.
+    fn failure(&mut self, attempt: u64, error: Option<HRESULT>, now: Instant) -> Option<&'static str> {
+        if matches!(self, Self::Refused) {
+            return None;
+        }
+        if error != Some(HRESULT(crate::object::E_OUTOFMEMORY)) {
+            *self = Self::Refused;
+            return Some("no heap for placed buffers: buffers of this kind are committed from now on");
+        }
+        let first = match *self {
+            Self::Ready(epoch) if epoch == attempt => true,
+            Self::Retrying(epoch) if epoch == attempt => false,
+            _ => return None,
+        };
+        *self = Self::Cooling(attempt.wrapping_add(1), now + Duration::from_secs(1));
+        first.then_some("placed buffer heap out of memory, retrying growth after one second")
+    }
+}
+
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
-    /// Said once: no more heaps of this kind can be made.
-    refused: bool,
+    growth: Growth,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
 static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
+    Pool { heaps: Vec::new(), growth: Growth::Ready(0) },
+    Pool { heaps: Vec::new(), growth: Growth::Ready(0) },
+    Pool { heaps: Vec::new(), growth: Growth::Ready(0) },
+    Pool { heaps: Vec::new(), growth: Growth::Ready(0) },
 ]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
@@ -152,7 +204,7 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// that empties goes by the rule for empty heaps, as any other.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    {
+    let attempt = {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         let fullest = pool
@@ -175,10 +227,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             h.free_bytes -= len;
             return Some((h.heap.clone(), i, at));
         }
-        if pool.refused {
-            return None;
-        }
-    }
+        pool.growth.begin(Instant::now)?
+    };
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: heap_size(kind),
         Properties: match kind {
@@ -198,12 +248,11 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let error = made.as_ref().err().map(|e| e.code());
     let Some(heap) = made.ok().and(heap) else {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+        let notice = pools()[kind as usize].growth.failure(attempt, error, Instant::now());
+        if let Some(message) = notice {
+            tracing::warn!(kind = kind as usize, ?error, "{message}");
         }
         return None;
     };
@@ -218,6 +267,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let made = Heap { heap: heap.clone(), size, free, free_bytes: size - len };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
+    pool.growth.success(attempt);
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
@@ -472,4 +522,62 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod growth_tests {
+    use super::*;
+
+    const OOM: Option<HRESULT> = Some(HRESULT(crate::object::E_OUTOFMEMORY));
+
+    #[test]
+    fn a_growth_that_ran_out_of_memory_is_tried_again_after_a_second() {
+        let now = Instant::now();
+        let due = now + Duration::from_secs(1);
+        let mut growth = Growth::Ready(0);
+        let first = growth.begin(|| now).unwrap();
+        assert!(growth.failure(first, OOM, now).is_some(), "said once");
+        assert_eq!(growth.begin(|| now), None, "paused");
+        let retry = growth.begin(|| due).unwrap();
+        growth.success(retry);
+        assert!(matches!(growth, Growth::Ready(_)));
+        assert!(growth.begin(|| now).is_some());
+    }
+
+    #[test]
+    fn a_retry_that_fails_again_pauses_again_without_saying_it_twice() {
+        let now = Instant::now();
+        let mut growth = Growth::Ready(0);
+        let first = growth.begin(|| now).unwrap();
+        assert!(growth.failure(first, OOM, now).is_some());
+        let later = now + Duration::from_secs(1);
+        let retry = growth.begin(|| later).unwrap();
+        assert!(growth.failure(retry, OOM, later).is_none());
+        assert_eq!(growth.begin(|| later), None);
+        assert!(growth.begin(|| later + Duration::from_secs(1)).is_some());
+    }
+
+    #[test]
+    fn an_attempt_begun_before_a_failure_cannot_undo_or_repeat_it() {
+        let now = Instant::now();
+        let mut growth = Growth::Ready(0);
+        let a = growth.begin(|| now).unwrap();
+        let b = growth.begin(|| now).unwrap();
+        assert!(growth.failure(a, OOM, now).is_some());
+        // The second attempt, from before the failure, fails or succeeds with nothing changed.
+        assert!(growth.failure(b, OOM, now).is_none());
+        growth.success(b);
+        assert!(matches!(growth, Growth::Cooling(..)));
+    }
+
+    #[test]
+    fn any_other_failure_stops_the_kind_for_good() {
+        let now = Instant::now();
+        let mut growth = Growth::Ready(0);
+        let a = growth.begin(|| now).unwrap();
+        let other = Some(HRESULT(crate::object::E_INVALIDARG));
+        assert!(growth.failure(a, other, now).is_some());
+        assert_eq!(growth.begin(|| now + Duration::from_secs(60)), None);
+        assert!(growth.failure(a, other, now).is_none(), "said once");
+    }
 }
