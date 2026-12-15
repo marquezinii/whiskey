@@ -1908,6 +1908,9 @@ pub(crate) fn counters() -> Option<u64> {
 /// A listed program bound with its walks (its translation without queries).
 pub(crate) fn walks_bound(hash: &str) {
     count(hash, P_WALKS_BOUND);
+    if said_here(&WALKS_BOUND_SAID, hash) {
+        return;
+    }
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.iter().any(|h| h == hash) {
@@ -1922,7 +1925,7 @@ pub(crate) fn walks_bound(hash: &str) {
 /// builds a structure. The first of each program is said once; diagnostics builds count the
 /// dispatches by program for the report.
 pub(crate) fn walks_unbuilt(hash: &str) {
-    {
+    if !said_here(&WALKS_UNBUILT_SAID, hash) {
         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if !said.iter().any(|h| h == hash) {
@@ -1941,6 +1944,27 @@ pub(crate) fn walks_unbuilt(hash: &str) {
             None => u.push((hash.to_owned(), 1)),
         }
     }
+}
+
+thread_local! {
+    /// The programs [`walks_bound`] has seen on this thread.
+    static WALKS_BOUND_SAID: std::cell::RefCell<crate::host::FastSet<String>> = Default::default();
+    /// The programs [`walks_unbuilt`] has seen on this thread.
+    static WALKS_UNBUILT_SAID: std::cell::RefCell<crate::host::FastSet<String>> = Default::default();
+}
+
+/// Whether this thread has seen `hash` in `seen` already, which it is from now on. The log
+/// line of a program is said once a run under a lock every recording thread would take at
+/// each bind of the program; a thread that has seen it skips that lock (the line was said
+/// at its first time, on this thread or another).
+fn said_here(seen: &'static std::thread::LocalKey<std::cell::RefCell<crate::host::FastSet<String>>>, hash: &str) -> bool {
+    seen.with_borrow_mut(|s| {
+        if s.contains(hash) {
+            return true;
+        }
+        s.insert(hash.to_owned());
+        false
+    })
 }
 
 /// [`walks_unbuilt`]'s dispatches since the last report: program, count.
