@@ -155,6 +155,17 @@ publishes that version's section as the release's notes. The format follows
   status lines of DLSS, frame generation, Reflex, sharpening and texture detail are still in
   English. Not yet seen in the game.
 
+### Pads
+
+- SDL 3.4.22 in the package (was 3.4.20), a bug-fix release that also knows the 8BitDo Ultimate
+  2C Wired, and the 8BitDo 2.4G Wireless and the Flydigi Vader 5S Pro over Bluetooth. Not yet
+  tried with those pads.
+
+### Shaders and loading
+
+- The layer is built with a newer Rust compiler, which is part of what keeps a translation: the
+  first start after this update translates the shaders again, once.
+
 ## [0.1.0] - 2026-12-15
 
 The first public version of Whiskey: a compatibility layer that runs an Xbox Series title on a

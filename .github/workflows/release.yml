@@ -22,7 +22,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 240
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Rust toolchain (the version rust-toolchain.toml pins)
         run: rustup show
@@ -60,7 +60,7 @@ jobs:
         run: scripts\release.ps1
 
       - name: Keep the files with the run
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: whiskey-v${{ steps.version.outputs.version }}
           path: dist/*
