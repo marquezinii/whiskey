@@ -510,7 +510,8 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
             ));
             all.push(Item::Heading(tr("Quality", "Qualidade")));
             // The value short enough for its control; what it trades in the hint. The minimum is
-            // less than the console's, and says so where the player chooses it.
+            // less than the console's, and says so where the player chooses it, untested first:
+            // at the least width a hint's end is cut.
             let (traced, what) = match o.ray_tracing {
                 RayTracing::On => (
                     tr("On", "Ligado"),
@@ -519,8 +520,8 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
                 RayTracing::GameMinimum => (
                     tr("Game's minimum", "O mínimo do jogo"),
                     tr(
-                        "Less detail than the console, to be lighter; the card still traces the rays",
-                        "Menos detalhe que o console, para pesar menos; o ray tracing da placa segue ligado",
+                        "Untested: less detail than the console, lighter; the card still traces",
+                        "Não testado: menos detalhe que o console, mais leve; o RT da placa segue ligado",
                     ),
                 ),
                 RayTracing::Off => (

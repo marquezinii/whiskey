@@ -373,7 +373,7 @@ ray_tracing = on
 ray_tracing_detail = full
 
 ; What the five were before minimum, which the launcher keeps to put back: none, or key:value
-; separated by commas. The launcher writes it.
+; separated by commas. The launcher writes it, and leaves out a pair it does not know.
 ray_tracing_kept = none
 
 ; On an AMD graphics card: on makes the game's shaders as for an NVIDIA card (in waves of 32
@@ -595,7 +595,7 @@ impl Options {
                         _ => return Err(format!("ray_tracing_detail is full or minimum, not {value}")),
                     }
                 }
-                "ray_tracing_kept" => o.ray_tracing_kept = ray_tracing_kept(&value)?,
+                "ray_tracing_kept" => o.ray_tracing_kept = ray_tracing_kept(&value),
                 "amd_compatibility" => {
                     o.amd_compatibility = match value.as_str() {
                         "on" => true,
@@ -889,28 +889,24 @@ fn licenses(value: &str) -> Result<Vec<String>, String> {
 }
 
 /// The game's ray-tracing settings a `ray_tracing_kept` value holds: none, or `key:value`
-/// separated by commas, each key one of the five and each value one the game's settings file takes
-/// for it, as that file writes it.
-fn ray_tracing_kept(value: &str) -> Result<Vec<(&'static str, &'static str)>, String> {
-    let wrong = || {
-        format!(
-            "ray_tracing_kept is none, or key:value of {} separated by commas, not {value}",
-            crate::system::RAY_TRACING_FIELDS.join(", ")
-        )
-    };
-    if matches!(value, "none" | "") {
-        return Ok(Vec::new());
-    }
+/// separated by commas, each value as the game's settings file writes it. A pair this version does
+/// not know (a key or a choice a later version's table has) is left out, and its key put back as
+/// the game's own, rather than the file refused: the launcher writes this line, not the player,
+/// and one taken back a version must still open it.
+fn ray_tracing_kept(value: &str) -> Vec<(&'static str, &'static str)> {
     let mut out: Vec<(&'static str, &'static str)> = Vec::new();
-    for pair in value.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-        let (key, v) = pair.split_once(':').ok_or_else(wrong)?;
-        let key = crate::system::RAY_TRACING_FIELDS.into_iter().find(|k| *k == key.trim()).ok_or_else(wrong)?;
-        let v = crate::system::title_choice(key, v.trim()).ok_or_else(wrong)?;
+    if value == "none" {
+        return out;
+    }
+    for pair in value.split(',') {
+        let Some((key, v)) = pair.split_once(':') else { continue };
+        let Some(key) = crate::system::RAY_TRACING_FIELDS.into_iter().find(|k| *k == key.trim()) else { continue };
+        let Some(v) = crate::system::title_choice(key, v.trim()) else { continue };
         // The last of a key twice, as the reader of a settings file takes it.
         out.retain(|(k, _)| *k != key);
         out.push((key, v));
     }
-    Ok(out)
+    out
 }
 
 fn ray_tracing_kept_value(kept: &[(&str, &str)]) -> String {
@@ -994,9 +990,6 @@ mod tests {
             "language = klingon",
             "ray_tracing = minimum",
             "ray_tracing_detail = low",
-            "ray_tracing_kept = bvh_quality:extreme",
-            "ray_tracing_kept = gamma:15",
-            "ray_tracing_kept = bvh_quality",
             "frame_rate",
         ] {
             assert!(Options::parse(bad).is_err(), "{bad}");
@@ -1056,6 +1049,9 @@ mod tests {
         assert_eq!(o.ray_tracing_kept, [("rt_lod_light_shadows", "on"), ("rt_local_shadows", "default"), ("bvh_quality", "ultra")]);
         assert_eq!(Options::parse("ray_tracing_kept = none").unwrap().ray_tracing_kept, []);
         assert!(o.write_into("").contains("\nray_tracing_kept = rt_lod_light_shadows:on, rt_local_shadows:default, bvh_quality:ultra\n"));
+        // What a later version's table may have, this one leaves out: the file still opens.
+        let later = Options::parse("ray_tracing_kept = bvh_quality:extreme, rt_new_shadows:low, rt_local_shadows, rt_dynamic_shadows:on\n");
+        assert_eq!(later.unwrap().ray_tracing_kept, [("rt_dynamic_shadows", "on")]);
     }
 
     /// A key this version does not know (another version's) is left alone, its line kept.
