@@ -23,8 +23,8 @@ $archives = @(
     }
     @{
         name = 'sdl'
-        url = 'https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20-win32-x64.zip'
-        sha256 = '368BED8B24E44AD9EA372990814F2343FCFB9E468ABB7F8F4A3BC146C7304752'
+        url = 'https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22-win32-x64.zip'
+        sha256 = '274A51D063F1E66DC4A529AF80E52E5F9DE382BE3F045B84F0560D76B277F417'
         files = @(@{ from = 'SDL3.dll'; to = 'SDL3.dll' })
     }
 )

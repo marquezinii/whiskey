@@ -260,7 +260,7 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 /// let every one of them see room that only one of them could have.
 fn reserve(placed: &AtomicU64, used: u64, bytes: u64, cap: u64) -> bool {
     placed
-        .fetch_update(Relaxed, Relaxed, |since| {
+        .try_update(Relaxed, Relaxed, |since| {
             (used.saturating_add(since).saturating_add(bytes) <= cap).then(|| since.saturating_add(bytes))
         })
         .is_ok()

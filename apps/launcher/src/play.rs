@@ -253,8 +253,11 @@ pub fn driver_crashed(l: &Layout) -> bool {
 /// keeps them). And the frame-time work: the sweep run behind the flights instead of after waiting
 /// for the card (`WHISKEY_SWEEP_BEHIND`, off), and retired objects dropped by a thread of their
 /// own (`WHISKEY_DROP_ASIDE`, `0` as before). And the wet weathers' rain, to try the game with
-/// and without it (`WHISKEY_WEATHER_FIX`, off, `1` tries it).
-const MEASURES: [&str; 26] = [
+/// and without it (`WHISKEY_WEATHER_FIX`, off, `1` tries it). And the translator's: a descriptor
+/// joined after a per-lane branch read per lane (`WHISKEY_DESCRIPTOR_JOINS`, `0` as before), and
+/// the colours written clamped (`WHISKEY_CLAMP_HDR`, off); neither changes a translation's key
+/// while it is as it comes.
+const MEASURES: [&str; 28] = [
     "WHISKEY_CARD_TIMES",
     "WHISKEY_LOG",
     "WHISKEY_PERF_OVERLAY",
@@ -281,6 +284,8 @@ const MEASURES: [&str; 26] = [
     "WHISKEY_SWEEP_BEHIND",
     "WHISKEY_DROP_ASIDE",
     "WHISKEY_WEATHER_FIX",
+    "WHISKEY_DESCRIPTOR_JOINS",
+    "WHISKEY_CLAMP_HDR",
 ];
 
 /// The names of the layer's variables a start gives the game: the launcher's own switches

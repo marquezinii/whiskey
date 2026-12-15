@@ -1228,3 +1228,67 @@ impl Writer {
         self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::shader::Shader;
+
+    #[test]
+    fn a_committed_hits_triangle_reads_stay_behind_the_hit_test() {
+        // The committed record of a ray query (`Shader::committed_record`): status and t in a
+        // block of their own, the triangle's and instance's getters only where the status is
+        // a triangle hit, even after the clean-up passes. Following VODKA's test (pull request
+        // 2060, GPL-3.0).
+        for bary in [false, true] {
+            let mut s = Shader::new(false);
+            let entry = s.entry;
+            let (i1, i32t, void) = (s.t.i1, s.t.i32, s.t.void);
+            let flags = s.m.i32(0);
+            let rq = s.op(entry, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+            // (stand-ins: a lane's condition, and a sink that keeps every value read)
+            let run = s.op(entry, "testLane", Attr::NoUnwind, i1, 0, &[]);
+            let (join, values) = s.committed_record(entry, run, rq, bary);
+            s.op(join, "testSink", Attr::NoUnwind, void, 0, &values);
+            let m = &mut s.m;
+            m.terminate(join, Term::Ret);
+            let Some(Term::CondBr(gate, test, skip)) = m.term(entry) else { panic!("no gate") };
+            assert_eq!((gate, skip), (run, join));
+            let Some(Term::CondBr(V::Inst(cond), read, miss)) = m.term(test) else { panic!("no hit test") };
+            assert_eq!(miss, join);
+            let Op::Cmp(pred::EQ, V::Inst(status), one) = m.insts[cond as usize].op else { panic!("not a status test") };
+            assert_eq!(m.int_value(one), Some(1));
+            let Op::Call(_, args) = &m.insts[status as usize].op else { panic!("not a call") };
+            assert_eq!((m.int_value(args[0]), args[1]), (Some(184), rq));
+            for (index, &value) in values.iter().enumerate() {
+                let V::Inst(id) = value else { panic!("not a join") };
+                let Op::Phi(edges) = &m.insts[id as usize].op else { panic!("not a join") };
+                let from = |b| edges.iter().find(|e| e.1 == b).expect("an edge").0;
+                if index == 1 {
+                    // (the committed t is defined on a miss)
+                    assert_eq!(from(test), from(read));
+                } else {
+                    assert_eq!(from(test), from(entry), "value {index}");
+                }
+            }
+            m.optimise(opt::ALL);
+            let calls = |m: &Module, b: usize| -> Vec<i64> {
+                m.blocks[b]
+                    .body
+                    .iter()
+                    .filter_map(|&id| match &m.insts[id as usize].op {
+                        Op::Call(_, args) => m.int_value(args[0]),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            assert_eq!(calls(m, test), [184, 200]);
+            assert!(matches!(m.term(test), Some(Term::CondBr(_, yes, no)) if yes == read && no == join));
+            let reads = calls(m, read);
+            for op in [192, 207, 208, 209, 210, 215] {
+                assert!(reads.contains(&op), "getter {op} not behind the hit test: {reads:?}");
+            }
+            assert_eq!(reads.iter().filter(|&&op| op == 194).count(), 2 * usize::from(bary));
+        }
+    }
+}
