@@ -177,6 +177,7 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    crate::hooks::weather(&hash, image.base(), image.info().size_of_image as usize);
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());

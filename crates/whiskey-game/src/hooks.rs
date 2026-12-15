@@ -1249,6 +1249,165 @@ impl AudioMixUnlock {
     }
 }
 
+/// An instruction of the title that reads or writes a global through a
+/// RIP-relative operand: where it is, its length, its first bytes (the
+/// 32-bit displacement follows them) and the global it reaches. Compared
+/// before anything that relies on the global is placed: the global is
+/// where this build keeps it only if its own code says so.
+#[derive(Debug, Clone, Copy)]
+pub struct GlobalUse {
+    pub rva: usize,
+    pub len: usize,
+    pub op: &'static [u8],
+    pub target: usize,
+    pub what: &'static str,
+}
+
+impl GlobalUse {
+    /// How many of the instruction's bytes say where it reaches: its first
+    /// bytes and the displacement (an immediate after it does not).
+    pub fn compared(&self) -> usize {
+        self.op.len() + 4
+    }
+
+    /// What the instruction whose bytes at `rva` begin with `bytes` (at
+    /// least [`Self::compared`] of them) reaches, if it starts with `op`.
+    pub fn reaches(&self, bytes: &[u8]) -> Option<usize> {
+        let at = self.op.len();
+        if bytes.len() < self.compared() || !bytes.starts_with(self.op) || self.compared() > self.len {
+            return None;
+        }
+        let disp = i32::from_le_bytes(bytes[at..at + 4].try_into().ok()?);
+        usize::try_from(self.rva as i64 + self.len as i64 + i64::from(disp)).ok()
+    }
+}
+
+/// The title's weather, which the layer's rain fix and its watch of who
+/// holds the weather read (`whiskey_hle::weather`; the hook: `apps/whiskey`
+/// `hooks.rs` `weather`).
+///
+/// The weather update holds the weather types' records (each with its name's
+/// hash first, the precipitation preset it shows and, for the types of the
+/// season cycles, a pointer to its kind's name hash), the blend of two of
+/// them the schedule is in, and what the game's scripts hold the weather by:
+/// a type forced, frozen or locked, a timed transition, its release and the
+/// hold after it, a scripted transition, an override. The fields below are
+/// offsets in the image; those that [`Self::uses`] reaches are compared with
+/// the title's own instructions before the hook is placed. The rest
+/// (`overridden`, `release_pending`, the transition's second type, the
+/// blend's weight, `on_mission`, `atmosphere`, `rain_fx`) and the records'
+/// layout come from the tables of sov87's weather fix and of the rain fix
+/// VODKA carries, not compared with an instruction: all of them are only
+/// read but `rain_fx`, which is taken only from the value that means unused
+/// and given back.
+#[derive(Debug, Clone, Copy)]
+pub struct Weather {
+    /// `weather_update_dynamic_q()`: the weather's update, on the thread
+    /// that runs the game; entered with no argument. Hooked at its entry.
+    pub update: Function,
+    /// Instructions that use the globals below, compared before the hook.
+    pub uses: &'static [GlobalUse],
+    /// Other bytes of the title compared with it: the weather lookup by
+    /// hash compares a record's first `u32` and steps `type_stride` on.
+    pub code: &'static [(usize, &'static [u8])],
+    /// The types' records (a pointer) and how many there are (`u32`).
+    pub types: usize,
+    pub type_count: usize,
+    pub type_stride: usize,
+    /// In a record: the precipitation preset (a pointer) and the kind (a
+    /// pointer to the kind's name hash; null for the base types, which go
+    /// by their own name).
+    pub type_preset_at: usize,
+    pub type_kind_at: usize,
+    /// In a preset: how much it rains (`f32`, 0 none).
+    pub preset_rain_at: usize,
+    /// The schedule's blend: the type it comes from (`i32`), the type it
+    /// goes to at +4 (-1 none) and how far it is (`f32`, 0 to 1) at +8.
+    pub blend: usize,
+    /// A type forced by a script (`i32`, -1 none).
+    pub forced: usize,
+    /// A type an override holds (`i32`, -1 none).
+    pub overridden: usize,
+    /// The weather frozen by a script (`u8`).
+    pub frozen: usize,
+    /// The lock the title's set-now leaves when asked to (`u8`).
+    pub locked: usize,
+    /// The type a timed transition heads for (`i32`, -1 none).
+    pub over: usize,
+    /// A timed transition's release to the schedule is pending (`u8`).
+    pub release_pending: usize,
+    /// The end of the hold after such a release (`i32`, game seconds since
+    /// 1970, 0 none).
+    pub hold: usize,
+    /// A scripted transition: its two types (`i32` each, -1 none).
+    pub transition: usize,
+    /// A mission is on (`u8`).
+    pub on_mission: usize,
+    /// The atmosphere presets' manager (a pointer, null none): the presets
+    /// a cutscene or a mission has in use, a `u32` at +4.
+    pub atmosphere: usize,
+    /// The falling rain's intensity (`f32`): the game samples the weather at
+    /// the camera while it is -1, and takes it from here otherwise.
+    pub rain_fx: usize,
+    /// The in-game clock: eight `i32` (weekday, day, month 0-11, year,
+    /// hour, minute, second, millisecond).
+    pub clock: usize,
+    /// The season set in use (`u32`) and its cycle at +4.
+    pub season: usize,
+}
+
+impl Weather {
+    /// Compares the hooked entry, every use and every other piece of code
+    /// with the image, `code(rva, len)` giving its bytes there (`None`
+    /// outside it): the first difference, said, or nothing.
+    pub fn check(&self, code: &dyn Fn(usize, usize) -> Option<Vec<u8>>) -> Result<(), String> {
+        let entry = code(self.update.rva, self.update.entry.len());
+        if entry.as_deref() != Some(self.update.entry) {
+            return Err(format!("the weather update at title+{:#x} does not start as expected ({entry:02x?})", self.update.rva));
+        }
+        for u in self.uses {
+            let reached = code(u.rva, u.compared()).and_then(|b| u.reaches(&b));
+            if reached != Some(u.target) {
+                return Err(format!("{} at title+{:#x} does not reach title+{:#x} ({reached:x?})", u.what, u.rva, u.target));
+            }
+        }
+        for &(rva, bytes) in self.code {
+            if code(rva, bytes.len()).as_deref() != Some(bytes) {
+                return Err(format!("the title's code at title+{rva:#x} is not {bytes:02x?}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Every global the watch reads or the rain fix writes, with its size
+    /// and the alignment it is read with: each must lie in the image, so
+    /// aligned.
+    pub fn globals(&self) -> [(usize, usize, usize); 20] {
+        [
+            (self.types, 8, 8),
+            (self.type_count, 4, 4),
+            (self.blend, 4, 4),
+            (self.blend + 4, 4, 4),
+            (self.blend + 8, 4, 4),
+            (self.forced, 4, 4),
+            (self.overridden, 4, 4),
+            (self.frozen, 1, 1),
+            (self.locked, 1, 1),
+            (self.over, 4, 4),
+            (self.release_pending, 1, 1),
+            (self.hold, 4, 4),
+            (self.transition, 4, 4),
+            (self.transition + 4, 4, 4),
+            (self.on_mission, 1, 1),
+            (self.atmosphere, 8, 8),
+            (self.rain_fx, 4, 4),
+            (self.clock, 32, 4),
+            (self.season, 4, 4),
+            (self.season + 4, 4, 4),
+        ]
+    }
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1335,6 +1494,7 @@ pub struct Hooks {
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
+    pub weather: Option<Weather>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2063,6 +2223,55 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push rsi, rdi, rbx; sub rsp, 20h.
         no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
     }),
+    // The update, the globals and the records' layout as sov87's weather fix, LarpCity's and
+    // the rain fix VODKA carries name them for this build; the uses are instructions of the
+    // weather lookup by hash (title+0x1CD_5210), set-now (title+0x237_1E60) and the update
+    // that the sources quote, their targets worked out again here. Not compared with the
+    // executable itself: compared with the image at every start, before the hook.
+    weather: Some(Weather {
+        // push rsi; sub rsp, 50h.
+        update: Function { rva: 0x237_0F50, entry: &[0x56, 0x48, 0x83, 0xEC, 0x50], rip_relative: &[] },
+        uses: &[
+            GlobalUse { rva: 0x1CD_5238, len: 6, op: &[0x8B, 0x15], target: 0xAB4_5E80, what: "the lookup's count" },
+            GlobalUse { rva: 0x1CD_5248, len: 7, op: &[0x4C, 0x8B, 0x0D], target: 0xAB4_5EB8, what: "the lookup's records" },
+            GlobalUse { rva: 0x237_1E66, len: 6, op: &[0x39, 0x0D], target: 0xAB4_5E80, what: "set-now's count" },
+            GlobalUse { rva: 0x237_1E7B, len: 10, op: &[0xC7, 0x05], target: 0xAB4_61C8, what: "set-now's hold" },
+            GlobalUse { rva: 0x237_1E9B, len: 6, op: &[0x89, 0x3D], target: 0xAB4_6190, what: "set-now's blend from" },
+            GlobalUse { rva: 0x237_1EA1, len: 6, op: &[0x89, 0x3D], target: 0xAB4_6194, what: "set-now's blend to" },
+            GlobalUse { rva: 0x237_1EA7, len: 6, op: &[0x89, 0x3D], target: 0xAB4_61CC, what: "set-now's forced type" },
+            GlobalUse { rva: 0x237_1EB6, len: 7, op: &[0x40, 0x88, 0x35], target: 0xAB4_61AC, what: "set-now's lock" },
+            GlobalUse { rva: 0x237_0F62, len: 7, op: &[0x80, 0x3D], target: 0xAB4_61D0, what: "the update's frozen test" },
+            GlobalUse { rva: 0x237_0F9B, len: 7, op: &[0x83, 0x3D], target: 0xAB4_61CC, what: "the update's forced test" },
+            GlobalUse { rva: 0x237_0976, len: 6, op: &[0x8B, 0x05], target: 0xAB4_61E8, what: "the scripted transition's read" },
+            GlobalUse { rva: 0x237_1B69, len: 6, op: &[0x8B, 0x0D], target: 0xAB4_61B0, what: "the timed transition's read" },
+            GlobalUse { rva: 0x237_10DF, len: 6, op: &[0x8B, 0x35], target: 0xAB4_61C8, what: "the hold test's read" },
+            GlobalUse { rva: 0x237_1038, len: 8, op: &[0xC5, 0xFC, 0x10, 0x05], target: 0xAB5_CDC0, what: "the update's clock read" },
+            GlobalUse { rva: 0x237_0FA8, len: 6, op: &[0x8B, 0x05], target: 0xAB4_6548, what: "the update's season read" },
+            GlobalUse { rva: 0x237_0FB5, len: 6, op: &[0x8B, 0x15], target: 0xAB4_654C, what: "the update's cycle read" },
+        ],
+        // cmp [r9], ecx (a record's hash first); add r9, 38h (the next record).
+        code: &[(0x1CD_5252, &[0x41, 0x39, 0x09]), (0x1CD_525A, &[0x49, 0x83, 0xC1, 0x38])],
+        types: 0xAB4_5EB8,
+        type_count: 0xAB4_5E80,
+        type_stride: 0x38,
+        type_preset_at: 0x28,
+        type_kind_at: 0x30,
+        preset_rain_at: 0x18,
+        blend: 0xAB4_6190,
+        forced: 0xAB4_61CC,
+        overridden: 0xAB4_6418,
+        frozen: 0xAB4_61D0,
+        locked: 0xAB4_61AC,
+        over: 0xAB4_61B0,
+        release_pending: 0xAB4_61C6,
+        hold: 0xAB4_61C8,
+        transition: 0xAB4_61E8,
+        on_mission: 0x9E4_0E38,
+        atmosphere: 0x856_E340,
+        rain_fx: 0x9E6_FFD0,
+        clock: 0xAB5_CDC0,
+        season: 0xAB4_6548,
+    }),
 }];
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
@@ -2093,5 +2302,118 @@ mod tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    fn weather() -> Weather {
+        hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.weather)
+            .expect("the build's weather")
+    }
+
+    /// An image made of the bytes the checks look at, as the build has
+    /// them where a use's displacement is worked out from its target.
+    fn weather_image(w: &Weather) -> std::collections::BTreeMap<usize, u8> {
+        let mut image = std::collections::BTreeMap::new();
+        let mut put = |at: usize, bytes: &[u8]| {
+            for (i, &b) in bytes.iter().enumerate() {
+                image.insert(at + i, b);
+            }
+        };
+        put(w.update.rva, w.update.entry);
+        for u in w.uses {
+            let mut bytes = u.op.to_vec();
+            let disp = (u.target as i64 - (u.rva + u.len) as i64) as i32;
+            bytes.extend(disp.to_le_bytes());
+            put(u.rva, &bytes);
+        }
+        for &(rva, bytes) in w.code {
+            put(rva, bytes);
+        }
+        image
+    }
+
+    fn reader(image: &std::collections::BTreeMap<usize, u8>) -> impl Fn(usize, usize) -> Option<Vec<u8>> + '_ {
+        |at, len| (at..at + len).map(|a| image.get(&a).copied()).collect()
+    }
+
+    /// The uses' targets were worked out from instructions the sources
+    /// quote whole: those instructions reach them.
+    #[test]
+    fn the_weather_uses_reach_what_the_quoted_instructions_reach() {
+        let w = weather();
+        let quoted: [(usize, &[u8]); 8] = [
+            (0x1CD_5238, &[0x8B, 0x15, 0x42, 0x0C, 0xE7, 0x08]),
+            (0x1CD_5248, &[0x4C, 0x8B, 0x0D, 0x69, 0x0C, 0xE7, 0x08]),
+            (0x237_1E66, &[0x39, 0x0D, 0x14, 0x40, 0x7D, 0x08]),
+            (0x237_1E7B, &[0xC7, 0x05, 0x43, 0x43, 0x7D, 0x08, 0, 0, 0, 0]),
+            (0x237_1E9B, &[0x89, 0x3D, 0xEF, 0x42, 0x7D, 0x08]),
+            (0x237_1EA1, &[0x89, 0x3D, 0xED, 0x42, 0x7D, 0x08]),
+            (0x237_1EA7, &[0x89, 0x3D, 0x1F, 0x43, 0x7D, 0x08]),
+            (0x237_1EB6, &[0x40, 0x88, 0x35, 0xEF, 0x42, 0x7D, 0x08]),
+        ];
+        for (rva, bytes) in quoted {
+            let u = w.uses.iter().find(|u| u.rva == rva).expect("a use there");
+            assert_eq!(u.reaches(bytes), Some(u.target), "{}", u.what);
+        }
+        assert_eq!(w.blend, 0xAB4_6190);
+        assert_eq!(w.blend + 4, 0xAB4_6194);
+    }
+
+    /// A stale table fails here and not at a start: the sites are distinct,
+    /// each displacement lies in its instruction, every global the layer
+    /// relies on for who holds the weather and for the records is reached
+    /// by one, and every global is aligned as it is read.
+    #[test]
+    fn the_weather_table_is_consistent() {
+        let w = weather();
+        let mut sites: Vec<usize> = w.uses.iter().map(|u| u.rva).collect();
+        sites.sort_unstable();
+        sites.dedup();
+        assert_eq!(sites.len(), w.uses.len(), "two uses at one place");
+        for u in w.uses {
+            assert!(u.op.len() + 4 <= u.len, "{}", u.what);
+        }
+        let reached = |target: usize| w.uses.iter().any(|u| u.target == target);
+        for (global, what) in [
+            (w.types, "types"),
+            (w.type_count, "type_count"),
+            (w.blend, "blend"),
+            (w.blend + 4, "blend's second type"),
+            (w.forced, "forced"),
+            (w.frozen, "frozen"),
+            (w.locked, "locked"),
+            (w.over, "over"),
+            (w.hold, "hold"),
+            (w.transition, "transition"),
+            (w.clock, "clock"),
+            (w.season, "season"),
+            (w.season + 4, "cycle"),
+        ] {
+            assert!(reached(global), "{what} is used unchecked");
+        }
+        for (global, size, align) in w.globals() {
+            assert!(global % align == 0 && size >= align, "title+{global:#x}");
+        }
+        assert_eq!(w.code[1].1, &[0x49, 0x83, 0xC1, w.type_stride as u8]);
+        assert!(w.type_kind_at + 8 <= w.type_stride && w.type_preset_at + 8 <= w.type_stride);
+    }
+
+    /// The image as the table has it passes; one byte otherwise, anywhere
+    /// the checks look, and nothing is placed.
+    #[test]
+    fn the_weather_checks_refuse_other_bytes() {
+        let w = weather();
+        let image = weather_image(&w);
+        assert_eq!(w.check(&reader(&image)), Ok(()));
+        for &at in image.keys() {
+            let mut other = image.clone();
+            *other.get_mut(&at).unwrap() ^= 0x01;
+            assert!(w.check(&reader(&other)).is_err(), "a change at title+{at:#x} passed");
+        }
+        // Bytes the image does not hold: refused, not read past.
+        let mut short = image.clone();
+        short.remove(&(w.update.rva + 4));
+        assert!(w.check(&reader(&short)).is_err());
+        assert!(w.check(&|_, _| None).is_err());
     }
 }
