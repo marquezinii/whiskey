@@ -45,14 +45,16 @@ publishes that version's section as the release's notes. The format follows
 
 ### Weather
 
-- Rain falls in the wet weathers of the game's own schedule. In this version of the game most of
+- Off for now, `WHISKEY_WEATHER_FIX=1` to try it, with no option to show: rain in the wet weathers
+  of the game's own schedule. It becomes the layer's own once a run in the game shows the rain
+  falling and a scripted hurricane still coming. In this version of the game most of
   them (rain, showers, drizzle, storms) show a preset in which it does not rain, so rain clouds
   came and nothing fell; on the console today it rains. Such a weather now takes the preset of the
   game's own rain of its kind, sky and light included, while the schedule has it, and the falling
   rain follows. Which weather comes and when, the season, hurricanes and tropical storms, and
   anything a mission or a script sets stay exactly as the game has them: the moment one holds the
-  weather, every weather has its own preset back. `WHISKEY_WEATHER_FIX=0` turns it off. **Built
-  and unit-tested, not yet played in the game.**
+  weather, every weather has its own preset back. **Built and unit-tested, not yet played in the
+  game.**
 - Not changed: the weather that stays on one type, and the season that stays the first winter.
   What other projects do for those either lets go of what a script may still hold (one such fix
   kept a scripted hurricane from coming) or needs facts from a source without a licence. The log

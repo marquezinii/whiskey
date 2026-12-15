@@ -69,10 +69,14 @@ use std::time::{Duration, Instant};
 use whiskey_game::hooks::Weather;
 
 /// Whether the fix is on where `WHISKEY_WEATHER_FIX` says neither `0` nor
-/// `1`. On: it acts only on the game's own schedule and gives everything
-/// back the moment a script or a mission holds the weather; it has not been
-/// run in the game yet. The one line to change to turn it off for everyone.
-pub const ON_BY_DEFAULT: bool = true;
+/// `1`. Off until a run in the game shows it: it takes the whole preset of
+/// a rainy type (sky, light and fog with the rain), which may not be what
+/// the console's update shows, and the places it reads to know that a script
+/// holds the weather come from other projects' tables, not yet seen at work
+/// here. Once a run shows the rain falling, a scripted hurricane coming, and
+/// nothing else of the world changed, this is the one line that makes it the
+/// layer's own, with no option to show.
+pub const ON_BY_DEFAULT: bool = false;
 
 /// How often the blend is looked at while its two types stay the same (its
 /// weight moves slowly); a new type in it is looked at at once.
