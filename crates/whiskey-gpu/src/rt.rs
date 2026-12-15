@@ -3041,8 +3041,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if decoded > 0
         && let Some(out) = buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
     {
-        // SAFETY: a live buffer.
-        let base = unsafe { out.GetGPUVirtualAddress() };
+        // These passes read title memory the title's shaders may have written just before on
+        // this list (skinned positions, packed indices), in buffers not known here: they wait
+        // for every earlier write, a barrier on all resources, as the instance pass below does.
+        // Without it the card could start them while those writes ran, and a structure was
+        // built over a half-written mesh. From yotikz (Kosko4578/yotikz, GPL-3.0-or-later)
+        // 0846d64 and clancy-larp (ka1qux/clancy-larp, GPL-3.0-or-later) 14b3133.
+        // SAFETY: an open list; a live buffer.
+        let base = unsafe {
+            l.list.ResourceBarrier(&[uav_barrier()]);
+            out.GetGPUVirtualAddress()
+        };
         let mut at = 0u64;
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
             ready.decode.bind(l);
@@ -3927,8 +3936,8 @@ const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
-/// One of our passes, `source` compiled for a root signature of `shape`.
-fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
+/// `source`, one of our passes, compiled; else the compiler's errors.
+fn compile(source: &str) -> Result<ID3DBlob, String> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -3947,16 +3956,29 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
             Some(&mut errors),
         )
     };
-    if compiled.is_err() {
-        let text = errors.map(|e| {
+    let text = || {
+        errors.as_ref().map_or_else(String::new, |e| {
             // SAFETY: the blob's own bytes.
             let b = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
             String::from_utf8_lossy(b).into_owned()
-        });
-        tracing::warn!(what, errors = text.unwrap_or_default(), "host ray tracing: a pass of ours does not compile");
-        return None;
+        })
+    };
+    match (compiled, code) {
+        (Ok(()), Some(code)) => Ok(code),
+        (Err(e), _) => Err(format!("{e}: {}", text())),
+        (Ok(()), None) => Err("no code".into()),
     }
-    let code = code?;
+}
+
+/// One of our passes, `source` compiled for a root signature of `shape`.
+fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
+    let code = match compile(source) {
+        Ok(code) => code,
+        Err(errors) => {
+            tracing::warn!(what, errors, "host ray tracing: a pass of ours does not compile");
+            return None;
+        }
+    };
     let mut params = vec![crate::host::root_param_constants(0, shape.constants)];
     params.extend((0..shape.srvs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, r)));
     params.extend((0..shape.uavs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, r)));
@@ -4097,6 +4119,14 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// (the title's `rt_instance_flags_to_d3d12` can set 0xC0 there, which is no D3D12 flag). An instance whose structure is not there gets mask 0 and no
 /// structure (it stays in its place, so instance indices do not move), and is counted.
 ///
+/// An instance whose transform holds a value that is no number, infinite or past 1e10, or that
+/// flattens it to nothing (a ray goes into an instance by the transform's inverse, and that one
+/// has none), gets mask 0 and the identity: masked alone, it still went into the top level's
+/// build, whose boxes over it were then no numbers, and cards were reported to stop for good
+/// in the passes that trace such a level. It keeps its structure, so that an update finds it
+/// as the build left it. From clancy-larp (ka1qux/clancy-larp, GPL-3.0-or-later) fda86e8 and
+/// 520ef39.
+///
 /// Beside the table, a dword an entry (t2), the pool
 /// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
 /// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure.
@@ -4120,11 +4150,18 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint4 d3 = src.Load4(at + 48u);
     // Of the flags byte only the four D3D12 instance flags: the title's can hold 0xC0.
     d3.y &= 0x0FFFFFFFu;
-    // A transform that is not finite: the instance is hit by no ray (mask 0), as one with no
-    // host structure, instead of a traversal through an infinite box.
-    uint4 inf = uint4(0x7F800000u, 0x7F800000u, 0x7F800000u, 0x7F800000u);
-    bool finite = !any((d0 & inf) == inf) && !any((d1 & inf) == inf) && !any((d2 & inf) == inf);
-    if (!finite) d3.x &= 0x00FFFFFFu;
+    // A transform no structure can take (no number, infinite or past 1e10, 0x501502F9 as the
+    // positions' pass has it; or flattened to nothing): the identity, and hit by no ray
+    // (mask 0), instead of a build and a traversal through boxes that are no numbers.
+    bool bad = any((d0 & 0x7FFFFFFFu) > 0x501502F9u) || any((d1 & 0x7FFFFFFFu) > 0x501502F9u)
+        || any((d2 & 0x7FFFFFFFu) > 0x501502F9u);
+    if (!bad) bad = abs(dot(asfloat(d0.xyz), cross(asfloat(d1.xyz), asfloat(d2.xyz)))) < 1e-20;
+    if (bad) {
+        d0 = asuint(float4(1.0, 0.0, 0.0, 0.0));
+        d1 = asuint(float4(0.0, 1.0, 0.0, 0.0));
+        d2 = asuint(float4(0.0, 0.0, 1.0, 0.0));
+        d3.x &= 0x00FFFFFFu;
+    }
     uint2 blas = d3.zw;
     uint copy = 4294967295u;
     if (blas.x != 0u || blas.y != 0u) {
@@ -5267,6 +5304,26 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod pass_source_tests {
+    use super::{COPY, DECODE, INSTANCES, POSITIONS, TRIANGLES, compile};
+
+    /// Our passes are compiled when the device is made: one that does not compile leaves the
+    /// title's structures without host ones. The compiler is Windows' own; no card is needed.
+    #[test]
+    fn every_pass_of_ours_compiles() {
+        for (name, source) in
+            [("decode", DECODE), ("positions", POSITIONS), ("instances", INSTANCES), ("triangles", TRIANGLES), ("copy", COPY)]
+        {
+            if let Err(errors) = compile(source) {
+                panic!("the {name} pass does not compile: {errors}");
+            }
+        }
+        // (A source that does not compile is told.)
+        assert!(compile("[numthreads(1, 1, 1)] void main( {").is_err());
     }
 }
 
