@@ -235,6 +235,45 @@ fn sync_feedback() {
     feedback::set_feedback_strength(strength);
 }
 
+/// What the keyboard and the mouse held at the last poll: the keys, and
+/// whether the bindings pressed anything on the pad. Only a press that is new
+/// since then counts as the player taking up the keyboard or the mouse. A key
+/// held for good (one stuck, or a virtual one an RGB or macro program keeps
+/// down) pulled the prompts back to key caps every time the pad was let go.
+/// The idea is VODKA's (skuza-oss/vodka#2680, GPL-3.0-or-later).
+#[derive(Default)]
+struct KbmHeld {
+    keys: Vec<u8>,
+    typed: bool,
+}
+
+impl KbmHeld {
+    /// Whether a key or a binding's press began since the last call.
+    fn newly_pressed(&mut self, keys: &[KeyState], typed: bool) -> bool {
+        let new_key = keys.iter().any(|k| !self.keys.contains(&k.virtual_key));
+        let new_typed = typed && !self.typed;
+        self.keys.clear();
+        self.keys.extend(keys.iter().map(|k| k.virtual_key));
+        self.typed = typed;
+        new_key || new_typed
+    }
+}
+
+#[test]
+fn only_a_new_press_is_taking_up_the_keyboard() {
+    let key = |vk| KeyState { virtual_key: vk, ..Default::default() };
+    let mut held = KbmHeld::default();
+    assert!(!held.newly_pressed(&[], false));
+    assert!(held.newly_pressed(&[key(0x41)], false));
+    assert!(!held.newly_pressed(&[key(0x41)], false), "held, not pressed again");
+    assert!(held.newly_pressed(&[key(0x41), key(0x42)], false), "another key beside it");
+    assert!(!held.newly_pressed(&[key(0x42)], false), "one let go");
+    assert!(held.newly_pressed(&[key(0x42)], true), "a binding's press");
+    assert!(!held.newly_pressed(&[key(0x42)], true));
+    assert!(!held.newly_pressed(&[], false));
+    assert!(held.newly_pressed(&[], true));
+}
+
 /// A pad of the host's (not the script, not the keyboard) has pressed
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -672,6 +711,8 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    /// The keyboard's keys and the bindings' presses at the last poll.
+    kbm_held: KbmHeld,
 }
 
 pub struct Hub {
@@ -727,6 +768,7 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                kbm_held: KbmHeld::default(),
             }),
             returned: Condvar::new(),
         }));
@@ -898,7 +940,7 @@ impl State {
             None if HOST_PAD_USED.load(Ordering::Relaxed) => PadState::default(),
             None => fallback(&keys),
         };
-        if !pad.pressed() && (!keys.is_empty() || typed.pressed()) {
+        if self.kbm_held.newly_pressed(&keys, typed.pressed()) && !pad.pressed() {
             note_input(LastInput::KeyboardMouse);
         }
         self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);

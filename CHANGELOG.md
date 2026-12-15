@@ -90,6 +90,15 @@ publishes that version's section as the release's notes. The format follows
   own size, for the sharpest picture at the highest cost to the card (and memory for targets of
   the output's size). Off unless chosen; not yet played, and not tried on a Series S at 4K.
 
+### Pads and comfort
+
+- With *Symbols in the game* on *Automatic*, a key held down for good (one stuck, or a virtual
+  key an RGB or macro program keeps pressed) no longer turns the button prompts back to the
+  keyboard's every time the pad is let go: only a key pressed anew does.
+
+> Ideas from VODKA's open pull requests, written again for Whiskey. Built and unit-tested; **not
+> yet played in the game**.
+
 ### The menu in the game (F10)
 
 - In Portuguese as well as English: its pages, every option's name and what it does (the
