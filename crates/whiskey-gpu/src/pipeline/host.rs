@@ -1049,8 +1049,9 @@ impl HostPipeline {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
             return None;
         }
-        if made.is_err() && rect_gs.is_some() {
-            // The host refused the geometry stage: once more without it.
+        if rect_gs.is_some() && made.as_ref().is_err_and(|e| !super::blobs::device_gone(e)) {
+            // The host refused the geometry stage: once more without it (not
+            // when the device is lost, which no description helps).
             tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
