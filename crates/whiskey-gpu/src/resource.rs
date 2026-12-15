@@ -1643,7 +1643,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let mut host = HostTexture::new(texture, layout);
         host.filled = fills(&r.desc);
-        host.pooled = crate::barriers::zeros_on() && crate::poolheap::in_heap(&host.texture);
+        host.pooled =
+            crate::barriers::zeros_on() && crate::poolheap::in_heap(&host.texture) && crate::poolheap::shares(at);
         if !casts.is_empty() {
             use crate::formatviews::{N, add};
             add(N::Made, 1);

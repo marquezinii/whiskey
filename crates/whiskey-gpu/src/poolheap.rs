@@ -112,6 +112,9 @@ struct Place {
     heap: usize,
     offset: u64,
     desc: D3D12_RESOURCE_DESC,
+    /// Laid out with memory of its own (the guards' members, module
+    /// comment): what another member wrote is never in it.
+    alone: bool,
 }
 
 /// A reservation's layout.
@@ -226,7 +229,7 @@ pub(crate) fn refused() {
 /// (ka1qux/clancy-larp, GPL-3.0-or-later) 6944a2d and 848fdc1.
 pub(crate) fn init_on() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        let on = std::env::var("WHISKEY_ALIAS_INIT").map_or(true, |v| v.trim() != "0");
+        let on = crate::perf_flags::switch("WHISKEY_ALIAS_INIT", true);
         if !on {
             tracing::info!("alias pool: textures placed in its heap are not initialised before their first use (WHISKEY_ALIAS_INIT=0)");
         }
@@ -274,6 +277,18 @@ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
 /// ([`hold`]).
 // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
 const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
+/// Whether the member at `address` shares its memory with others in the
+/// layout it was placed by: `false` only for one the guards gave memory of
+/// its own, which `WHISKEY_POOL_ZEROS` then leaves alone (`crate::barriers`
+/// `zeros_on`): the title reads those through the discard, and zeros there
+/// are the bands and the dots the guards take away. A member no layout
+/// knows of is taken to share.
+pub(crate) fn shares(address: usize) -> bool {
+    let g = state();
+    let Some(s) = g.as_ref() else { return true };
+    !s.layouts.iter().filter_map(|l| l.places.get(&address)).any(|p| p.alone)
+}
 
 /// Whether `resource` was placed in the pool's heap ([`hold`]): memory it
 /// may share with other members.
@@ -566,6 +581,7 @@ fn lay_out(
         held += desc.SizeInBytes;
         heaps.push(heap);
     }
+    let alone: Vec<bool> = own.to_vec();
     let own: u64 = ones.iter().map(|o| o.size).sum();
     COUNT[LAID_OUT].fetch_add(1, Relaxed);
     LAST[0].store(ones.len() as u64, Relaxed);
@@ -594,7 +610,7 @@ fn lay_out(
     let places = ones
         .iter()
         .enumerate()
-        .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
+        .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc, alone: alone[i] }))
         .collect();
     Ok(Layout { range, placement, heaps, places })
 }
@@ -727,7 +743,7 @@ fn heap_size(there: &[(u64, u64, usize)], slots: &[Slot]) -> (u64, u64) {
 /// `WHISKEY_ALIAS_GUARDS=0`, which lays the pool out as before.
 fn guards_on() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        let on = std::env::var("WHISKEY_ALIAS_GUARDS").map_or(true, |v| v.trim() != "0");
+        let on = crate::perf_flags::switch("WHISKEY_ALIAS_GUARDS", true);
         if !on {
             tracing::info!("alias pool: nothing kept apart, laid out as before (WHISKEY_ALIAS_GUARDS=0)");
         }
