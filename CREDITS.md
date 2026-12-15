@@ -66,6 +66,52 @@ Each ported file says where it came from, at its top.
   all-or-nothing install, the audio mix's lock, the view finish job's guard, the range
   allocator's lock (there from Victory-xmem, by vMohammad24), the larger alias pool, the in-place
   monitorx/mwaitx and insertq patches, and the mip reads dropped with their queue.
+- **larp-amd**, this round's too, ported by hand or written anew: memory given back to the
+  system, deferred work run, the memory look on a thread of its own, the D3D12 debug layer's
+  switches, DLSS's history reset after a missed evaluation, pipelines on a lost device, the draw
+  state not cleared twice (pull requests 1415 to 1438), the sampler heap's spare slots and valid
+  fields (1365), and the idea of the frame-time lows in the log (1439).
+- **[Palmline](https://github.com/DismalWraps/Palmline)** by DismalWraps (GPL-3.0-or-later):
+  ray tracing's top level keeping its bottom levels until the rebuild has run (7ad8a13), view
+  heaps let go only once the card is done with them (0c811d1 and 7ad8a13; on Intel there from
+  MaxiMaster3557's cnf-palmline-arc-b580 1474ba18), the translator's and the pipelines' panics
+  caught, the order of a fence's two looks and the DirectStorage submit's wake (4a19e63).
+- **[Kestrel-Next](https://github.com/niansi12580/kestrel-next)** by niansi12580
+  (GPL-3.0-or-later): heaps left wholly free given back under pressure (v0.20.2, 1ac5261), upload
+  arenas let go after idling (7ec5c04), and a placed buffer without private data giving its
+  piece back (620e832, there adapted from LarpCity).
+- **[vodka-rdna](https://github.com/VGLALALA/vodka-rdna)** by VGLALALA (GPL-3.0): empty card
+  heaps trimmed past the budget (9cd83d0) and the ray query's result read only after a hit (pull
+  request 13).
+- **[clancy-larp](https://github.com/ka1qux/clancy-larp)** by ka1qux (GPL-3.0-or-later): the
+  barriers' subresources and kept textures (f903b8d, df5c08d), a full card heap refused at once
+  (8ae3a24, 36f87af), title memory asks across the pieces' range (cfb21b3), XMA's copy by bytes
+  (593f44f), the mips' work outside their lock (da609f0, c754804), Reflex's present start
+  through Streamline (pull request 911), the small stream category's budget (a5c6a46), the
+  shader translator's f16 interpolation (9558442), negative TMin (30554cf) and the colour exports
+  cleaned on request (a6bc3e5, 086493f), ray tracing's frame stability (14b3133, fda86e8,
+  520ef39), the rectangle's f16 vertex (2554a87, from larp d7af456), the alias pool's own memory,
+  start, shared bytes and clear (4a46881, adae0ed, 6944a2d, 848fdc1, af2b98c, 524e4fe), and the
+  index of the title's reservations (1e7e961).
+- **[smoothlarp](https://github.com/a76374915-coder/smoothlarp)** by a76374915-coder
+  (GPL-3.0-or-later): the loader lock let go after a panic (2b22ff2), a destroyed heap's picks
+  forgotten (3b064ae, from Bad3r's 155d0eb8), XMA's end-of-packet sentinel (4869b47, after
+  whiskey-linux 9a144f3 with Bad3r), the held fence reference (6e1c82a, from egemego), upload
+  arenas trimmed (e159429), and the descriptor joined after a per-lane branch (0d2f75b, 214411c).
+- **[VIctory Bogdy](https://github.com/ByBogdy/victory-bogdy)** by ByBogdy (GPL-3.0-or-later):
+  the audio buffer kept until the decoder's copy ends (V2.4, from VODKA #416 and #2034), draws
+  with no work let go of (pull request 215), and DLSS's reactive mask (pull request 152).
+- **[yotikz](https://github.com/Kosko4578/yotikz)** by Kosko4578, after the import
+  (GPL-3.0-or-later): ray tracing's decode passes waiting for the title's writes (0846d64).
+- **VODKA**, this round's too: the alias pool's overlap limit and the shore's pair (pull
+  requests 443 and 2209), the upscaler's secondary bias (1099), the Focus view's targets apart
+  (2434), the cube map's lowest level and dual-source blending (1498), a branch on a negated
+  condition (1158), the reverb's silent partitions (2866) and the index of the title's
+  reservations (3089).
+- **[fast-bcpack](https://crates.io/crates/fast-bcpack)** 0.2.0 by Sergey Aksenov (MIT OR
+  Apache-2.0), used as a library: BCPack decoded in front of our own decoder. It carries code
+  under MIT from bcpack-rs by Ahmet Dedeler, Microsoft's silicon-rans, Xbox2Windows, gta6x and
+  bcdec, whose notices it keeps.
 
 - **The wet weathers' rain**, written anew from ideas, no code taken (the addresses and the
   instruction bytes it checks for the game's build are facts from Palmline's and VODKA's tables,
