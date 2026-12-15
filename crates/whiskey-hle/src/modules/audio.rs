@@ -1062,8 +1062,9 @@ fn wake_decoder() {
                     loop {
                         let active = xma().pump(&mut busy);
                         let rested = Instant::now();
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono. With no voice
+                        // enabled the thread has nothing to be early for: a command wakes it.
+                        std::thread::park_timeout(std::time::Duration::from_millis(if active > 0 { 2 } else { 20 }));
                         if active > 0 {
                             let rest = rested.elapsed();
                             if rest >= LATE_REST {
