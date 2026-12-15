@@ -193,12 +193,23 @@ impl Preset {
         }
     }
 
-    /// The preset `o` is set as, if it is one's as it stands.
+    /// The preset as the launcher sets it by itself, at a first start: as [`Preset::apply`], but
+    /// with fast math off. Light's fast math can turn a pixel black where the console's would not,
+    /// detail traded for speed, which only the player chooses (by choosing Light, or the row).
+    pub fn suggest(self, o: &mut Options) {
+        self.apply(o);
+        o.fast_math = 0;
+    }
+
+    /// The preset `o` is set as, if it is one's as it stands: as chosen, or as a first start set
+    /// it ([`Preset::suggest`]).
     pub fn of(o: &Options) -> Option<Preset> {
         PRESETS.into_iter().find(|p| {
-            let mut as_preset = o.clone();
-            p.apply(&mut as_preset);
-            as_preset == *o
+            let mut chosen = o.clone();
+            p.apply(&mut chosen);
+            let mut suggested = o.clone();
+            p.suggest(&mut suggested);
+            chosen == *o || suggested == *o
         })
     }
 
@@ -458,6 +469,27 @@ mod tests {
         assert_eq!((o.resolution.as_deref(), o.fast_math), (Some("1664x936"), 1));
         assert!(Preset::Balanced.title_settings().unwrap().contains("\ntexture_quality = low\n"));
         assert!(Preset::Quality.title_settings().unwrap().contains("\n[picture]\nupscaler_mode = quality\n"));
+    }
+
+    /// A first start sets the preset for the PC without being asked: Light's size, rate and
+    /// console, but not its fast math, which changes the picture. Light chosen by hand keeps it.
+    #[test]
+    fn the_preset_set_by_itself_leaves_fast_math_off() {
+        let mut first = Options::default();
+        Preset::Light.suggest(&mut first);
+        assert!(first.series_s);
+        assert_eq!((first.frame_rate, first.resolution.as_deref(), first.fast_math), (30, Some("1664x936"), 0));
+        assert_eq!(Preset::of(&first), Some(Preset::Light), "still shown as Light");
+        let mut chosen = Options::default();
+        Preset::Light.apply(&mut chosen);
+        assert_eq!(chosen.fast_math, 1, "chosen by hand, as before");
+        assert_eq!(Preset::of(&chosen), Some(Preset::Light));
+        let max = Options { fast_math: 2, ..chosen };
+        assert_eq!(Preset::of(&max), None, "fast math beyond Light's is no preset's");
+        let mut balanced = Options::default();
+        Preset::Balanced.suggest(&mut balanced);
+        balanced.fast_math = 1;
+        assert_eq!(Preset::of(&balanced), None, "fast math turned on by hand over Balanced");
     }
 
     #[test]

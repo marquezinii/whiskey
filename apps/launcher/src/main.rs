@@ -365,7 +365,8 @@ fn start() -> Result<(), String> {
             a.preset = preset;
             a.check_now();
             if a.first_start {
-                preset.apply(&mut a.options);
+                // Not asked for: fast math, which changes the picture, is left to the player.
+                preset.suggest(&mut a.options);
                 a.seed = preset.title_settings();
                 a.save();
                 a.seed_now();

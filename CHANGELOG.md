@@ -54,6 +54,9 @@ publishes that version's section as the release's notes. The format follows
   the game's Opus voices and its reverb on threads of their own (`WHISKEY_AUDIO_ASYNC=1`). It
   may help where the radio or the sound stutters in heavy scenes; it has not been checked in the
   game.
+- On a first start, the preset the launcher picks for your PC no longer turns on fast shader
+  math (Light did), since it can leave black pixels where the console has none. Choosing Light
+  yourself turns it on as before; either way the preset shows as Light.
 
 ## [0.1.0] - 2026-12-15
 
