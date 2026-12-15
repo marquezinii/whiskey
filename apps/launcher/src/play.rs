@@ -256,8 +256,14 @@ pub fn driver_crashed(l: &Layout) -> bool {
 /// and without it (`WHISKEY_WEATHER_FIX`, off, `1` tries it). And the translator's: a descriptor
 /// joined after a per-lane branch read per lane (`WHISKEY_DESCRIPTOR_JOINS`, `0` as before), and
 /// the colours written clamped (`WHISKEY_CLAMP_HDR`, off); neither changes a translation's key
-/// while it is as it comes.
-const MEASURES: [&str; 28] = [
+/// while it is as it comes. And the alias pool's and the samplers': overlaps kept apart and the
+/// shore's pair (`WHISKEY_ALIAS_GUARDS`, `0` as before), members given memory of their own when it
+/// fits (`WHISKEY_ALIAS_OWN`, `WHISKEY_ALIAS_OWN_SCREEN`), a pool texture started as D3D12 asks
+/// (`WHISKEY_ALIAS_INIT`, `0` as before), the upscaler's bias on the title's own samplers
+/// (`WHISKEY_SECONDARY_BIAS`, `0` as before), and the three that cost and are off: the shared
+/// bytes kept (`WHISKEY_ALIAS_BYTES`), the pool cleared (`WHISKEY_POOL_ZEROS`), and DLSS's
+/// reactive mask (`WHISKEY_DLSS_REACTIVE`).
+const MEASURES: [&str; 36] = [
     "WHISKEY_CARD_TIMES",
     "WHISKEY_LOG",
     "WHISKEY_PERF_OVERLAY",
@@ -286,6 +292,14 @@ const MEASURES: [&str; 28] = [
     "WHISKEY_WEATHER_FIX",
     "WHISKEY_DESCRIPTOR_JOINS",
     "WHISKEY_CLAMP_HDR",
+    "WHISKEY_ALIAS_GUARDS",
+    "WHISKEY_ALIAS_OWN",
+    "WHISKEY_ALIAS_OWN_SCREEN",
+    "WHISKEY_ALIAS_INIT",
+    "WHISKEY_SECONDARY_BIAS",
+    "WHISKEY_ALIAS_BYTES",
+    "WHISKEY_POOL_ZEROS",
+    "WHISKEY_DLSS_REACTIVE",
 ];
 
 /// The names of the layer's variables a start gives the game: the launcher's own switches
