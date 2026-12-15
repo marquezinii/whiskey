@@ -4004,9 +4004,10 @@ impl Drop for Deferred {
 /// the frame while the title records the next one. What is left out with
 /// it: the look whether the presented frame is black (diagnostics; it
 /// reads the frame back at once). A frame that is saved or listed is
-/// presented the old way. Once every second and a half a submission
-/// settles the flights all the same, for the sweep that lets idle host
-/// objects go (it needs nothing in the air).
+/// presented the old way. Once every five seconds ([`SWEEP_SETTLE_MS`]) a
+/// submission settles the flights all the same, for the sweep that lets
+/// idle host objects go (made to find nothing in the air; see
+/// [`sweep_behind`]).
 ///
 /// What it assumes beyond today: memory the title rewrites between two of
 /// its submissions, without waiting for the first, may be seen by the
@@ -4853,6 +4854,50 @@ impl ReadSettle {
 /// frame, 15 ms a frame of waiting. A longer time keeps idle host objects
 /// (copies of windows) that long before they are let go.
 const SWEEP_SETTLE_MS: u64 = 5000;
+
+/// What a submission does for the sweep, `since` milliseconds after the
+/// last: `None` nothing; `Some(settle)` sweeps, settling every flight in the
+/// air first when `settle`. With nothing in the air it sweeps at once; behind
+/// flights, once every [`SWEEP_SETTLE_MS`], settled first unless `behind_ok`
+/// ([`sweep_behind`]).
+fn sweep_plan(behind: bool, since: u64, behind_ok: bool) -> Option<bool> {
+    if !behind {
+        Some(false)
+    } else if since > SWEEP_SETTLE_MS {
+        Some(!behind_ok)
+    } else {
+        None
+    }
+}
+
+/// `WHISKEY_SWEEP_BEHIND=1` (off by default): the sweep behind flights in
+/// the air runs without settling them first.
+///
+/// The settle is a wait for the card's work of a frame or two and its
+/// copy-back, on one submission every five seconds: a hitch at a fixed beat
+/// that the slowest thousandth of frames is made of. What the sweep lets go
+/// of seems not to need it: a window of title memory goes only when its
+/// table alone holds it (a list not yet reset holds each copy it names,
+/// `HostList::hold_copy`) and no descriptor slot views its buffer (a slot
+/// written over retires what it held), and what it lets go of is retired
+/// ([`retire`]), dropped once every submission running now has landed; the
+/// staged views it ends wait for the lists made before (their own order,
+/// `crate::descriptor::stage`). But the layer was made with the sweep at a
+/// moment with nothing in the air, nobody has run without that, and a
+/// mistake here is a copy freed under a flight that still reads it: so it
+/// is asked for, until a run shows it whole.
+fn sweep_behind() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::perf_flags::switch("WHISKEY_SWEEP_BEHIND", false);
+        if on {
+            tracing::info!(
+                "sweep: behind flights in the air it runs without settling them first (WHISKEY_SWEEP_BEHIND)"
+            );
+        }
+        on
+    })
+}
 
 /// What the flights in the air may write ([`Line`]'s `written` and
 /// `by_copy`) as they were last changed, written under the line's lock
@@ -9370,19 +9415,19 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
-            // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
-            #[cfg(feature = "diagnostics")]
-            let waiting = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_SYNC);
-            #[cfg(feature = "diagnostics")]
-            {
-                READ_SETTLES[6].fetch_add(1, Ordering::Relaxed);
-                READ_SETTLES[7].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let since = now_ms().saturating_sub(SWEPT.load(Ordering::Relaxed));
+        if let Some(settle) = sweep_plan(behind, since, sweep_behind()) {
+            if settle {
+                // With the present sent ahead nothing else brings a moment
+                // with nothing in the air: one is made for the sweep.
+                #[cfg(feature = "diagnostics")]
+                let waiting = std::time::Instant::now();
+                self.settle(&mut submitted, WHY_SYNC);
+                #[cfg(feature = "diagnostics")]
+                {
+                    READ_SETTLES[6].fetch_add(1, Ordering::Relaxed);
+                    READ_SETTLES[7].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+                }
             }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
@@ -14731,6 +14776,19 @@ fn pump() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sweep_settles_the_flights_first_only_behind_them_and_unless_asked_not_to() {
+        // Nothing in the air: at once, with nothing to settle.
+        assert_eq!(sweep_plan(false, 0, false), Some(false));
+        assert_eq!(sweep_plan(false, 0, true), Some(false));
+        // Behind flights: nothing until the time has passed.
+        assert_eq!(sweep_plan(true, SWEEP_SETTLE_MS, false), None);
+        assert_eq!(sweep_plan(true, SWEEP_SETTLE_MS, true), None);
+        // Then settled first, unless WHISKEY_SWEEP_BEHIND.
+        assert_eq!(sweep_plan(true, SWEEP_SETTLE_MS + 1, false), Some(true));
+        assert_eq!(sweep_plan(true, SWEEP_SETTLE_MS + 1, true), Some(false));
+    }
 
     /// What a [`CopySink`] was asked, in order.
     #[derive(Debug, PartialEq)]
