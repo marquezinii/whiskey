@@ -930,6 +930,7 @@ fn sweep() {
         crate::shadow::trim_uploads(finished, now);
         crate::heapfeed::trim_uploads(finished, now);
     }
+    crate::emptywork::report(now);
 }
 
 /// The number of the last submission finished (waited for, or landed).
