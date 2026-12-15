@@ -257,6 +257,42 @@ fn bases(records: &[Record], rain: &dyn Fn(usize) -> Option<f32>) -> [Option<Bas
     })
 }
 
+/// What a table holds for the fix, said once for each table (a run that
+/// never rains can tell from it whether the fix sees the game's table):
+/// how many types, each base type found once with its rain, and how many
+/// types of the cycles are of a wet kind, how many of them with a preset
+/// that does not rain.
+fn survey(
+    records: &[Record],
+    kind: &dyn Fn(usize) -> Option<u32>,
+    rain: &dyn Fn(usize) -> Option<f32>,
+) -> String {
+    let found = bases(records, rain);
+    let bases: Vec<String> = BASES
+        .iter()
+        .zip(found)
+        .map(|(word, base)| match base {
+            Some(b) => format!("{word} #{} ({:.2})", b.index, b.rain),
+            None => format!("{word} not found once with rain"),
+        })
+        .collect();
+    let wet: Vec<&Record> = records
+        .iter()
+        .filter(|r| r.kind_at != 0)
+        .filter(|r| kind(r.kind_at).is_some_and(|k| WET.iter().any(|(w, _)| joaat(w) == k)))
+        .collect();
+    let dry = wet
+        .iter()
+        .filter(|r| r.preset != 0 && rain(r.preset).is_some_and(|a| a <= 0.0))
+        .count();
+    format!(
+        "a table of {} weathers; base types {}; {} of the cycles' types of a wet kind, {dry} of them with a preset that does not rain",
+        records.len(),
+        bases.join(", "),
+        wet.len()
+    )
+}
+
 /// One look at the blend: what its types are to have. `kind` reads a
 /// kind's hash, `rain` a preset's rain (`None` where it cannot be read);
 /// `ours` are the patches in place. `Err` says why nothing is to be done
@@ -476,11 +512,10 @@ impl Site {
     /// The site's globals are mapped (the hook placed, or a test's).
     unsafe fn held(&self) -> Held {
         // SAFETY (each read): the caller's promise.
-        unsafe {
-            let manager = Self::get::<usize>(self.atmosphere);
+        let mut held = unsafe {
             Held {
                 on_mission: Self::get::<u8>(self.on_mission) != 0,
-                atmosphere: manager != 0 && manager.checked_add(4).and_then(read_u32) != Some(0),
+                atmosphere: false,
                 forced: Self::get(self.forced),
                 overridden: Self::get(self.overridden),
                 frozen: Self::get::<u8>(self.frozen) != 0,
@@ -490,7 +525,14 @@ impl Site {
                 hold: Self::get(self.hold),
                 transition: [Self::get(self.transition), Self::get(self.transition + 4)],
             }
+        };
+        // The manager's count is read through the kernel: only when nothing else holds it.
+        if held.by().is_none() {
+            // SAFETY: as above.
+            let manager = unsafe { Self::get::<usize>(self.atmosphere) };
+            held.atmosphere = manager != 0 && manager.checked_add(4).and_then(read_u32) != Some(0);
         }
+        held
     }
 
     /// # Safety
@@ -645,7 +687,7 @@ impl State {
             }
             self.held_since = date;
         } else if by != self.held.flatten() {
-            tracing::debug!("weather: now held by {}", by.unwrap_or("nothing"));
+            tracing::info!("weather: now held by {}", by.unwrap_or("nothing"));
         }
         self.held = Some(by);
         // Said once the game's clock is one (a game loaded), then at each change: a season that
@@ -679,7 +721,8 @@ impl State {
         if table == 0 || count == 0 || count > MOST_TYPES {
             return Err("no table of weathers");
         }
-        if table != self.table {
+        let new_table = table != self.table;
+        if new_table {
             // A new table (a load): the old one's patches went with it.
             self.patches = [None; 2];
             self.table = table;
@@ -689,6 +732,9 @@ impl State {
         }
         let rain_at = site.rain_at;
         let rain = |preset: usize| read_f32(preset.checked_add(rain_at)?);
+        if new_table {
+            tracing::info!("weather fix: {}", survey(&self.records, &read_u32, &rain));
+        }
         let plan = plan(&self.records, blend, &self.patches, &read_u32, &rain)?;
         // SAFETY: as above.
         unsafe { self.apply(site, plan) }
@@ -1257,6 +1303,22 @@ mod tests {
                 .unwrap()
                 .patches,
             [None; 2]
+        );
+    }
+
+    #[test]
+    fn the_table_is_said_with_its_bases_and_its_dry_wet_types() {
+        let mut records = table(&["rain", "heavyrain", "sunny", "hurricane"]);
+        records[1].hash ^= 1;
+        let said = survey(&records, &kind, &rain);
+        assert!(said.starts_with("a table of 10 weathers;"), "{said}");
+        assert!(said.contains("rain #0 (0.75)"), "{said}");
+        assert!(said.contains("drizzle not found once with rain"), "{said}");
+        assert!(
+            said.ends_with(
+                "2 of the cycles' types of a wet kind, 2 of them with a preset that does not rain"
+            ),
+            "{said}"
         );
     }
 

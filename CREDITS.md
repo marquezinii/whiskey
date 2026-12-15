@@ -62,7 +62,9 @@ Each ported file says where it came from, at its top.
   allocator's lock (there from Victory-xmem, by vMohammad24), the larger alias pool, the in-place
   monitorx/mwaitx and insertq patches, and the mip reads dropped with their queue.
 
-- **The wet weathers' rain**, written anew from ideas, no code taken: KetcappDev's
+- **The wet weathers' rain**, written anew from ideas, no code taken (the addresses and the
+  instruction bytes it checks for the game's build are facts from Palmline's and VODKA's tables,
+  LarpCity's and sov87's in turn): KetcappDev's
   [Larp Universal Rain Fix](https://github.com/KetcappDev/Larp-Universal-Rain-Fix) (MIT), as
   Enlil's rain fix and VODKA's `rain.rs` (kGierek's pull request 2326, GPL-3.0-or-later) carry it:
   the game's own rainy presets for the wet weather types and the falling rain's intensity set

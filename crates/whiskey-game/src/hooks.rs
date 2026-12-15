@@ -2223,31 +2223,33 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push rsi, rdi, rbx; sub rsp, 20h.
         no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
     }),
-    // The update, the globals and the records' layout as sov87's weather fix, LarpCity's and
-    // the rain fix VODKA carries name them for this build; the uses are instructions of the
-    // weather lookup by hash (title+0x1CD_5210), set-now (title+0x237_1E60) and the update
-    // that the sources quote, their targets worked out again here. Not compared with the
-    // executable itself: compared with the image at every start, before the hook.
+    // Facts of this build taken from other projects' tables, no code: the update, the globals
+    // and the records' layout as sov87's weather fix (VODKA's table), LarpCity's (Palmline's)
+    // and the rain fix VODKA carries name them; the uses are the instructions Palmline's
+    // weather fix and its trainer table quote (in the lookup by hash at title+0x1CD_5210,
+    // set-now at title+0x237_1E60 and the update), their targets worked out again here. Not
+    // compared with the executable itself: compared with the image at every start, before
+    // the hook.
     weather: Some(Weather {
         // push rsi; sub rsp, 50h.
         update: Function { rva: 0x237_0F50, entry: &[0x56, 0x48, 0x83, 0xEC, 0x50], rip_relative: &[] },
         uses: &[
-            GlobalUse { rva: 0x1CD_5238, len: 6, op: &[0x8B, 0x15], target: 0xAB4_5E80, what: "the lookup's count" },
-            GlobalUse { rva: 0x1CD_5248, len: 7, op: &[0x4C, 0x8B, 0x0D], target: 0xAB4_5EB8, what: "the lookup's records" },
-            GlobalUse { rva: 0x237_1E66, len: 6, op: &[0x39, 0x0D], target: 0xAB4_5E80, what: "set-now's count" },
-            GlobalUse { rva: 0x237_1E7B, len: 10, op: &[0xC7, 0x05], target: 0xAB4_61C8, what: "set-now's hold" },
-            GlobalUse { rva: 0x237_1E9B, len: 6, op: &[0x89, 0x3D], target: 0xAB4_6190, what: "set-now's blend from" },
-            GlobalUse { rva: 0x237_1EA1, len: 6, op: &[0x89, 0x3D], target: 0xAB4_6194, what: "set-now's blend to" },
-            GlobalUse { rva: 0x237_1EA7, len: 6, op: &[0x89, 0x3D], target: 0xAB4_61CC, what: "set-now's forced type" },
-            GlobalUse { rva: 0x237_1EB6, len: 7, op: &[0x40, 0x88, 0x35], target: 0xAB4_61AC, what: "set-now's lock" },
-            GlobalUse { rva: 0x237_0F62, len: 7, op: &[0x80, 0x3D], target: 0xAB4_61D0, what: "the update's frozen test" },
-            GlobalUse { rva: 0x237_0F9B, len: 7, op: &[0x83, 0x3D], target: 0xAB4_61CC, what: "the update's forced test" },
-            GlobalUse { rva: 0x237_0976, len: 6, op: &[0x8B, 0x05], target: 0xAB4_61E8, what: "the scripted transition's read" },
-            GlobalUse { rva: 0x237_1B69, len: 6, op: &[0x8B, 0x0D], target: 0xAB4_61B0, what: "the timed transition's read" },
-            GlobalUse { rva: 0x237_10DF, len: 6, op: &[0x8B, 0x35], target: 0xAB4_61C8, what: "the hold test's read" },
-            GlobalUse { rva: 0x237_1038, len: 8, op: &[0xC5, 0xFC, 0x10, 0x05], target: 0xAB5_CDC0, what: "the update's clock read" },
-            GlobalUse { rva: 0x237_0FA8, len: 6, op: &[0x8B, 0x05], target: 0xAB4_6548, what: "the update's season read" },
-            GlobalUse { rva: 0x237_0FB5, len: 6, op: &[0x8B, 0x15], target: 0xAB4_654C, what: "the update's cycle read" },
+            GlobalUse { rva: 0x1CD_5238, len: 6, op: &[0x8B, 0x15], target: 0xAB4_5E80, what: "the type count, as the lookup by hash bounds its loop" },
+            GlobalUse { rva: 0x1CD_5248, len: 7, op: &[0x4C, 0x8B, 0x0D], target: 0xAB4_5EB8, what: "the records, as the lookup by hash walks them" },
+            GlobalUse { rva: 0x237_1E66, len: 6, op: &[0x39, 0x0D], target: 0xAB4_5E80, what: "the type count, as set-now bounds its index" },
+            GlobalUse { rva: 0x237_1E7B, len: 10, op: &[0xC7, 0x05], target: 0xAB4_61C8, what: "the hold's end, as set-now zeroes it" },
+            GlobalUse { rva: 0x237_1E9B, len: 6, op: &[0x89, 0x3D], target: 0xAB4_6190, what: "the blend's first type, as set-now stores it" },
+            GlobalUse { rva: 0x237_1EA1, len: 6, op: &[0x89, 0x3D], target: 0xAB4_6194, what: "the blend's second type, as set-now stores it" },
+            GlobalUse { rva: 0x237_1EA7, len: 6, op: &[0x89, 0x3D], target: 0xAB4_61CC, what: "the forced type, as set-now stores it" },
+            GlobalUse { rva: 0x237_1EB6, len: 7, op: &[0x40, 0x88, 0x35], target: 0xAB4_61AC, what: "the lock byte, as set-now stores it" },
+            GlobalUse { rva: 0x237_0F62, len: 7, op: &[0x80, 0x3D], target: 0xAB4_61D0, what: "the frozen byte, compared by the update" },
+            GlobalUse { rva: 0x237_0F9B, len: 7, op: &[0x83, 0x3D], target: 0xAB4_61CC, what: "the forced type, compared by the update" },
+            GlobalUse { rva: 0x237_0976, len: 6, op: &[0x8B, 0x05], target: 0xAB4_61E8, what: "a scripted transition's first type, loaded" },
+            GlobalUse { rva: 0x237_1B69, len: 6, op: &[0x8B, 0x0D], target: 0xAB4_61B0, what: "a timed transition's type, loaded" },
+            GlobalUse { rva: 0x237_10DF, len: 6, op: &[0x8B, 0x35], target: 0xAB4_61C8, what: "the hold's end, loaded where its expiry is tested" },
+            GlobalUse { rva: 0x237_1038, len: 8, op: &[0xC5, 0xFC, 0x10, 0x05], target: 0xAB5_CDC0, what: "the in-game clock, loaded by the update" },
+            GlobalUse { rva: 0x237_0FA8, len: 6, op: &[0x8B, 0x05], target: 0xAB4_6548, what: "the season set in use, loaded by the update" },
+            GlobalUse { rva: 0x237_0FB5, len: 6, op: &[0x8B, 0x15], target: 0xAB4_654C, what: "its cycle, loaded by the update" },
         ],
         // cmp [r9], ecx (a record's hash first); add r9, 38h (the next record).
         code: &[(0x1CD_5252, &[0x41, 0x39, 0x09]), (0x1CD_525A, &[0x49, 0x83, 0xC1, 0x38])],
