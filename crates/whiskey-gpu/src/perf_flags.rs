@@ -1,0 +1,120 @@
+//! Switches for the layer's CPU-side work, each read from the environment
+//! once, when the code it switches first asks.
+//!
+//! Ported from larp (larpcity/larp, commits 79a3a467 and 7404959e),
+//! GPL-3.0-or-later: the file's one switch so far and its tests. larp reads
+//! it through a parser its core crate shares; this crate has none, so the
+//! words are matched here.
+
+use std::sync::OnceLock;
+
+/// `WHISKEY_RECORD_PRIORITY` (opt-in): 1 (`1`, `on` or `highest`) raises
+/// the title's recording threads to `THREAD_PRIORITY_HIGHEST`
+/// (`crate::list`'s `recording_priority`); 2 (`ab`) switches that at every
+/// frame-rate line of the log, for a measurement in one run; 0 (unset, `0`
+/// or `off`) leaves them as the title made them, which is what a run
+/// without the setting does. A value that is none of these is said once
+/// and read as unset.
+pub(crate) fn opt_record_priority() -> u8 {
+    *RECORD_PRIORITY.get_or_init(|| {
+        let value = std::env::var_os("WHISKEY_RECORD_PRIORITY");
+        let mode = record_priority_mode(value.as_deref()).unwrap_or_else(|| {
+            tracing::warn!(
+                "recording threads: WHISKEY_RECORD_PRIORITY={} is none of 0, off, 1, on, highest and ab; \
+                 they keep the priority the title gave them",
+                value.as_deref().unwrap_or_default().to_string_lossy()
+            );
+            0
+        });
+        if let Some(what) = record_priority_text(mode) {
+            tracing::info!(mode, "recording threads: {what} (WHISKEY_RECORD_PRIORITY)");
+        }
+        mode
+    })
+}
+
+/// [`opt_record_priority`]'s mode, read once.
+static RECORD_PRIORITY: OnceLock<u8> = OnceLock::new();
+
+/// [`opt_record_priority`]'s mode if it has been read (at the first reset
+/// of a title list), else 0, without reading it: a report line asks this
+/// and says nothing of the setting before the title has recorded anything.
+pub(crate) fn record_priority_if_read() -> u8 {
+    RECORD_PRIORITY.get().copied().unwrap_or(0)
+}
+
+/// The mode a value of `WHISKEY_RECORD_PRIORITY` asks for
+/// ([`opt_record_priority`]): unset or empty is 0, the listed words map to
+/// 0/0/1/1/1/2 whatever their case and with the blanks around them left out
+/// (`set WHISKEY_RECORD_PRIORITY=1 ` in a `.cmd` keeps the blank), and any
+/// other spelling is none, for the caller to say.
+fn record_priority_mode(value: Option<&std::ffi::OsStr>) -> Option<u8> {
+    let Some(value) = value else { return Some(0) };
+    match value.to_str()?.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "off" => Some(0),
+        "1" | "on" | "highest" => Some(1),
+        "ab" => Some(2),
+        _ => None,
+    }
+}
+
+/// What a [`record_priority_mode`] does, for its line at the first read:
+/// none for 0, which leaves the threads as the title made them, so a run
+/// without the setting says nothing of a priority it never set.
+fn record_priority_text(mode: u8) -> Option<&'static str> {
+    match mode {
+        1 => Some("the title's threads that record its lists run at HIGHEST priority"),
+        2 => Some(
+            "the title's threads that record its lists run at HIGHEST priority, switched off and on again at \
+             every frame-rate line of the log (ab)",
+        ),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::{record_priority_mode, record_priority_text};
+
+    #[test]
+    fn record_priority_is_opt_in() {
+        for (v, mode) in [
+            (None, Some(0)),
+            (Some(""), Some(0)),
+            (Some("  "), Some(0)),
+            (Some("0"), Some(0)),
+            (Some("off"), Some(0)),
+            (Some("1"), Some(1)),
+            (Some(" on "), Some(1)),
+            (Some("ON"), Some(1)),
+            (Some("highest"), Some(1)),
+            (Some("Highest\r\n"), Some(1)),
+            (Some("ab"), Some(2)),
+            (Some("AB\r\n"), Some(2)),
+            // Not a word of the setting: said by the caller, read as unset.
+            (Some("yes"), None),
+            (Some("2"), None),
+            (Some("high"), None),
+        ] {
+            assert_eq!(record_priority_mode(v.map(OsStr::new)), mode, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn record_priority_says_what_each_mode_does() {
+        let text = |v: &str| record_priority_text(record_priority_mode(Some(OsStr::new(v))).unwrap_or(0));
+        // Off, or not a word of the setting: the threads keep the title's
+        // priority, so no line claims one.
+        for v in ["0", "off", "", "yes"] {
+            assert_eq!(text(v), None, "{v:?} sets no priority and says none");
+        }
+        assert_eq!(record_priority_text(0), None);
+        let on = text("highest").expect("mode 1 says what it sets");
+        assert!(on.contains("HIGHEST"), "mode 1 names the priority: {on:?}");
+        let ab = text("ab").expect("mode 2 says what it does");
+        assert!(ab.contains("every frame-rate line"), "mode 2 says it switches: {ab:?}");
+        assert_ne!(on, ab, "the two modes say different things");
+    }
+}

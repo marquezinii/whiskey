@@ -853,6 +853,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         return E_INVALIDARG;
     }
     whiskey_tracy::title_thread_name("title: records lists");
+    recording_priority();
     let _zone = whiskey_tracy::zone!("list: reset");
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
@@ -876,6 +877,154 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         state.reset(pipeline);
     });
     S_OK
+}
+
+/// The title's recording threads (`WHISKEY_RECORD_PRIORITY`, opt-in): a
+/// thread that resets one of the title's lists, below
+/// `THREAD_PRIORITY_HIGHEST`, is raised to it for as long as the setting
+/// asks, and put back to the priority it had when it no longer does. Both
+/// forms of the title's reset come through here ([`reset`], and the
+/// console's with flags, which calls it).
+///
+/// The title runs its fourteen job threads at `HIGHEST` and the threads
+/// that record its lists at `NORMAL`. On the console each has a processor
+/// of its own; on a host with fewer cores than the title keeps busy the
+/// scheduler lets any ready job thread go first, and the long recording
+/// tasks at the end of a frame wait. larp measured that on its own tree
+/// (an 8-core Ryzen 7 3700X with an RTX 3080, the city: 3.6 ms less a
+/// frame on 8 cores and 6.1 ms less limited to 6, nothing lost when the
+/// card is the limit); it has not been measured on this one, which is why
+/// it is asked for and not the default. Only the recording threads are
+/// touched: a thread already at `HIGHEST` or above (the render thread) is
+/// left as it is, and nothing is ever lowered below where it was.
+///
+/// `1`, `on` or `highest` raises them for the run; `ab` switches the
+/// setting at every frame-rate line of the log ([`record_priority_line`]),
+/// which then says which way the frames above it ran, for an A/B
+/// measurement in one run; unset, `0` or `off` leaves every thread as the
+/// title made it, and so does a value that is none of these, which is said.
+///
+/// The `ab` switch is lazy per thread, like the raise itself: a thread
+/// follows at its next list reset, so one that stops recording while
+/// raised stays at `HIGHEST` into the next (`off`) segment until it next
+/// resets a list. The segments are therefore not perfectly clean, and an
+/// `ab` table should be read with that in mind.
+///
+/// Ported from larp (larpcity/larp, commit 79a3a467), GPL-3.0-or-later.
+fn recording_priority() {
+    let mode = crate::perf_flags::opt_record_priority();
+    if mode == 0 {
+        return;
+    }
+    let want = record_priority_wanted(mode, RECORD_PRIORITY_PHASE.load(std::sync::atomic::Ordering::Relaxed));
+    use std::cell::Cell;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    };
+    /// Not looked at yet.
+    const UNSEEN: i32 = i32::MIN;
+    /// At `HIGHEST` or above already, or its priority unreadable: left as
+    /// it is for the run.
+    const LEFT: i32 = i32::MAX;
+    thread_local! {
+        /// `UNSEEN`, `LEFT`, or the priority the thread had when it was
+        /// raised.
+        static RAISED_FROM: Cell<i32> = const { Cell::new(UNSEEN) };
+        /// Whether this thread was named in the log yet.
+        static NAMED: Cell<bool> = const { Cell::new(false) };
+    }
+    RAISED_FROM.with(|from| {
+        let was = from.get();
+        if was == LEFT || (!want && was == UNSEEN) {
+            return;
+        }
+        // SAFETY: the pseudo-handle of this thread.
+        unsafe {
+            let thread = GetCurrentThread();
+            if want && was == UNSEEN {
+                // `THREAD_PRIORITY_ERROR_RETURN` is i32::MAX: left alone.
+                let now = GetThreadPriority(thread);
+                let raised = now < THREAD_PRIORITY_HIGHEST && SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST) != 0;
+                from.set(if raised { now } else { LEFT });
+                // Once a thread (eight at most): which threads these are,
+                // for a trace of the scheduler beside the log.
+                if !NAMED.with(|n| n.replace(true)) {
+                    tracing::info!(
+                        thread = GetCurrentThreadId(),
+                        priority = now,
+                        "recording threads: a thread that records the title's lists {}",
+                        if raised { "raised to HIGHEST" } else { "left as it is" },
+                    );
+                }
+            } else if !want && was != UNSEEN && SetThreadPriority(thread, was) != 0 {
+                from.set(UNSEEN);
+            }
+        }
+    });
+}
+
+/// `WHISKEY_RECORD_PRIORITY=ab`: whether the recording threads run raised
+/// until the next frame-rate line.
+static RECORD_PRIORITY_PHASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the recording threads are to run raised now
+/// ([`recording_priority`]), for a setting `mode`
+/// ([`crate::perf_flags::opt_record_priority`]) at `ab` phase `phase`. It
+/// reads nothing but what it is given (the caller loads the phase), so the
+/// tests below pass a phase and share no state.
+fn record_priority_wanted(mode: u8, phase: bool) -> bool {
+    match mode {
+        0 => false,
+        1 => true,
+        _ => phase,
+    }
+}
+
+/// At each frame-rate line of the log: with `WHISKEY_RECORD_PRIORITY=ab`,
+/// says how the recording threads ran over its frames and switches for the
+/// next ones (each thread follows at its next list reset). With any other
+/// setting, and before the title has reset a list, it does nothing.
+///
+/// Nothing calls it yet: the frame-rate line is `crate::host`'s, and until
+/// that calls this beside its other report lines, `ab` never switches and
+/// runs raised throughout, as `1` does.
+///
+/// Ported from larp (larpcity/larp, commit 79a3a467), GPL-3.0-or-later.
+#[allow(dead_code)]
+pub(crate) fn record_priority_line() {
+    if crate::perf_flags::record_priority_if_read() != 2 {
+        return;
+    }
+    let was = RECORD_PRIORITY_PHASE.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(
+        "recording threads (WHISKEY_RECORD_PRIORITY=ab): {} over the frames of the line above, {} from now",
+        if was { "raised" } else { "as the title made them" },
+        if was { "as the title made them" } else { "raised" },
+    );
+}
+
+#[cfg(test)]
+mod record_priority_tests {
+    use super::record_priority_wanted;
+
+    #[test]
+    fn unset_never_raises() {
+        // The `ab` phase must not leak into a setting that does not ask for it.
+        assert!(!record_priority_wanted(0, false));
+        assert!(!record_priority_wanted(0, true));
+    }
+
+    #[test]
+    fn on_always_raises() {
+        assert!(record_priority_wanted(1, false));
+        assert!(record_priority_wanted(1, true));
+    }
+
+    #[test]
+    fn ab_follows_the_frame_rate_lines() {
+        assert!(!record_priority_wanted(2, false));
+        assert!(record_priority_wanted(2, true));
+    }
 }
 
 /// A resource barrier as titles pass it: type, flags, then a resource and

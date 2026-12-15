@@ -2,7 +2,7 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -60,6 +60,56 @@ enum Held {
 /// it and freed with this lock and [`RELEASING`] held ([`release`]): who
 /// reads a queue through it holds one of the two.
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// How many queues [`WAITING`] names, kept beside it so that
+/// [`release_held`] can tell "none" without the list's lock: it is called
+/// at every submission, signal and present, from several threads, and most
+/// calls find no queue waiting. Stored only with the list locked, right
+/// after the list changed ([`waiting_changed`]), at each of the four places
+/// that change it: the two that add a queue ([`mark_waiting`], from
+/// [`submit_cut`] and [`wait`]) and the two that take one off (a pass of
+/// [`release_held`], and [`release`]).
+///
+/// Ported from VODKA (skuza-oss/vodka, commit 225e47f), GPL-3.0-or-later.
+/// That commit left out the queue added in [`wait`], so a queue that only
+/// waited for a fence was never looked at; the one place that adds a queue
+/// is as VODKA has it since (`mark_waiting`, commit ad61e45).
+static WAITING_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Says how long the list is after a change to it (`waiting`: the list,
+/// locked by the caller).
+fn waiting_changed(waiting: &[usize]) {
+    WAITING_LEN.store(waiting.len(), Ordering::SeqCst);
+    // See [`any_waiting`]: the other half of the pair.
+    std::sync::atomic::fence(Ordering::SeqCst);
+}
+
+/// Whether any queue holds something, without the list's lock.
+///
+/// The lock this stands in for did one more thing than guard the list: it
+/// put the caller in an order with a queue that was just beginning to
+/// wait. One thread moves a fence and then asks here; another adds its
+/// queue to the list and then looks at the fence. With the lock one of the
+/// two always saw the other's store. Two plain atomics do not promise that
+/// (each thread may read before the other's store is seen), and the queue
+/// would be left holding what the moved fence freed until some later call.
+/// The fence here, between the caller's stores and this read, and the one
+/// in [`waiting_changed`], between that store and the reads the thread does
+/// next, give the promise back: whichever comes second sees the first's
+/// store. A count read too high only costs the lock it used to cost.
+fn any_waiting() -> bool {
+    std::sync::atomic::fence(Ordering::SeqCst);
+    WAITING_LEN.load(Ordering::SeqCst) != 0
+}
+
+/// Puts the queue among those that hold something, if it is not there.
+fn mark_waiting(this: This) {
+    let mut waiting = lock(&WAITING);
+    if !waiting.contains(&(this as usize)) {
+        waiting.push(this as usize);
+        waiting_changed(&waiting);
+    }
+}
 
 /// One pass of [`release_held`] at a time. A queue's own submissions keep
 /// their order without it: a pass holds the queue's `held` lock from
@@ -295,10 +345,7 @@ fn submit_cut(this: This, lists: &[This]) {
                 held.push(Held::Run(taken, order, [0; 2]));
             }
         }
-        let mut waiting = lock(&WAITING);
-        if !waiting.contains(&(this as usize)) {
-            waiting.push(this as usize);
-        }
+        mark_waiting(this);
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
@@ -326,6 +373,10 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 /// one. `by` says who calls, for the count of waits to take
 /// [`RELEASING`].
 pub(crate) fn release_held(all: bool, by: Releaser) {
+    // No queue waits, most of the time: said without the list's lock.
+    if !any_waiting() {
+        return;
+    }
     if lock(&WAITING).is_empty() {
         return;
     }
@@ -460,7 +511,9 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                 moved = true;
             }
             if held.is_empty() {
-                lock(&WAITING).retain(|&w| w != q);
+                let mut waiting = lock(&WAITING);
+                waiting.retain(|&w| w != q);
+                waiting_changed(&waiting);
             }
         }
         if !moved {
@@ -616,6 +669,7 @@ extern "system" fn release(this: This) -> u32 {
         let one = releasing(Releaser::Queue);
         let mut waiting = lock(&WAITING);
         waiting.retain(|&q| q != this as usize);
+        waiting_changed(&waiting);
         (one, waiting)
     })
 }
@@ -779,12 +833,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             }
         }
         if behind {
-            {
-                let mut waiting = lock(&WAITING);
-                if !waiting.contains(&(this as usize)) {
-                    waiting.push(this as usize);
-                }
-            }
+            mark_waiting(this);
             // The fence may have got there meanwhile.
             release_held(false, Releaser::Queue);
         }
@@ -1110,3 +1159,38 @@ const fn queue_table(newer: bool) -> [*const (); 38] {
 
 static FUNCTIONS: Table<38> = Table(queue_table(false));
 static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`WAITING_LEN`] says what [`WAITING`] holds after a queue is added
+    /// (once, however often it is marked) and after a pass of
+    /// [`release_held`] found it holding nothing and took it off. No other
+    /// test of the crate touches the list.
+    #[test]
+    fn the_count_of_waiting_queues_follows_the_list() {
+        // A queue that holds nothing, never freed: a pass reads it.
+        let queue: &'static Queue = Box::leak(Box::new(Queue {
+            object: Object::new(&FUNCTIONS),
+            kind: 0,
+            desc: QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 1 },
+            held: Default::default(),
+        }));
+        let this: This = std::ptr::from_ref(queue).cast();
+        let listed = || lock(&WAITING).iter().filter(|&&q| q == this as usize).count();
+        let agree = || assert_eq!(WAITING_LEN.load(Ordering::SeqCst), lock(&WAITING).len());
+
+        assert!(!any_waiting());
+        agree();
+        mark_waiting(this);
+        mark_waiting(this);
+        assert_eq!(listed(), 1, "a queue is in the list once");
+        assert!(any_waiting());
+        agree();
+        release_held(false, Releaser::Queue);
+        assert_eq!(listed(), 0, "a queue that holds nothing is taken off by the pass");
+        assert!(!any_waiting());
+        agree();
+    }
+}

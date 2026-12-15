@@ -1,5 +1,6 @@
 //! More recording threads than the title's build has: eight, or what
-//! `WHISKEY_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is).
+//! `WHISKEY_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is;
+//! `auto` takes 6 to 8 by the hardware threads the title's threads run on).
 //!
 //! The title records its parallel render phases on five threads, a count
 //! compiled into it: its per-thread data are static arrays of five (by the
@@ -103,27 +104,115 @@ impl Live {
     }
 }
 
+/// The locks the maps behind [`track_cell`] and [`shadow_view`] are split
+/// over, by the key's hash.
+const SHARDS: usize = 64;
+
+/// The places of a thread's own table of the records it asked
+/// [`track_cell`] for (a power of two).
+const TRACK_TLS_SIZE: usize = 2048;
+/// The same for [`shadow_view`].
+const SHADOW_TLS_SIZE: usize = 512;
+
+/// A record's address, mixed: records lie a power of two apart (1 KiB,
+/// 4 KiB), so their low bits alone would put them all in a few locks and a
+/// few places of a thread's table. The golden-ratio multiplier, with the
+/// high bits folded down onto the low ones that are taken.
+#[inline(always)]
+fn hash_usize(x: usize) -> usize {
+    let h = (x >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15usize);
+    h ^ (h >> 32) ^ (h >> 16)
+}
+
+/// [`hash_usize`] for a shadow view's row, thread and target.
+#[inline(always)]
+fn hash_shadow_key(row: usize, thread: usize, index: usize) -> usize {
+    let h = (hash_usize(row) ^ thread.wrapping_mul(0x517C_C1B7_2722_0A95usize)).wrapping_mul(0x9E37_79B9_7F4A_7C15usize) ^ index;
+    h ^ (h >> 32) ^ (h >> 16)
+}
+
+/// A record's cells: two pointers for each of the three queue slots behind
+/// the build's five.
+type Cells = [std::sync::atomic::AtomicU64; 6];
+
+type TrackMap = std::collections::HashMap<usize, &'static Cells>;
+
 /// The pointers a texture's state record would hold for the queue slots
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
 /// by the record's address. A record's cells are never taken away: the
 /// title clears a record it allocates, and so are they then.
-static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>> = std::sync::RwLock::new(None);
+///
+/// The title asks for a cell at every use of a texture on an added thread,
+/// from all of them at once, and one lock for the one map had them wait on
+/// each other for a pointer that never changes. So each thread keeps the
+/// cells it was last given in a table of its own (`TRACK_TLS`: no lock and
+/// no shared memory written to find one), and the maps behind it are split
+/// over [`SHARDS`] locks for what a thread has not asked for yet.
+///
+/// What a thread keeps cannot go wrong, because nothing here is ever
+/// undone: the only thing done to a map is the `or_insert_with` in
+/// [`track_cells`], so a record's address names the same cells for the
+/// whole run; the cells are leaked and no code frees them (no map entry is
+/// removed, none replaced, and nothing takes the box back); and
+/// [`track_made`] clears them where they are. A record the title frees and
+/// allocates again at the same address gets the same cells, cleared, as it
+/// did with the one lock.
+///
+/// Ported from larp (larpcity/larp, commit c726e095), GPL-3.0-or-later: the
+/// tables, the split maps and the tests below. The tables are `Cell`s here
+/// in place of larp's `UnsafeCell` (the same code for a `Copy` pair, with
+/// no `unsafe`), and a thread whose table is gone asks the maps.
+static TRACK: [std::sync::RwLock<Option<TrackMap>>; SHARDS] = [const { std::sync::RwLock::new(None) }; SHARDS];
+
+thread_local! {
+    /// This thread's last answers of [`track_cells`], by the record's hash:
+    /// the record and its cells.
+    static TRACK_TLS: Box<[std::cell::Cell<(usize, Option<&'static Cells>)>]> =
+        vec![std::cell::Cell::new((0, None)); TRACK_TLS_SIZE].into_boxed_slice();
+    /// This thread's last answers of [`shadow_view_made`], by the key's
+    /// hash: the key and the view (0: none yet).
+    static SHADOW_TLS: Box<[std::cell::Cell<((usize, usize, usize), usize)>]> =
+        vec![std::cell::Cell::new(((0, 0, 0), 0)); SHADOW_TLS_SIZE].into_boxed_slice();
+}
+
+/// Record `entry`'s cells from the maps, made if it has none: what
+/// [`track_cell`] asks once a thread for a record (and again when another
+/// record took its place in the thread's table).
+#[cold]
+fn track_cells(entry: usize) -> &'static Cells {
+    let shard = &TRACK[hash_usize(entry) & (SHARDS - 1)];
+    if let Some(cells) = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry).copied()) {
+        return cells;
+    }
+    let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+    map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])))
+}
 
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
-        return &cells[at];
-    }
-    let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
-    let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
+    let cells = TRACK_TLS
+        .try_with(|table| {
+            let place = &table[hash_usize(entry) & (TRACK_TLS_SIZE - 1)];
+            match place.get() {
+                (known, Some(cells)) if known == entry => cells,
+                _ => {
+                    let cells = track_cells(entry);
+                    place.set((entry, Some(cells)));
+                    cells
+                }
+            }
+        })
+        // A thread that is ending, its table already gone.
+        .unwrap_or_else(|_| track_cells(entry));
     &cells[at]
 }
 
 /// After the title cleared a record it just allocated (`entry`).
 fn track_made(entry: usize, _: usize) {
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+    let shard = &TRACK[hash_usize(entry) & (SHARDS - 1)];
+    if let Some(cells) = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry).copied()) {
         for cell in cells.iter() {
             cell.store(0, Ordering::Relaxed);
         }
@@ -135,9 +224,29 @@ fn track_made(entry: usize, _: usize) {
 #[repr(C, align(16))]
 struct View([u8; 32]);
 
+type ShadowMap = std::collections::HashMap<(usize, usize, usize), usize>;
+
 /// An added thread's views of the shadow maps' depth targets, by the row,
-/// the thread and the target.
-static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, usize, usize), usize>>> = std::sync::RwLock::new(None);
+/// the thread and the target. Split over locks and kept by each thread as
+/// [`TRACK`] is, and safe to keep for the same reason: a view is leaked,
+/// its entry is only ever added ([`shadow_view_made`]), so a key names the
+/// same 32 bytes for the whole run; what changes is their content, which
+/// [`shadow_view`] copies anew at every use.
+///
+/// Ported from larp (larpcity/larp, commit c726e095), GPL-3.0-or-later.
+static SHADOW_VIEWS: [std::sync::RwLock<Option<ShadowMap>>; SHARDS] = [const { std::sync::RwLock::new(None) }; SHARDS];
+
+/// The view of `key` (whose hash is `hash`) from the maps, made if there
+/// is none.
+#[cold]
+fn shadow_view_made(key: (usize, usize, usize), hash: usize) -> usize {
+    let shard = &SHADOW_VIEWS[hash & (SHARDS - 1)];
+    if let Some(known) = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied()) {
+        return known;
+    }
+    let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+    *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
+}
 
 /// The view of target `index` of the row at `row` for the thread whose
 /// index byte is `scaled / 16`. The title's five views of a target differ
@@ -146,12 +255,23 @@ static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, 
 /// on one thread: an added thread's is a copy of the first thread's, taken
 /// again at every use so that it follows the title's making the views anew.
 extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
-    let key = (row, scaled >> 4, index);
-    let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
-    let view = known.unwrap_or_else(|| {
-        let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
-        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
-    });
+    let thread = scaled >> 4;
+    let key = (row, thread, index);
+    let hash = hash_shadow_key(row, thread, index);
+    let view = SHADOW_TLS
+        .try_with(|table| {
+            let place = &table[hash & (SHADOW_TLS_SIZE - 1)];
+            match place.get() {
+                (known, view) if known == key && view != 0 => view,
+                _ => {
+                    let view = shadow_view_made(key, hash);
+                    place.set((key, view));
+                    view
+                }
+            }
+        })
+        // A thread that is ending, its table already gone.
+        .unwrap_or_else(|_| shadow_view_made(key, hash));
     unsafe {
         let first = *((*(row as *const usize) + index * 8) as *const usize);
         std::ptr::copy_nonoverlapping(first as *const u8, view as *mut u8, 32);
@@ -619,20 +739,105 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// The recording threads to run, if more than the build's: what
-/// `WHISKEY_SUBRENDER_WORKERS` asks for, else `most`.
-fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("WHISKEY_SUBRENDER_WORKERS") else {
+/// The recording threads `WHISKEY_SUBRENDER_WORKERS=auto` gives a title
+/// whose threads run on `processors` hardware threads: 6 on twelve or
+/// fewer (six cores of two, or the six better cores of a host with two
+/// kinds), 7 on thirteen to fifteen, 8 on sixteen or more.
+///
+/// Eight recording threads beside the title's fourteen job threads and the
+/// layer's own frame threads are more than six cores have room for, and
+/// each added thread also costs what the build's five do not: the calls
+/// out of the title for its state records and shadow views
+/// ([`track_cell`], [`shadow_view`]) and the setters run again for its
+/// elements. One added thread in place of three leaves that work to one.
+/// Never the build's five: the title's async compute stays off as with any
+/// count this module sets.
+///
+/// Ported from VODKA (skuza-oss/vodka, commit 8ae22b0), GPL-3.0-or-later:
+/// its `default_workers`, which is the default there. Here it is asked for,
+/// since it has not been measured on this tree, and an unset setting keeps
+/// giving the most the build's table has. VODKA halves the count (6 at
+/// thirteen); the steps here are the ones the setting is documented with.
+fn auto_workers(processors: usize) -> usize {
+    match processors {
+        ..=12 => BUILT + 1,
+        13..=15 => BUILT + 2,
+        _ => BUILT + 3,
+    }
+}
+
+/// The hardware threads the title's threads run on: those the placement
+/// module binds them to (`WHISKEY_CORES=fast` on a host some of whose cores
+/// are better), else all the process may run on. Not the host's count: on a
+/// host with six fast cores and eight slow ones the title has twelve.
+///
+/// The module keeps its mask to itself, so a thread made for this is bound
+/// as a title thread is (`placement::title_thread`, which leaves it alone
+/// where nothing is bound) and says what it may run on. A thread's mask is
+/// told only in answer to setting one: it is given the process's, which any
+/// thread may have, and ends. (The module counts it among the title
+/// threads it bound, in the diagnostics build's report.)
+fn title_processors() -> usize {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask, SetThreadAffinityMask};
+    let probe = std::thread::Builder::new().name("whiskey-cores".into()).spawn(|| {
+        whiskey_hle::modules::placement::title_thread();
+        let (mut process, mut system) = (0usize, 0usize);
+        // SAFETY: the pseudo-handles of this process and this thread, and
+        // two words of this frame for the masks.
+        unsafe {
+            if GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) == 0 || process == 0 {
+                return 0;
+            }
+            SetThreadAffinityMask(GetCurrentThread(), process).count_ones() as usize
+        }
+    });
+    match probe.ok().and_then(|probe| probe.join().ok()) {
+        Some(bound) if bound != 0 => bound,
+        // The host would not say (or the process spans processor groups,
+        // where it has no one mask): all it has.
+        _ => std::thread::available_parallelism().map_or(8, |n| n.get()),
+    }
+}
+
+/// The recording threads to run, if more than the build's, for what
+/// `WHISKEY_SUBRENDER_WORKERS` says (`text`; none: unset) on a build whose
+/// table has room for `most`: unset is `most`, a number from the build's
+/// five to `most` is that number (five: the title as it is), `auto` is
+/// [`auto_workers`] of `processors()` and no more than `most`, and anything
+/// else is said and leaves the title its five. `processors` is asked only
+/// for `auto`.
+fn workers(text: Option<&str>, most: usize, processors: impl FnOnce() -> usize) -> Option<usize> {
+    let Some(text) = text else {
         return (most > BUILT).then_some(most);
     };
+    if text.trim().eq_ignore_ascii_case("auto") {
+        if most <= BUILT {
+            return None;
+        }
+        let processors = processors();
+        let threads = auto_workers(processors).min(most);
+        tracing::info!(
+            "recording threads: WHISKEY_SUBRENDER_WORKERS=auto gives {threads} for the {processors} hardware threads the title's threads run on"
+        );
+        return Some(threads);
+    }
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,
         Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
         _ => {
-            tracing::warn!("recording threads: WHISKEY_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
+            tracing::warn!("recording threads: WHISKEY_SUBRENDER_WORKERS={text} is not {BUILT} to {most} or auto; the title keeps its {BUILT}");
             None
         }
     }
+}
+
+/// The recording threads to run, if more than the build's: what
+/// `WHISKEY_SUBRENDER_WORKERS`, read once, asks for ([`workers`]), else
+/// `most`.
+fn asked(most: usize) -> Option<usize> {
+    static TEXT: OnceLock<Option<String>> = OnceLock::new();
+    let text = TEXT.get_or_init(|| std::env::var("WHISKEY_SUBRENDER_WORKERS").ok());
+    workers(text.as_deref(), most, title_processors)
 }
 
 /// Gives the title in the image at `base` the recording threads
@@ -794,4 +999,131 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The three tests of the per-thread tables: ported from larp
+    // (larpcity/larp, commit c726e095), GPL-3.0-or-later.
+
+    #[test]
+    fn track_cell_tls_returns_stable_pointers_and_observes_in_place_reset() {
+        let entry = 0x1000_2040usize;
+        let p1 = track_cell(entry, BUILT, 0);
+        let p2 = track_cell(entry, BUILT, 0);
+        assert_eq!(p1, p2);
+        // SAFETY: `track_cell` returns a leaked cell.
+        unsafe { (*p1).store(0xDEAD_BEEF, Ordering::Relaxed) };
+        track_made(entry, 0);
+        // SAFETY: as above.
+        assert_eq!(unsafe { (*p2).load(Ordering::Relaxed) }, 0);
+
+        // A second thread, with a table of its own, is given the same cell.
+        let other = std::thread::spawn(move || track_cell(entry, BUILT, 0) as usize).join().unwrap();
+        assert_eq!(other, p1 as usize);
+    }
+
+    /// A record that takes another's place in a thread's table (the same
+    /// hash, cut to the table's size) does not take its cells: each keeps
+    /// its own through any number of turns, and each of the six pointers of
+    /// a record has a cell of its own.
+    #[test]
+    fn track_cell_tls_keeps_records_apart_when_they_share_a_place() {
+        let first = 0x2000_0040usize;
+        let place = |entry: usize| hash_usize(entry) & (TRACK_TLS_SIZE - 1);
+        let second = (1..).map(|k| first + k * 0x400).find(|&entry| place(entry) == place(first)).unwrap();
+        let a = track_cell(first, BUILT, 0);
+        let b = track_cell(second, BUILT, 0);
+        assert_ne!(a, b);
+        for _ in 0..3 {
+            assert_eq!(track_cell(first, BUILT, 0), a);
+            assert_eq!(track_cell(second, BUILT, 0), b);
+        }
+        let cells: std::collections::HashSet<usize> =
+            (BUILT..BUILT + 3).flat_map(|slot| [0, 1].map(|kind| track_cell(first, slot, kind) as usize)).collect();
+        assert_eq!(cells.len(), 6);
+    }
+
+    #[test]
+    fn shadow_view_tls_copies_first_view_and_reuses_slot() {
+        let mut first_view = [0u8; 32];
+        for (i, b) in first_view.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(3);
+        }
+        let first = first_view.as_mut_ptr();
+        let table = [first as usize];
+        let table_ptr = table.as_ptr() as usize;
+        let row = &table_ptr as *const usize as usize;
+        let v1 = shadow_view(row, 5 << 4, 0);
+        let v2 = shadow_view(row, 5 << 4, 0);
+        assert_eq!(v1, v2);
+        // SAFETY: `shadow_view` returns a leaked 32-byte `View`; `first` is
+        // the 32 bytes above.
+        let (copied, original) = unsafe { (std::slice::from_raw_parts(v1 as *const u8, 32), std::slice::from_raw_parts(first, 32)) };
+        assert_eq!(copied, original);
+        // Taken again at every use: the view follows the first thread's.
+        // SAFETY: the first of the 32 bytes above.
+        unsafe { first.write(0xA5) };
+        assert_eq!(shadow_view(row, 5 << 4, 0), v1);
+        // SAFETY: as above.
+        assert_eq!(unsafe { *(v1 as *const u8) }, 0xA5);
+        // Another thread's view of the same target is another view.
+        assert_ne!(shadow_view(row, 6 << 4, 0), v1);
+    }
+
+    #[test]
+    fn hash_usize_spreads_power_of_two_spaced_addresses_across_shards_and_tls() {
+        let mut shards = std::collections::HashSet::new();
+        let mut slots = std::collections::HashSet::new();
+        for i in 0..64usize {
+            let addr = 0x1_0000_0000usize + i * 4096;
+            let h = hash_usize(addr);
+            shards.insert(h & (SHARDS - 1));
+            slots.insert(h & (TRACK_TLS_SIZE - 1));
+        }
+        assert!(shards.len() >= 32, "expected wide shard spread, got {}", shards.len());
+        assert!(slots.len() >= 56, "expected wide TLS spread, got {}", slots.len());
+    }
+
+    /// `auto` by the hardware threads the title's threads run on.
+    #[test]
+    fn auto_workers_by_the_titles_processors() {
+        for (processors, threads) in [(4, 6), (8, 6), (12, 6), (13, 7), (14, 7), (15, 7), (16, 8), (24, 8), (64, 8)] {
+            assert_eq!(auto_workers(processors), threads, "{processors} hardware threads");
+        }
+    }
+
+    /// Unset and the numbers are as they were before `auto`, and do not ask
+    /// for the processors at all.
+    #[test]
+    fn workers_unset_and_numbers_are_unchanged() {
+        let never = || -> usize { panic!("only `auto` asks for the processors") };
+        assert_eq!(workers(None, 8, never), Some(8));
+        assert_eq!(workers(None, 7, never), Some(7));
+        assert_eq!(workers(None, 5, never), None);
+        assert_eq!(workers(Some("5"), 8, never), None);
+        assert_eq!(workers(Some("6"), 8, never), Some(6));
+        assert_eq!(workers(Some(" 7 "), 8, never), Some(7));
+        assert_eq!(workers(Some("8"), 8, never), Some(8));
+        // Not a count the build can have: said, and the title keeps its five.
+        for text in ["4", "9", "8", "", "many", "-1"] {
+            let most = if text == "8" { 7 } else { 8 };
+            assert_eq!(workers(Some(text), most, never), None, "{text:?} of {most}");
+        }
+    }
+
+    #[test]
+    fn workers_auto_follows_the_processors_within_the_builds_room() {
+        assert_eq!(workers(Some("auto"), 8, || 12), Some(6));
+        assert_eq!(workers(Some(" AUTO\r\n"), 8, || 14), Some(7));
+        assert_eq!(workers(Some("auto"), 8, || 16), Some(8));
+        assert_eq!(workers(Some("Auto"), 8, || 32), Some(8));
+        // No more than the build's table has room for.
+        assert_eq!(workers(Some("auto"), 7, || 32), Some(7));
+        assert_eq!(workers(Some("auto"), 6, || 14), Some(6));
+        // A build with no room keeps its five, and is not asked about.
+        assert_eq!(workers(Some("auto"), 5, || -> usize { panic!("no room: not asked") }), None);
+    }
 }
