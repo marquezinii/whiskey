@@ -882,8 +882,8 @@ pub fn on_caption(a: &App, x: i32, y: i32) -> bool {
 }
 
 fn rail_item(i: usize) -> [i32; 4] {
-    let y = BAR_H + 14 + i as i32 * 44;
-    [10, y, RAIL_W - 10, y + 40]
+    let y = BAR_H + 18 + i as i32 * 44;
+    [12, y, RAIL_W - 12, y + 40]
 }
 
 /// Where things are on the home page.
@@ -910,9 +910,12 @@ fn home(w: i32, h: i32) -> Home {
     let right = card[0] - 24;
     let note = [x, bottom - 22, right, bottom];
     let chips = [x, note[1] - 44, right, note[1] - 14];
-    let play = [x, chips[1] - 82, x + 286.min(right - x), chips[1] - 18];
+    // The name and PLAY grow with the window, so a large screen is not a small corner of type.
+    let big = (h - FIRST_SIZE.1).max(0) as f32 / (2160 - FIRST_SIZE.1) as f32;
+    let grow = |v: i32, by: f32| (v as f32 * (1.0 + by * big.min(1.0))).round() as i32;
+    let play = [x, chips[1] - 18 - grow(64, 0.5), x + grow(286, 0.6).min(right - x), chips[1] - 18];
     let tagline = [x, play[1] - 48, right, play[1] - 24];
-    let wordmark = [x - 2, tagline[1] - 70, right, tagline[1] - 10];
+    let wordmark = [x - 2, tagline[1] - 10 - grow(60, 1.2), right, tagline[1] - 10];
     Home { wordmark, tagline, play, chips, note, card, rows, played: [RAIL_W + 44, BAR_H + 14, w - 30, BAR_H + 40] }
 }
 
@@ -946,14 +949,16 @@ fn chip_places(c: &Canvas, a: &App) -> Vec<(usize, String, [i32; 4])> {
     all
 }
 
-/// The panel of a page of rows, and the part of it the rows scroll in.
+/// The column of a page of rows (its title, and under it the rows), and the part of it the rows
+/// scroll in. The column keeps to a width the eye can follow from a row's name to its control.
 fn panel(w: i32, h: i32) -> ([i32; 4], [i32; 4]) {
-    let p = [RAIL_W + 26, BAR_H + 16, w - 26, h - 26];
-    (p, [p[0], p[1] + 86, p[2], p[3] - 14])
+    let left = RAIL_W + 44;
+    let p = [left, BAR_H + 6, (w - 44).min(left + 920), h - 12];
+    (p, [p[0], p[1] + 104, p[2], p[3]])
 }
 
-const HEADING_H: i32 = 46;
-const ROW_H: i32 = 58;
+const HEADING_H: i32 = 58;
+const ROW_H: i32 = 62;
 /// A control's width, and height.
 const CONTROL_W: i32 = 236;
 const CONTROL_H: i32 = 34;
@@ -971,9 +976,11 @@ fn laid(c: &Canvas, a: &App) -> (Vec<Laid>, i32) {
     let mut all = Vec::new();
     for item in items(a, a.page) {
         let height = match &item {
+            // The first heading sits at the top, the others well below the group before them.
+            Item::Heading(_) if y == 0 => HEADING_H - 18,
             Item::Heading(_) => HEADING_H,
             Item::Row(_) => ROW_H,
-            Item::Text(text) => c.text_height(text, view[2] - view[0] - 52, 13, 400) + 28,
+            Item::Text(text) => c.text_height(text, view[2] - view[0] - 8, 13, 400) + 26,
         };
         all.push((item, y, height));
         y += height;
@@ -997,7 +1004,7 @@ pub fn scroll_room(c: &Canvas, a: &App) -> i32 {
 
 /// A row's control: its whole place, and each part a click can be on.
 fn control_places(c: &Canvas, row: &Row, at: [i32; 4]) -> Vec<(Part, [i32; 4])> {
-    let right = at[2] - 26;
+    let right = at[2] - 18;
     let mid = (at[1] + at[3]) / 2;
     let (top, bottom) = (mid - CONTROL_H / 2, mid + CONTROL_H / 2);
     let button = |label: &str, right: i32| {
@@ -1106,17 +1113,21 @@ pub fn draw_backdrop(c: &mut Canvas, size: (i32, i32), picture: Option<&crate::p
             c.fill([0, 0, w, h], 0, Paint::Down(INK_HIGH, INK), 255);
             c.light(RAIL_W + 150, h + 40, (w / 2).max(520), COPPER, 58);
             c.light(w + 60, -80, w / 2, AMBER, 20);
-            // The glass, large and faint, behind the page.
-            let tall = (h * 7 / 10).min(560);
+            // The glass, large, held up to a warm light: the amber glows where the whiskey would
+            // stand in it, and the glass itself is a faint line of cream around that light.
+            let tall = (h * 3 / 4).min(600);
             let wide = Canvas::mark_width(&MARK, tall);
-            c.mark(&MARK, w - wide + wide / 6, (h - tall) / 2 + 30, tall, CREAM, 7);
+            let (gx, gy) = (w - wide + wide / 7, BAR_H + (h - BAR_H - tall) / 3);
+            c.light(gx + wide * 9 / 20, gy + tall * 5 / 8, wide * 7 / 10, AMBER, 40);
+            c.light(gx + wide * 9 / 20, gy + tall * 5 / 8, wide * 3 / 8, AMBER_HOT, 14);
+            c.mark(&MARK, gx, gy, tall, CREAM, 15);
             c.grain(2);
         }
     }
     // The bar and the rail are darker, whatever is behind them.
     c.fade([0, 0, w, BAR_H + 30], BLACK, 150, 0, true);
     c.fill([0, 0, RAIL_W, h], 0, BLACK, if picture.is_some() { 150 } else { 70 });
-    c.fill([RAIL_W, BAR_H, RAIL_W + 1, h], 0, CREAM, 14);
+    c.fill([RAIL_W, BAR_H, RAIL_W + 1, h], 0, CREAM, 12);
 }
 
 /// How much a thing under the pointer is lit: 0 to 1, rising over a moment from when the
@@ -1159,10 +1170,10 @@ pub fn paint(c: &mut Canvas, a: &App) {
         let at = rail_item(i);
         let (here, k) = (a.page == *page, lit(a, Hit::Nav(*page)));
         if here {
-            c.fill(at, 9, CREAM, 26);
-            c.fill([at[0], at[1] + 11, at[0] + 3, at[3] - 11], 2, AMBER, 255);
+            c.fill(at, 10, Paint::Down(RAISED.mix(AMBER, 0.10), RAISED), 255);
+            c.outline(at, 10, 1.0, AMBER, 46);
         } else if k > 0.0 {
-            c.fill(at, 9, CREAM, alpha(0, 14, k));
+            c.fill(at, 10, CREAM, alpha(0, 14, k));
         }
         let colour = if here { CREAM } else { SOFT.mix(CREAM, k) };
         c.icon(page.symbol(), [at[0] + 12, at[1], at[0] + 40, at[3]], 15, if here { AMBER } else { colour });
@@ -1186,7 +1197,7 @@ pub fn paint(c: &mut Canvas, a: &App) {
         let text = format!("{} {}", tr("Update to", "Atualizar para"), release.tag);
         c.text(&text, [at[0] + 38, at[1], at[2] - 8, at[3]], 12, 600, CREAM, DT_LEFT | DT_END_ELLIPSIS);
     }
-    c.text(&format!("v{}", update::VERSION), [22, h - 38, RAIL_W - 10, h - 16], 11, 400, FAINT, DT_LEFT);
+    c.text(&format!("Whiskey {}", update::VERSION), [24, h - 38, RAIL_W - 12, h - 16], 12, 400, DIM, DT_LEFT);
 
     if a.page == Page::Home {
         paint_home(c, a);
@@ -1233,9 +1244,10 @@ fn paint_home(c: &mut Canvas, a: &App) {
         c.fill(g.play, 16, Paint::Down(AMBER_HOT.mix(WHITE, 0.10 * k), AMBER.mix(COPPER, 0.45 - 0.2 * k)), 255);
         c.outline(g.play, 16, 1.0, WHITE, 60);
         let mid = (g.play[0] + g.play[2]) / 2;
-        let text_w = c.text_width(label, 25, 800);
-        c.icon(symbol::PLAY, [mid - text_w / 2 - 34, g.play[1], mid - text_w / 2 - 4, g.play[3]], 17, ON_AMBER);
-        c.text(label, [mid - text_w / 2 + 4, g.play[1], g.play[2], g.play[3]], 25, 800, ON_AMBER, DT_LEFT);
+        let size = (g.play[3] - g.play[1]) * 25 / 64;
+        let text_w = c.text_width(label, size, 800);
+        c.icon(symbol::PLAY, [mid - text_w / 2 - size - 9, g.play[1], mid - text_w / 2 - 4, g.play[3]], size * 2 / 3, ON_AMBER);
+        c.text(label, [mid - text_w / 2 + 4, g.play[1], g.play[2], g.play[3]], size, 800, ON_AMBER, DT_LEFT);
     } else {
         c.fill(g.play, 16, RAISED, 215);
         c.outline(g.play, 16, 1.0, CREAM, 26);
@@ -1261,9 +1273,8 @@ fn paint_home(c: &mut Canvas, a: &App) {
     c.text(note, g.note, 13, 400, SOFT, DT_LEFT | DT_END_ELLIPSIS);
 
     // This PC's state, on a card.
-    c.shadow(g.card, 16, 30, 8, BLACK, 110);
-    c.fill(g.card, 16, PANEL, 226);
-    c.outline(g.card, 16, 1.0, CREAM, 22);
+    c.shadow(g.card, 14, 36, 10, BLACK, 140);
+    c.fill(g.card, 14, Paint::Down(RAISED, PANEL), 238);
     let pc = a.pc.as_ref();
     let rows: [(&str, String, Rgb, bool); 5] = [
         (
@@ -1351,15 +1362,34 @@ fn paint_home(c: &mut Canvas, a: &App) {
 fn paint_rows(c: &mut Canvas, a: &App) {
     let (w, h) = a.size;
     let (p, view) = panel(w, h);
-    c.shadow(p, 18, 34, 10, BLACK, 100);
-    c.fill(p, 18, PANEL, 232);
-    c.outline(p, 18, 1.0, CREAM, 20);
-    c.text(a.page.name(), [p[0] + 28, p[1] + 18, p[2] - 28, p[1] + 52], 24, 700, CREAM, DT_LEFT);
-    c.text(a.page.about(), [p[0] + 28, p[1] + 52, p[2] - 28, p[1] + 74], 13, 400, DIM, DT_LEFT | DT_END_ELLIPSIS);
-    c.fill([p[0] + 28, view[1] - 1, p[2] - 28, view[1]], 0, CREAM, 16);
+    c.text(a.page.name(), [p[0], p[1] + 20, p[2], p[1] + 58], 30, 700, CREAM, DT_LEFT);
+    c.text(a.page.about(), [p[0], p[1] + 58, p[2], p[1] + 80], 14, 400, SOFT, DT_LEFT | DT_END_ELLIPSIS);
 
     let (laid, tall) = laid(c, a);
+    let scroll = a.scroll[a.page.index()];
     c.clip(view);
+    // The rows of a section stand together on one surface, a hairline between each two.
+    let mut i = 0;
+    while i < laid.len() {
+        if !matches!(laid[i].item, Item::Row(_)) {
+            i += 1;
+            continue;
+        }
+        let first = i;
+        while i < laid.len() && matches!(laid[i].item, Item::Row(_)) {
+            i += 1;
+        }
+        let (top, bottom) = (laid[first].at[1], laid[i - 1].at[3]);
+        if bottom <= view[1] || top >= view[3] {
+            continue;
+        }
+        let group = [p[0], top, p[2], bottom];
+        c.fill(group, 12, PANEL, 236);
+        c.outline(group, 12, 1.0, CREAM, 17);
+        for l in &laid[first + 1..i] {
+            c.fill([p[0] + 20, l.at[1], p[2] - 20, l.at[1] + 1], 0, CREAM, 13);
+        }
+    }
     for l in &laid {
         if l.at[3] <= view[1] || l.at[1] >= view[3] {
             continue;
@@ -1367,31 +1397,34 @@ fn paint_rows(c: &mut Canvas, a: &App) {
         let at = l.at;
         match &l.item {
             Item::Heading(text) => {
-                c.text(&text.to_uppercase(), [at[0] + 28, at[1] + 18, at[2] - 28, at[3] - 4], 11, 700, AMBER, DT_LEFT);
+                c.text(text, [at[0] + 2, at[3] - 32, at[2], at[3] - 8], 16, 600, CREAM, DT_LEFT);
             }
             Item::Text(text) => {
-                c.text(text, [at[0] + 28, at[1] + 14, at[2] - 24, at[3]], 13, 400, DIM, DT_LEFT | DT_WORDBREAK);
+                c.text(text, [at[0] + 2, at[1] + 12, at[2] - 4, at[3]], 13, 400, SOFT, DT_LEFT | DT_WORDBREAK);
             }
             Item::Row(row) => paint_row(c, a, row, at),
         }
     }
     c.unclip();
+    // Once the rows are scrolled, a shade under the title shows there is more above.
+    if scroll > 0 {
+        c.fade([p[0] - 8, view[1], p[2] + 8, view[1] + 18], BLACK, 120, 0, true);
+    }
     // How far down the rows are, where they do not all fit.
     let room = view[3] - view[1];
     if tall > room {
-        let scroll = a.scroll[a.page.index()].clamp(0, tall - room);
+        let scroll = scroll.clamp(0, tall - room);
         let thumb = (room * room / tall).max(28);
         let top = view[1] + (room - thumb) * scroll / (tall - room);
-        c.fill([p[2] - 9, top, p[2] - 5, top + thumb], 2, CREAM, 50);
+        c.fill([p[2] + 14, top, p[2] + 18, top + thumb], 2, CREAM, 56);
     }
     // What was just done, at the foot of the page.
     if !a.note.is_empty() {
         let text_w = c.text_width(&a.note, 13, 600).min(p[2] - p[0] - 80);
         let mid = (p[0] + p[2]) / 2;
         let at = [mid - text_w / 2 - 20, p[3] - 54, mid + text_w / 2 + 20, p[3] - 18];
-        c.shadow(at, 18, 22, 6, BLACK, 150);
-        c.fill(at, 18, RAISED, 250);
-        c.outline(at, 18, 1.0, AMBER, 90);
+        c.shadow(at, 18, 22, 6, BLACK, 170);
+        c.fill(at, 18, RAISED, 252);
         c.text(&a.note, [at[0] + 16, at[1], at[2] - 16, at[3]], 13, 600, CREAM, DT_CENTER | DT_END_ELLIPSIS);
     }
 }
@@ -1400,24 +1433,24 @@ fn paint_row(c: &mut Canvas, a: &App, row: &Row, at: [i32; 4]) {
     let places = control_places(c, row, at);
     let over = places.iter().any(|(part, _)| a.hover == Some(Hit::Row(row.id, *part)));
     if over {
-        c.fill([at[0] + 14, at[1] + 3, at[2] - 14, at[3] - 3], 10, CREAM, 10);
+        c.fill([at[0] + 5, at[1] + 4, at[2] - 5, at[3] - 4], 9, CREAM, 9);
     }
-    let left = places.iter().map(|(_, p)| p[0]).min().unwrap_or(at[2] - 26);
+    let left = places.iter().map(|(_, p)| p[0]).min().unwrap_or(at[2] - 18);
     let text_right = match &row.control {
-        Control::Value(v) if !v.is_empty() => at[2] - 26 - c.text_width(v, 13, 600) - 16,
+        Control::Value(v) if !v.is_empty() => at[2] - 18 - c.text_width(v, 13, 600) - 16,
         _ => left - 18,
     };
     let (name, hint) = if row.enabled { (CREAM, DIM) } else { (DIM, FAINT) };
     if row.alert {
         let mid = (at[1] + at[3]) / 2;
-        c.fill([at[0] + 14, mid - 3, at[0] + 20, mid + 3], 3, AMBER, 255);
+        c.fill([at[0] + 8, mid - 3, at[0] + 14, mid + 3], 3, AMBER, 255);
     }
     if row.hint.is_empty() {
-        c.text(&row.name, [at[0] + 28, at[1], text_right, at[3]], 14, 600, name, DT_LEFT | DT_END_ELLIPSIS);
+        c.text(&row.name, [at[0] + 20, at[1], text_right, at[3]], 14, 600, name, DT_LEFT | DT_END_ELLIPSIS);
     } else {
-        c.text(&row.name, [at[0] + 28, at[1] + 9, text_right, at[1] + 31], 14, 600, name, DT_LEFT | DT_END_ELLIPSIS);
+        c.text(&row.name, [at[0] + 20, at[1] + 10, text_right, at[1] + 32], 14, 600, name, DT_LEFT | DT_END_ELLIPSIS);
         let format = if matches!(row.id, Id::GameFolder | Id::OpenFolder) { DT_PATH_ELLIPSIS } else { DT_END_ELLIPSIS };
-        c.text(&row.hint, [at[0] + 28, at[1] + 30, text_right, at[1] + 50], 12, 400, hint, DT_LEFT | format);
+        c.text(&row.hint, [at[0] + 20, at[1] + 32, text_right, at[1] + 52], 12, 400, hint, DT_LEFT | format);
     }
     let k = |part: Part| lit(a, Hit::Row(row.id, part));
     let place = |part: Part| places.iter().find(|(p, _)| *p == part).map(|(_, at)| *at);
@@ -1479,7 +1512,7 @@ fn paint_row(c: &mut Canvas, a: &App, row: &Row, at: [i32; 4]) {
             }
         }
         Control::Value(value) => {
-            c.text(value, [text_right + 8, at[1], at[2] - 26, at[3]], 13, 600, SOFT, DT_RIGHT | DT_END_ELLIPSIS);
+            c.text(value, [text_right + 8, at[1], at[2] - 18, at[3]], 13, 600, SOFT, DT_RIGHT | DT_END_ELLIPSIS);
         }
     }
 }
@@ -1502,7 +1535,9 @@ pub fn intro_place(a: &App, showing: &crate::Showing) -> ([i32; 4], [i32; 4]) {
 /// place, its heading, its lines coming in one after the other, and its button.
 fn paint_intro(c: &mut Canvas, a: &App, showing: &crate::Showing) {
     let (pw, ph) = a.size;
-    let (kicker, title, subtitle, items) = intro::content(showing.kind);
+    let (_, title, subtitle, items) = intro::content(showing.kind);
+    // The version it is about, beside the title, in place of a label above it.
+    let kicker = format!("v{}", update::VERSION);
     let ms = |since: std::time::Instant| since.elapsed().as_secs_f32() * 1000.0;
     let k = intro::look(ms(showing.began), items.len(), showing.closing.map(ms));
     if k.dim <= 0.0 {
@@ -1519,13 +1554,15 @@ fn paint_intro(c: &mut Canvas, a: &App, showing: &crate::Showing) {
     c.shadow(card, 18, 40, 12, BLACK, (k.card * 150.0) as u8);
     c.fill(card, 18, PANEL, (k.card * 250.0) as u8);
     c.outline(card, 18, 1.0, CREAM, (k.card * 26.0) as u8);
-    c.fill([x + 32, y + 1, x + 96, y + 4], 2, AMBER, (k.card * 255.0) as u8);
     // The heading settles 10 down into place.
     let lift = ((1.0 - k.heading) * 10.0).round() as i32;
     let left = DT_LEFT | DT_END_ELLIPSIS;
-    c.text(kicker, [x + 32, y + 24 + lift, x + w - 32, y + 42 + lift], 12, 800, ink(AMBER, k.heading), left);
-    c.text(title, [x + 32, y + 44 + lift, x + w - 32, y + 80 + lift], 26, 700, ink(CREAM, k.heading), left);
-    c.text(subtitle, [x + 32, y + 82 + lift, x + w - 32, y + 102 + lift], 13, 400, ink(SOFT, k.heading), left);
+    let chip_w = c.text_width(&kicker, 12, 600) + 22;
+    let chip = [x + w - 32 - chip_w, y + 34 + lift, x + w - 32, y + 58 + lift];
+    c.fill(chip, 12, ink(AMBER, k.heading * 0.16), 255);
+    c.text(&kicker, chip, 12, 600, ink(AMBER, k.heading), DT_CENTER);
+    c.text(title, [x + 32, y + 28 + lift, chip[0] - 12, y + 66 + lift], 26, 700, ink(CREAM, k.heading), left);
+    c.text(subtitle, [x + 32, y + 72 + lift, x + w - 32, y + 94 + lift], 14, 400, ink(SOFT, k.heading), left);
     for (i, (item, &share)) in items.iter().zip(&k.items).enumerate() {
         if share <= 0.0 {
             continue;

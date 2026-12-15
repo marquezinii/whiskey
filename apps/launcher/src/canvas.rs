@@ -100,10 +100,22 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
+/// Whether Windows has Segoe UI Variable (Windows 11 does; Windows 10 has Segoe UI alone).
+fn variable_face() -> bool {
+    static THERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *THERE.get_or_init(|| {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        std::path::Path::new(&root).join("Fonts").join("SegUIVar.ttf").is_file()
+    })
+}
+
 fn font(face: Face, px: i32, weight: i32) -> HFONT {
     FONTS.with(|fonts| {
         *fonts.borrow_mut().entry((face, px, weight)).or_insert_with(|| {
             let name = wide(match face {
+                // Windows 11's own face, cut for text and for display sizes, where it is there.
+                Face::Text if variable_face() && px >= 26 => "Segoe UI Variable Display",
+                Face::Text if variable_face() => "Segoe UI Variable Text",
                 Face::Text => "Segoe UI",
                 Face::Icons => "Segoe MDL2 Assets",
             });
