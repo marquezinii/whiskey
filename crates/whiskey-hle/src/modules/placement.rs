@@ -50,6 +50,10 @@
 //!   traces.) A host that cannot give each console processor
 //!   a core of its own gets no placement.
 //! - `free`: nothing is bound and no mask is passed on.
+//!
+//! `WHISKEY_TITLE_PRIORITY_MAX` (off unless asked for) caps the priorities
+//! the title gives its threads, on hosts with few processors
+//! ([`SetThreadPriority`]).
 #![allow(non_snake_case)]
 // Title code calls this through its import table, passing pointers the real
 // API would trust.
@@ -229,6 +233,8 @@ fn mode() -> Mode {
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
+    // (It does nothing unless the cap is asked for by turns.)
+    whiskey_gpu::list::on_priority_line(priority_line);
     if bound_to().is_some() {
         whiskey_gpu::on_frame_thread(frame_thread);
         #[cfg(feature = "diagnostics")]
@@ -499,6 +505,233 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
+/// What `WHISKEY_TITLE_PRIORITY_MAX` asks for ([`SetThreadPriority`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Cap {
+    /// The title's priorities are passed on as it asks (unset, `0`, `off`,
+    /// `false`, blank): what a run without the setting does.
+    Off,
+    /// Capped at [`CAP`] for the run (`1`, `on`, `above`).
+    On,
+    /// Capped and not, by turns, at every frame-rate line of the log (`ab`).
+    Ab,
+}
+
+/// [`Cap`] for a value of `WHISKEY_TITLE_PRIORITY_MAX` (`None`: not set),
+/// whatever its case and with the blanks around it left out; `None` for a
+/// value that is none of the words, which the caller says and reads as off.
+fn cap_of(value: Option<&str>) -> Option<Cap> {
+    let Some(value) = value else { return Some(Cap::Off) };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "off" | "false" => Some(Cap::Off),
+        "1" | "on" | "above" => Some(Cap::On),
+        "ab" => Some(Cap::Ab),
+        _ => None,
+    }
+}
+
+/// The highest priority a title thread is given while the cap holds:
+/// `THREAD_PRIORITY_ABOVE_NORMAL`.
+const CAP: i32 = 1;
+
+/// `THREAD_PRIORITY_TIME_CRITICAL`: from it up, what the title asks is
+/// passed on whatever the cap (the background modes' values are above it).
+const TIME_CRITICAL: i32 = 15;
+
+/// The most logical processors the title's threads may run on for the cap
+/// to hold: the processors it was measured on (six cores of two threads).
+const CAP_MOST_PROCESSORS: usize = 12;
+
+/// What the title asks for, `asked`, under the cap: a priority above [`CAP`]
+/// and under [`TIME_CRITICAL`] is [`CAP`]; the rest as asked (time-critical,
+/// the audio's; idle and the low ones; the background modes).
+fn capped(asked: i32) -> i32 {
+    if asked > CAP && asked < TIME_CRITICAL { CAP } else { asked }
+}
+
+/// Whether the cap holds now, for `cap` at `ab` phase `phase`.
+fn capping(cap: Cap, phase: bool) -> bool {
+    match cap {
+        Cap::Off => false,
+        Cap::On => true,
+        Cap::Ab => phase,
+    }
+}
+
+/// The cap asked for, where it can hold: off on a host whose title threads
+/// run on more than [`CAP_MOST_PROCESSORS`] logical processors (said). Read
+/// once, at the title's first `SetThreadPriority`, after [`start`] has bound
+/// what it binds.
+fn cap() -> Cap {
+    static CAP_ASKED: OnceLock<Cap> = OnceLock::new();
+    *CAP_ASKED.get_or_init(|| {
+        let value = std::env::var("WHISKEY_TITLE_PRIORITY_MAX").ok();
+        let asked = cap_of(value.as_deref()).unwrap_or_else(|| {
+            tracing::warn!(
+                "thread priority: WHISKEY_TITLE_PRIORITY_MAX={} is none of 0, off, 1, on, above and ab; the title's \
+                 priorities are passed on as it asks",
+                value.as_deref().unwrap_or_default()
+            );
+            Cap::Off
+        });
+        if asked == Cap::Off {
+            return Cap::Off;
+        }
+        let processors = bound_to()
+            .map(|mask| mask.count_ones() as usize)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(usize::MAX, |n| n.get()));
+        if processors > CAP_MOST_PROCESSORS {
+            tracing::info!(
+                processors,
+                "thread priority: WHISKEY_TITLE_PRIORITY_MAX asks for a cap, but the title's threads run on more than \
+                 {CAP_MOST_PROCESSORS} logical processors; their priorities are passed on as the title asks"
+            );
+            return Cap::Off;
+        }
+        tracing::info!(
+            processors,
+            ab = asked == Cap::Ab,
+            "thread priority: the title's threads are given ABOVE_NORMAL at most (time-critical passed on){} \
+             (WHISKEY_TITLE_PRIORITY_MAX)",
+            if asked == Cap::Ab { ", by turns at every frame-rate line of the log" } else { "" }
+        );
+        if asked == Cap::Ab
+            && std::env::var("WHISKEY_RECORD_PRIORITY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("ab"))
+        {
+            tracing::warn!(
+                "thread priority: WHISKEY_RECORD_PRIORITY=ab turns at the same lines; the two together tell neither \
+                 apart"
+            );
+        }
+        asked
+    })
+}
+
+/// `WHISKEY_TITLE_PRIORITY_MAX=ab`: whether the cap holds until the next
+/// frame-rate line.
+static PHASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// With `ab`, the title's threads that asked for a priority the cap changes:
+/// a handle of ours to each (a duplicate of the title's, so it stays valid
+/// whatever the title closes), its thread's id, and the priority it asked
+/// for last. At each turn ([`priority_line`]) each is given what the phase
+/// says. A thread that asks for one the cap leaves alone is dropped.
+static ASKED: Mutex<Vec<(usize, u32, i32)>> = Mutex::new(Vec::new());
+
+/// Title calls the cap changed, since the start.
+static CAPPED: AtomicU64 = AtomicU64::new(0);
+
+/// `GetExitCodeThread`'s value for a thread that still runs
+/// (`STILL_ACTIVE`).
+const STILL_ACTIVE: u32 = 259;
+
+/// Notes, for `ab`, that the title asked `asked` for `thread`.
+fn note_asked(thread: *mut c_void, asked: i32) {
+    let get_id = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32);
+    let id = get_id(thread);
+    if id == 0 {
+        return;
+    }
+    let close = host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32);
+    let mut noted = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    let at = noted.iter().position(|&(_, t, _)| t == id);
+    if capped(asked) == asked {
+        if let Some(at) = at {
+            let (handle, ..) = noted.swap_remove(at);
+            close(handle as *mut c_void);
+        }
+        return;
+    }
+    if let Some(at) = at {
+        // The same id may be a new thread's, the noted one gone: its handle
+        // is taken again.
+        let exit = host!("kernel32.dll", "GetExitCodeThread": extern "system" fn(*mut c_void, *mut u32) -> i32);
+        let mut code = 0u32;
+        if exit(noted[at].0 as *mut c_void, &mut code) != 0 && code == STILL_ACTIVE {
+            noted[at].2 = asked;
+            return;
+        }
+        let (handle, ..) = noted.swap_remove(at);
+        close(handle as *mut c_void);
+    }
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let duplicate = host!("kernel32.dll", "DuplicateHandle": extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *mut *mut c_void, u32, i32, u32) -> i32);
+    /// `DUPLICATE_SAME_ACCESS`: what the title's handle may do, which is
+    /// to set the priority (it just did).
+    const SAME_ACCESS: u32 = 2;
+    let mut ours: *mut c_void = std::ptr::null_mut();
+    if duplicate(process, thread, process, &mut ours, 0, 0, SAME_ACCESS) != 0 && !ours.is_null() {
+        noted.push((ours as usize, id, asked));
+    }
+}
+
+/// At each frame-rate line of the log (`whiskey_gpu::list::on_priority_line`),
+/// with `ab`: says how the title's threads ran over the frames of the line
+/// above, turns the cap for the next ones, and gives each noted thread what
+/// that says. Threads that have ended are dropped.
+fn priority_line() {
+    if cap() != Cap::Ab {
+        return;
+    }
+    let was = PHASE.fetch_xor(true, Relaxed);
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    let exit = host!("kernel32.dll", "GetExitCodeThread": extern "system" fn(*mut c_void, *mut u32) -> i32);
+    let close = host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32);
+    let mut noted = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    noted.retain(|&(handle, _, asked)| {
+        let mut code = 0u32;
+        if exit(handle as *mut c_void, &mut code) == 0 || code != STILL_ACTIVE {
+            close(handle as *mut c_void);
+            return false;
+        }
+        set(handle as *mut c_void, if was { asked } else { capped(asked) });
+        true
+    });
+    tracing::info!(
+        threads = noted.len(),
+        capped_calls = CAPPED.load(Relaxed),
+        "thread priority (WHISKEY_TITLE_PRIORITY_MAX=ab): {} over the frames of the line above, {} from now",
+        if was { "capped at ABOVE_NORMAL" } else { "as the title asked" },
+        if was { "as the title asked" } else { "capped at ABOVE_NORMAL" },
+    );
+}
+
+/// The title's `SetThreadPriority`. With `WHISKEY_TITLE_PRIORITY_MAX` on a
+/// host of [`CAP_MOST_PROCESSORS`] logical processors or fewer, a priority
+/// above `ABOVE_NORMAL` and under time-critical is given as `ABOVE_NORMAL`
+/// ([`capped`]); otherwise the host's call as it is.
+///
+/// The title runs its fourteen job threads at `HIGHEST` and the threads that
+/// record its lists at `NORMAL` (`whiskey_gpu`'s `WHISKEY_RECORD_PRIORITY`,
+/// which raises the recording threads, has the numbers). On the console
+/// each has a processor of its own; on a host with fewer, any ready job
+/// thread goes first, and the recording, the submission and the layer's
+/// threads the frame waits for wait behind it. The cap takes the other side
+/// of that contest: the job threads come down to where the recording
+/// threads, raised or not, are not always last. victory-bogdy (V1.6,
+/// `BOGDY_TITLE_PRIORITY_MAX`, from MiniXS pull request 501; both
+/// GPL-3.0-or-later) measured frames over 50 ms in 2% of a 4-minute run
+/// against 13 to 28% without it, on its own tree; it has not been measured
+/// on this one, which is why it is asked for. Written anew from the idea.
+///
+/// What it changes and the console does not: the title's own
+/// `GetThreadPriority` reads the capped value back.
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    let cap = cap();
+    if cap == Cap::Off {
+        return set(thread, priority);
+    }
+    if cap == Cap::Ab {
+        note_asked(thread, priority);
+    }
+    let given = if capping(cap, PHASE.load(Relaxed)) { capped(priority) } else { priority };
+    if given != priority && CAPPED.fetch_add(1, Relaxed) == 0 {
+        tracing::debug!(asked = priority, given, "thread priority: a title thread's priority is capped (said once)");
+    }
+    set(thread, given)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "placement",
@@ -508,6 +741,62 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
+            hle_export!(SetThreadPriority),
+        ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cap_is_asked_for_and_off_unless_said() {
+        for (value, cap) in [
+            (None, Some(Cap::Off)),
+            (Some(""), Some(Cap::Off)),
+            (Some(" "), Some(Cap::Off)),
+            (Some("0"), Some(Cap::Off)),
+            (Some("OFF"), Some(Cap::Off)),
+            (Some("false"), Some(Cap::Off)),
+            (Some("1"), Some(Cap::On)),
+            (Some(" on "), Some(Cap::On)),
+            (Some("Above\r\n"), Some(Cap::On)),
+            (Some("ab"), Some(Cap::Ab)),
+            (Some("AB "), Some(Cap::Ab)),
+            // Not a word of the setting: said by the caller, read as off.
+            (Some("2"), None),
+            (Some("highest"), None),
+            (Some("yes"), None),
+        ] {
+            assert_eq!(cap_of(value), cap, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn only_priorities_between_above_normal_and_time_critical_are_capped() {
+        // HIGHEST, and the console's levels between it and time-critical.
+        for high in [2, 3, 6, 14] {
+            assert_eq!(capped(high), CAP, "{high}");
+        }
+        // Time-critical (the audio's), idle, the low ones and normal pass.
+        for kept in [15, -15, -2, -1, 0, 1] {
+            assert_eq!(capped(kept), kept, "{kept}");
+        }
+        // The background modes, and the error value, are no priorities.
+        for mode in [0x10000, 0x20000, i32::MAX] {
+            assert_eq!(capped(mode), mode, "{mode:#x}");
+        }
+    }
+
+    #[test]
+    fn ab_caps_by_turns_and_on_always() {
+        assert!(!capping(Cap::Off, true) && !capping(Cap::Off, false));
+        assert!(capping(Cap::On, true) && capping(Cap::On, false));
+        assert!(capping(Cap::Ab, true) && !capping(Cap::Ab, false));
     }
 }

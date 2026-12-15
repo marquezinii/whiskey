@@ -1079,6 +1079,18 @@ fn recording_priority() {
     });
 }
 
+/// What else turns at each frame-rate line of the log beside
+/// [`record_priority_line`], in every build: `whiskey-hle` placement's
+/// `WHISKEY_TITLE_PRIORITY_MAX=ab`, the other side of the same contest for
+/// the processors.
+static ON_PRIORITY_LINE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Sets what runs at each frame-rate line of the log beside the recording
+/// threads' `ab` ([`ON_PRIORITY_LINE`]); a second call changes nothing.
+pub fn on_priority_line(line: fn()) {
+    let _ = ON_PRIORITY_LINE.set(line);
+}
+
 /// `WHISKEY_RECORD_PRIORITY=ab`: whether the recording threads run raised
 /// until the next frame-rate line.
 static RECORD_PRIORITY_PHASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -1108,6 +1120,9 @@ fn record_priority_wanted(mode: u8, phase: bool) -> bool {
 /// Ported from larp (larpcity/larp, commit 79a3a467), GPL-3.0-or-later.
 #[allow(dead_code)]
 pub(crate) fn record_priority_line() {
+    if let Some(line) = ON_PRIORITY_LINE.get() {
+        line();
+    }
     if crate::perf_flags::record_priority_if_read() != 2 {
         return;
     }
