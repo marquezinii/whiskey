@@ -17,6 +17,9 @@ pub struct Asset {
     pub name: String,
     pub url: String,
     pub size: u64,
+    /// The SHA-256 GitHub gives for the file, as 64 lower-case hexadecimal digits; empty
+    /// where it gives none.
+    pub digest: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +52,13 @@ impl Release {
                     name: a.get("name").text()?.to_owned(),
                     url: a.get("browser_download_url").text()?.to_owned(),
                     size: a.get("size").number().unwrap_or(0.0) as u64,
+                    digest: a
+                        .get("digest")
+                        .text()
+                        .and_then(|d| d.strip_prefix("sha256:"))
+                        .map(str::to_ascii_lowercase)
+                        .filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .unwrap_or_default(),
                 })
             })
             .collect();
@@ -81,6 +91,7 @@ impl Release {
                                 ("name", Json::Text(a.name.clone())),
                                 ("browser_download_url", Json::Text(a.url.clone())),
                                 ("size", Json::Number(a.size as f64)),
+                                ("digest", Json::Text(if a.digest.is_empty() { String::new() } else { format!("sha256:{}", a.digest) })),
                             ])
                         })
                         .collect(),
@@ -198,10 +209,13 @@ mod tests {
         let answer = r#"{"tag_name":"v0.2.0","name":"Whiskey 0.2.0","draft":false,"prerelease":false,
             "published_at":"2026-12-15T10:00:00Z","body":"notes","html_url":"https://github.com/o/r/releases/tag/v0.2.0",
             "assets":[{"name":"Whiskey-Setup-0.2.0.exe","size":100,"browser_download_url":"https://github.com/o/r/a.exe"},
-                      {"name":"whiskey-v0.2.0-windows-x64.zip","size":200,"browser_download_url":"https://github.com/o/r/a.zip"}]}"#;
+                      {"name":"whiskey-v0.2.0-windows-x64.zip","size":200,"browser_download_url":"https://github.com/o/r/a.zip",
+                       "digest":"sha256:9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08"}]}"#;
         let release = Release::read(&Json::parse(answer).unwrap()).unwrap();
         assert_eq!((release.tag.as_str(), release.day.as_str(), release.assets.len()), ("v0.2.0", "2026-12-15", 2));
         assert_eq!(release.asset(|n| n.ends_with(".zip")).map(|a| a.size), Some(200));
+        assert_eq!(release.assets[0].digest, "", "a file without a digest has none");
+        assert_eq!(release.assets[1].digest, "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08");
         assert_eq!(Release::read(&release.write()), Some(release));
         assert_eq!(Release::read(&Json::parse(r#"{"tag_name":"v1","draft":true}"#).unwrap()), None, "a draft is not a release");
     }

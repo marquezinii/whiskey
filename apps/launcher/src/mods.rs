@@ -493,6 +493,14 @@ pub fn install(mods: &Mods, entry: &Entry, release: &Release, here: &Path, progr
         if asset.size > 0 && std::fs::metadata(&archive).map_or(0, |m| m.len()) != asset.size {
             return Err(format!("{} is not the size its release says", asset.name));
         }
+        // The file is the one its author uploaded: GitHub's own SHA-256 of it, which every
+        // release made since mid-2025 carries. One without is not installed.
+        if asset.digest.is_empty() {
+            return Err(format!("GitHub gives no SHA-256 for {}: it is not installed", asset.name));
+        }
+        if crate::libraries::sha256_file(&archive)? != asset.digest {
+            return Err(format!("{} is not the file its release lists (SHA-256): it is not installed", asset.name));
+        }
         progress(tr("unpacking", "extraindo").to_owned());
         // Windows' tar leaves out of an archive any path that would land outside the folder.
         let status = std::process::Command::new(system_tool("tar.exe"))
@@ -634,6 +642,7 @@ mod tests {
             name: name.to_owned(),
             url: format!("https://github.com/{repository}/releases/download/v1/{name}"),
             size: 1,
+            digest: String::new(),
         };
         let release = |assets: Vec<Asset>| Release {
             tag: "v1".to_owned(),

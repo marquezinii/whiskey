@@ -525,7 +525,8 @@ fn ask_github(forced: bool) {
 /// so and nothing else is under way.
 fn update_mods() {
     let due: Vec<&'static mods::Entry> = app(|a| {
-        if !a.options.update_mods || a.running || a.mods.busy.is_some() {
+        // Only where the user lets the launcher ask GitHub at all, and only mods they installed.
+        if !a.options.update_mods || !a.options.check_updates || a.running || a.mods.busy.is_some() {
             return Vec::new();
         }
         mods::CATALOG.iter().filter(|e| e.installs() && a.mods.state(e).update_ready()).collect()
