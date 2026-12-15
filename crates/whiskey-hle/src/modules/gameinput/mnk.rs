@@ -589,6 +589,10 @@ fn lock_sprint() -> MutexGuard<'static, Sprint> {
 /// The cursor is hidden over the game's window because a pad was pressed;
 /// the next move of the mouse shows it.
 static PAD_CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+/// The cursor was hidden for a pad and not shown since: the next
+/// WM_SETCURSOR over the client area puts the arrow back itself, for a
+/// window whose class has no cursor of its own to restore.
+static PAD_CURSOR_BACK: AtomicBool = AtomicBool::new(false);
 
 /// Whether the cursor stays hidden after a poll: `pad` pressed something
 /// anew, `keyboard` a key or a binding was pressed anew, `free` the F10 menu
@@ -681,9 +685,20 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
         if lparam == wm::HTCLIENT as isize && !MENU_OPEN.load(Relaxed) && unsafe { wm::GetForegroundWindow() } == hwnd {
             // SAFETY: a plain Win32 call on the window's thread.
             unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            PAD_CURSOR_BACK.store(true, Relaxed);
             return Some(1);
         }
         PAD_CURSOR_HIDDEN.store(false, Relaxed);
+    }
+    if message == wm::WM_SETCURSOR
+        && (lparam & 0xFFFF) as u32 == wm::HTCLIENT
+        && !PAD_CURSOR_HIDDEN.load(Relaxed)
+        && PAD_CURSOR_BACK.swap(false, Relaxed)
+    {
+        // The arrow back, then on to the window and mouse and keyboard's own,
+        // which may set another (or none, while the look holds the mouse).
+        // SAFETY: plain Win32 calls on the window's thread; a system cursor.
+        unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
     }
     if !enabled() {
         return None;
