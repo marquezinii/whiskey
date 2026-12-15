@@ -118,6 +118,11 @@ publishes that version's section as the release's notes. The format follows
   which two folders of the cache can be excluded from Microsoft Defender's scan if you wish
   (`cache\shaders` and `cache\pipelines`, not the whole cache), with buttons that open the cache
   folder and Windows Security. The launcher adds no exclusion itself.
+- *Controller › Accessibility*, both off unless chosen: *Swap A/B and X/Y* (as on a Nintendo
+  pad; a PlayStation pad keeps its own buttons), and *Stick response*: *Smooth* eases small moves
+  of both sticks in play, *Smooth aim only* of the right stick, for fine aim or hands that shake;
+  a full push stays full, and the game's menus, map, pause and weapon wheel get the sticks as
+  read.
 
 > Ideas from VODKA's open pull requests, written again for Whiskey. Built and unit-tested; **not
 > yet played in the game**.

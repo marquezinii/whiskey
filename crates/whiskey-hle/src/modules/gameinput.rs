@@ -26,7 +26,7 @@ use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,7 @@ pub(crate) mod menumouse;
 pub(crate) mod mnk;
 pub mod playstation;
 mod ps5_trigger;
+mod sticks;
 mod touchpad;
 use autohid::{AutoHid, MotorTarget, host_activity, joined_input, motor_updates, select_host_pads};
 use feedback::{Feedback, Motors};
@@ -274,6 +275,39 @@ fn only_a_new_press_is_taking_up_the_keyboard() {
     assert!(!held.newly_pressed(&[key(0x42)], true));
     assert!(!held.newly_pressed(&[], false));
     assert!(held.newly_pressed(&[], true));
+}
+
+/// Whether A and B, and X and Y, change places on the host's pads
+/// (`WHISKEY_SWAP_FACE_BUTTONS=1`, the launcher's Controller page), read
+/// once: for a player used to the other side's confirm and cancel, or a pad
+/// laid out as Nintendo's. A PlayStation pad keeps its own: its symbols are
+/// not letters. Off unless chosen; the idea is VODKA's open pull request
+/// #2733 (skuza-oss/vodka, GPL-3.0-or-later).
+fn face_swap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("WHISKEY_SWAP_FACE_BUTTONS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("pads: A and B, and X and Y, change places (WHISKEY_SWAP_FACE_BUTTONS)");
+        }
+        on
+    })
+}
+
+/// `buttons` with A and B, and X and Y, in each other's places.
+fn swap_face_buttons(buttons: u32) -> u32 {
+    (buttons & !(A | B | X | Y)) | ((buttons & (A | X)) << 1) | ((buttons & (B | Y)) >> 1)
+}
+
+#[test]
+fn the_face_buttons_change_places_and_the_rest_stay() {
+    assert_eq!(swap_face_buttons(A), B);
+    assert_eq!(swap_face_buttons(B), A);
+    assert_eq!(swap_face_buttons(X), Y);
+    assert_eq!(swap_face_buttons(Y), X);
+    assert_eq!(swap_face_buttons(A | Y | MENU | LEFT_SHOULDER), B | X | MENU | LEFT_SHOULDER);
+    assert_eq!(swap_face_buttons(swap_face_buttons(0xFFFF)), 0xFFFF);
+    assert_eq!(swap_face_buttons(0), 0);
 }
 
 /// A pad of the host's (not the script, not the keyboard) has pressed
@@ -872,6 +906,14 @@ impl Hub {
             }
             auto.motor_targets(mode, &pads, reports, &mut targets);
         }
+        // After the routing and the motors, which go by the pads as they are.
+        if face_swap() {
+            for (pad, _) in pads.iter_mut().zip(ps_slots).filter(|(_, ps)| !ps) {
+                if let Some(pad) = pad {
+                    pad.buttons = swap_face_buttons(pad.buttons);
+                }
+            }
+        }
         let activity = host_activity(&pads, &ps_slots);
         let hid = reports.first().map(|&(_, pad)| pad);
         if let Some(input) = select_host_pads(mode, &mut pads, activity, hid) {
@@ -887,6 +929,8 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let (pad, keys) = held_at_menu(menu_input(joined_input(mode, &pads, hid), perf_key(keys)));
+        // After the menu over the game has read the sticks as they are, before the keyboard's.
+        let pad = sticks::shaped(pad, || if f10_open() { Some(true) } else { crate::mouselook::pad_chooses() });
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
         self.deliver(events);

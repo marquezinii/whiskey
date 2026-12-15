@@ -56,6 +56,10 @@ const DEFAULT_SENS: f32 = 0.0015;
 const STALE_US: u64 = 100_000;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The title's image when it is [`BUILD`], whether or not mouse and keyboard
+/// is on: what tells the title's menus from play for the pads
+/// ([`pad_chooses`]). Only offsets the look already reads.
+static SCREENS: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
@@ -92,6 +96,9 @@ pub fn installed() -> bool {
 /// `NativeAim` not off and the image (`blake3_hex`) is [`BUILD`]. Call
 /// before the title runs.
 pub fn install_for(blake3_hex: &str, base: usize) {
+    if blake3_hex == BUILD {
+        SCREENS.store(base, Ordering::Release);
+    }
     let Some(aim) = crate::modules::gameinput::aim_settings() else { return };
     if !aim.native {
         tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
@@ -375,6 +382,15 @@ pub fn radial_wheel_active() -> bool {
         return false;
     }
     // SAFETY: `BASE` is set only for the image of [`BUILD`].
+    unsafe { wheel_at(base) }
+}
+
+/// [`radial_wheel_active`] in the image at `base`, the map aside.
+///
+/// # Safety
+/// `base` is the title's image of [`BUILD`].
+unsafe fn wheel_at(base: usize) -> bool {
+    // SAFETY: the caller's.
     unsafe {
         let byte = |rva: usize| *((base + rva) as *const u8);
         if byte(UI_FRONTEND_ACTIVE) != 0
@@ -405,6 +421,29 @@ pub fn menu_or_paused() -> Option<&'static str> {
         return Some("map");
     }
     // SAFETY: `BASE` is set only for the image of [`BUILD`].
+    unsafe { screen_at(base) }
+}
+
+/// Whether a pad's sticks are choosing something now rather than playing:
+/// the title's menus, pause, frontend or a modal, its map, or the weapon
+/// wheel ([`menu_or_paused`], [`radial_wheel_active`]), with or without
+/// mouse and keyboard. `None` for another build, whose screens cannot be
+/// told apart.
+pub fn pad_chooses() -> Option<bool> {
+    let base = SCREENS.load(Ordering::Acquire);
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: `SCREENS` is set only for the image of [`BUILD`].
+    Some(map_active() || unsafe { screen_at(base).is_some() || wheel_at(base) })
+}
+
+/// [`menu_or_paused`] in the image at `base`, the map aside.
+///
+/// # Safety
+/// `base` is the title's image of [`BUILD`].
+unsafe fn screen_at(base: usize) -> Option<&'static str> {
+    // SAFETY: the caller's.
     unsafe {
         let byte = |rva: usize| *((base + rva) as *const u8);
         if byte(UI_FRONTEND_ACTIVE) != 0 {

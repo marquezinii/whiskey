@@ -17,7 +17,7 @@ use crate::brand::*;
 use crate::game_settings::{Page as MenuPage, SETTINGS, Setting, choice_portuguese, portuguese};
 use crate::canvas::{Canvas, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_PATH_ELLIPSIS, DT_RIGHT, DT_WORDBREAK, Paint, Rgb};
 use crate::lang::tr;
-use crate::options::{ADDONS, AfterLaunch, Language, MipBias, PadSymbols, Priority, ShaderWait, Touchpad};
+use crate::options::{ADDONS, AfterLaunch, Language, MipBias, PadSymbols, Priority, ShaderWait, StickCurve, Touchpad};
 use crate::system::{Driver, Preset};
 use crate::{App, GameState, intro, mods, play, update};
 use std::time::{Duration, Instant};
@@ -145,6 +145,8 @@ pub enum Id {
     Haptics,
     Touchpad,
     VibrationFollowsInput,
+    SwapFaceButtons,
+    StickCurve,
     Pads,
     ModsOn,
     ModsUpdate,
@@ -731,6 +733,23 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
                     "Um controle deixado de lado fica parado enquanto você joga no teclado e mouse",
                 ),
                 o.vibration_follows_input,
+            ));
+            all.push(Item::Heading(tr("Accessibility", "Acessibilidade")));
+            all.push(switch(
+                Id::SwapFaceButtons,
+                tr("Swap A/B and X/Y", "Trocar A/B e X/Y"),
+                tr("As on a Nintendo pad; a PlayStation pad keeps its own", "Como num controle Nintendo; o de PlayStation fica como é"),
+                o.swap_face_buttons,
+            ));
+            all.push(cycle(
+                Id::StickCurve,
+                tr("Stick response", "Resposta dos analógicos"),
+                tr("Smooth eases small moves in play; menus are left alone", "Suave amacia toques leves no jogo; os menus não mudam"),
+                match o.stick_curve {
+                    StickCurve::Default => tr("Default", "Padrão"),
+                    StickCurve::Smooth => tr("Smooth", "Suave"),
+                    StickCurve::SmoothAim => tr("Smooth aim only", "Suave só na mira"),
+                },
             ));
             all.push(Item::Heading("DualSense (PS5)"));
             all.push(switch(
