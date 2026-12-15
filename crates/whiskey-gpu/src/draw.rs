@@ -1913,17 +1913,25 @@ fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shad
     shadow.refresh(list, address, len, Ask::sizeless(Who::RootSrv));
 }
 
-/// Binds host address `gpu` as the root SRV at `param`, or with none the
-/// buffer of zeros (`crate::shadow::zeros`): what a null view reads. False
-/// if there is nothing to bind.
-fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, compute: bool) -> bool {
-    let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
+/// Binds host address `gpu` as the root view of `kind` (a shader resource
+/// or constant buffer view) at `param`, or with none the buffer of zeros
+/// (`crate::shadow::zeros`): what a null view reads. False if there is
+/// nothing to bind, or a constant view's address is not on 256 bytes.
+fn root_read_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, compute: bool, kind: Arg) -> bool {
+    let Some(gpu) = read_address(kind, gpu, crate::shadow::zeros) else {
         return false;
     };
     // SAFETY: an open list; the address is in a buffer the list holds, or
     // in the buffer of zeros, which lives as long as the process.
-    unsafe { sent.set(list, compute, param, Arg::Srv, gpu) };
+    unsafe { sent.set(list, compute, param, kind, gpu) };
     true
+}
+
+/// The address [`root_read_at`] binds: `gpu`, or else what `zeros` gives;
+/// a constant view's never 0 and on 256 bytes, as D3D12 asks.
+fn read_address(kind: Arg, gpu: Option<u64>, zeros: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    let gpu = gpu.or_else(zeros)?;
+    (kind != Arg::Cbv || (gpu != 0 && gpu.is_multiple_of(256))).then_some(gpu)
 }
 
 /// A kind of root argument a bind sends a host list ([`Sent`]).
@@ -3231,8 +3239,12 @@ impl State {
                     let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "root view: a shader reads one the title did not set");
-                        // A root view left unset is undefined: zeros.
-                        if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
+                        // A root view left unset is undefined: zeros. A
+                        // constant view too: left as it was, the argument
+                        // is the one an earlier draw or dispatch of the list
+                        // bound, and the shader reads its constants.
+                        let kind = if srv { Arg::Srv } else { Arg::Cbv };
+                        if !root_read_at(&mut self.sent, list, None, param, compute, kind) {
                             return false;
                         }
                         continue;
@@ -3242,7 +3254,7 @@ impl State {
                         crate::nullviews::clear();
                         // The shader adds the bytes a raw view begins early by.
                         let gpu = self.root_srv(list, address, size, plan.biased(slot));
-                        if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
+                        if !root_read_at(&mut self.sent, list, gpu, param, compute, Arg::Srv) {
                             return false;
                         }
                         #[cfg(feature = "diagnostics")]
@@ -3400,7 +3412,7 @@ impl State {
     }
 
     /// The host address a root SRV at `address` is bound at
-    /// ([`root_srv_at`]): of its bytes in a block the list handed out
+    /// ([`root_read_at`]): of its bytes in a block the list handed out
     /// (`UploadBlock`: the block's bytes in this host list's upload memory,
     /// no copy of title memory, nothing to bring up to date), or in the
     /// title buffer's host copy, brought up to date and held by the list
@@ -7272,5 +7284,22 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
+    }
+}
+
+#[cfg(test)]
+mod root_read_tests {
+    use super::{Arg, read_address};
+
+    #[test]
+    fn an_unset_root_view_reads_zeros_and_a_constant_view_stays_on_256_bytes() {
+        for kind in [Arg::Srv, Arg::Cbv] {
+            assert_eq!(read_address(kind, Some(0x40000), || panic!("not asked")), Some(0x40000));
+            assert_eq!(read_address(kind, None, || Some(0x80000)), Some(0x80000));
+            assert_eq!(read_address(kind, None, || None), None);
+        }
+        assert_eq!(read_address(Arg::Cbv, Some(0x40010), || panic!("not asked")), None);
+        assert_eq!(read_address(Arg::Cbv, None, || Some(0)), None);
+        assert_eq!(read_address(Arg::Srv, Some(0x40010), || panic!("not asked")), Some(0x40010));
     }
 }
