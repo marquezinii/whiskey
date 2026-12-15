@@ -3304,24 +3304,38 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         passes = true;
     }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
-    // SAFETY: an open list; the structures, scratch and inputs live while the list holds
-    // them; the geometry descriptions live through the calls.
-    unsafe {
-        // (the post-build buffer's GPU address: a live buffer)
-        let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        for ((desc, _, slot), at) in descs.iter_mut().zip(&scratch_at) {
-            desc.ScratchAccelerationStructureData = match *at {
-                Ok(title) => title,
-                Err(offset) => base + offset,
-            };
-            let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                DestBuffer: post_gpu + 8 * u64::from(s),
-                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
-            });
-            l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+    // A call with both levels: its top levels read the bounds of bottom levels it builds, so
+    // those are recorded first, behind a barrier ([`split_levels`]).
+    let n = descs.len();
+    let split = split_levels(n, |i| jobs[descs[i].1].top);
+    // SAFETY: a live buffer.
+    let post_gpu = post.as_ref().map_or(0, |p| unsafe { p.resource.GetGPUVirtualAddress() });
+    // (`descs` and `scratch_at` are parallel: a build is one index of both)
+    let mut build = |i: usize| {
+        let (desc, _, slot) = &mut descs[i];
+        desc.ScratchAccelerationStructureData = match scratch_at[i] {
+            Ok(title) => title,
+            Err(offset) => base + offset,
+        };
+        let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+            DestBuffer: post_gpu + 8 * u64::from(s),
+            InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+        });
+        // SAFETY: an open list; the structures, scratch and inputs live while the list holds
+        // them; the geometry descriptions live through the calls.
+        unsafe { l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref)) };
+    };
+    match &split {
+        None => (0..n).for_each(&mut build),
+        Some((order, bottoms)) => {
+            order[..*bottoms].iter().copied().for_each(&mut build);
+            // SAFETY: an open list.
+            unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
+            order[*bottoms..].iter().copied().for_each(&mut build);
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
     }
+    // SAFETY: an open list.
+    unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
     }
@@ -3331,6 +3345,42 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     drop(jobs);
     passes
+}
+
+/// The order to record a batched call's `n` builds in, where `top(i)` is build `i`'s level:
+/// `None` when they are all one level (title order, no barrier between them); else every
+/// bottom level's index then every top level's, each group in title order, and how many
+/// bottom levels lead, after which a UAV barrier goes (a top level reads the bounds of the
+/// bottom levels it instances, which D3D12 orders only by a barrier).
+fn split_levels(n: usize, top: impl Fn(usize) -> bool) -> Option<(Vec<usize>, usize)> {
+    let tops = (0..n).filter(|&i| top(i)).count();
+    if tops == 0 || tops == n {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..n).filter(|&i| !top(i)).collect();
+    let bottoms = order.len();
+    order.extend((0..n).filter(|&i| top(i)));
+    Some((order, bottoms))
+}
+
+#[cfg(test)]
+mod split_levels_tests {
+    use super::split_levels;
+
+    #[test]
+    fn one_level_has_no_split() {
+        assert_eq!(split_levels(3, |_| false), None);
+        assert_eq!(split_levels(3, |_| true), None);
+        assert_eq!(split_levels(0, |_| true), None);
+    }
+
+    #[test]
+    fn mixed_levels_put_the_bottom_ones_first_in_title_order() {
+        let tops = [true, false, true, false, false, true];
+        let (order, bottoms) = split_levels(tops.len(), |i| tops[i]).expect("a split");
+        assert_eq!(order, [1, 3, 4, 0, 2, 5]);
+        assert_eq!(bottoms, 3);
+    }
 }
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
