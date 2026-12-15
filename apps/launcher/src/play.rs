@@ -259,6 +259,16 @@ const MEASURES: [&str; 16] = [
     "WHISKEY_MEMORY_LOOK_ASIDE",
 ];
 
+/// The names of the layer's variables a start gives the game: the launcher's own switches
+/// ([`env`]) and the measurements taken over from where the launcher was started ([`MEASURES`]).
+/// A setting of the game's whose variable is one of them is fixed by it, in the menu in the game
+/// (F10) as in the launcher's rows.
+pub fn reaching(l: &Layout, o: &Options, amd: bool) -> Vec<String> {
+    let mut names: Vec<String> = env(l, o, amd).into_iter().map(|(k, _)| k.to_owned()).collect();
+    names.extend(MEASURES.iter().filter(|m| std::env::var_os(m).is_some()).map(|m| (*m).to_owned()));
+    names
+}
+
 /// Starts the game, its output in `logs\play.log` (written anew each start, after a heading that
 /// says what it was started with).
 pub fn start(l: &Layout, o: &Options, vram_mb: Option<u64>, amd: bool) -> Result<Child, String> {
@@ -505,6 +515,24 @@ mod tests {
         assert_eq!(wait(ShaderWait::Auto), None, "the layer's own choice");
         assert_eq!(wait(ShaderWait::Every).as_deref(), Some("all"));
         assert_eq!(wait(ShaderWait::Needed).as_deref(), Some("needed"));
+    }
+
+    /// No start fixes a setting of the game's menu (F10) by a variable, so each can be changed
+    /// there and in the launcher; the output size, which the game takes only at its start, is
+    /// given by one when chosen.
+    #[test]
+    fn no_setting_of_the_games_menu_is_fixed_by_a_start() {
+        let l = layout();
+        for o in [Options::default(), Options { frame_rate: 50, vrr: true, resolution: Some("2560x1440".to_owned()), ..Options::default() }] {
+            let names = reaching(&l, &o, true);
+            for s in crate::game_settings::SETTINGS.iter().filter(|s| !s.at_launch()) {
+                if let Some(var) = s.env {
+                    assert!(!names.iter().any(|n| n == var), "{} fixed by {var}", s.key);
+                }
+            }
+        }
+        let chosen = Options { resolution: Some("2560x1440".to_owned()), ..Options::default() };
+        assert!(reaching(&l, &chosen, false).iter().any(|n| n == "WHISKEY_RESOLUTION"));
     }
 
     #[test]

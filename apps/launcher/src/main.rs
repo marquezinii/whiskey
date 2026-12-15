@@ -308,6 +308,7 @@ impl App {
         let (data, id) = (self.layout.data(), self.title_id());
         self.title = [Id::Upscaler, Id::UpscalerMode, Id::Sharpening, Id::FrameGeneration, Id::Reflex]
             .into_iter()
+            .chain(ui::menu_rows())
             .filter_map(ui::title_values)
             .map(|(_, key, _)| (key, system::title_value(&data, id, key)))
             .collect();

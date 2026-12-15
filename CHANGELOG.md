@@ -80,6 +80,12 @@ publishes that version's section as the release's notes. The format follows
   in the game's settings instead of fixing it at every start, and shows whichever was chosen
   last, there or here. Your cap stays what it was: the next start writes it there once. 50 is
   the game at 60 held at 50 until the game is closed.
+- *Graphics › In the game (F10)*: the rest of the Picture page of the menu in the game, to set
+  before playing: frame generator, texture detail, the game's own render scale, temporal
+  anti-aliasing, motion blur with its limit and strength, gamma and sync interval, in English or
+  Portuguese. They are the same settings as the menu's, made from the same list: a change here
+  or there, the last one is kept. One that a variable fixes for the game says so and is not
+  changed; while the game runs they wait. The menu's untested options stay in the menu.
 
 ## [0.1.0] - 2026-12-15
 
