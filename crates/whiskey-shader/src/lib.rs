@@ -96,3 +96,74 @@ pub const SWITCHES: &[&str] = &[
     "WHISKEY_SHADER_LOOP_LIMIT",
     "WHISKEY_SHADER_OPT",
 ];
+
+#[cfg(test)]
+mod tests {
+    //! The kept translations' key is [`sources`] and [`SWITCHES`] and no
+    //! version of the package (`whiskey-gpu` `shader_cache::build`): a file
+    //! or a switch left out of them would let a changed translator serve
+    //! what the old one made.
+
+    use std::path::{Path, PathBuf};
+
+    /// Every `.rs` file under `dir`, as a path from `src` with `/`.
+    fn files(src: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files(src, &path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let name = path.strip_prefix(src).unwrap().to_string_lossy().replace('\\', "/");
+                out.push((name, path));
+            }
+        }
+    }
+
+    /// The data files of the rules by hash, each translation keyed by what
+    /// of them applies to its program (`emit::rules_for`).
+    fn rules_data(name: &str) -> bool {
+        name.starts_with("emit/by_hash/") || name == "emit/sites/table.rs"
+    }
+
+    #[test]
+    fn the_translators_sources_name_every_file_of_the_crate() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut all = Vec::new();
+        files(&src, &src, &mut all);
+        assert!(all.len() > 20, "the crate's files are found");
+        let sources = super::sources();
+        let missing: Vec<&str> = all
+            .iter()
+            .filter(|(name, _)| !rules_data(name))
+            .filter(|(_, path)| {
+                let text = std::fs::read_to_string(path).unwrap();
+                !sources.iter().any(|s| *s == text)
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert!(missing.is_empty(), "files not in `sources()`: {missing:?}");
+    }
+
+    #[test]
+    fn every_switch_a_translation_reads_is_in_the_key() {
+        // Read by the offline checks and the validator only, never by a translation.
+        const NOT_TRANSLATION: &[&str] = &["WHISKEY_WARP", "WHISKEY_D3D12_DEBUG", "WHISKEY_DXIL"];
+        let mut read = Vec::new();
+        for source in super::sources() {
+            let mut rest = *source;
+            while let Some(at) = rest.find("\"WHISKEY_") {
+                let name = &rest[at + 1..];
+                let end = name.find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')).unwrap_or(name.len());
+                // (this test's own search names no switch)
+                if end > "WHISKEY_".len() {
+                    read.push(&name[..end]);
+                }
+                rest = &name[end..];
+            }
+        }
+        assert!(!read.is_empty());
+        let unkeyed: Vec<&&str> =
+            read.iter().filter(|n| !super::SWITCHES.contains(n) && !NOT_TRANSLATION.contains(n)).collect();
+        assert!(unkeyed.is_empty(), "switches read and not in `SWITCHES`: {unkeyed:?}");
+    }
+}

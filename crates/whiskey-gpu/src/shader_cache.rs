@@ -41,12 +41,21 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
-/// What identifies this translator: the BLAKE3 of its sources
-/// (`whiskey_shader::sources`: the rules by hash are not among them, each
-/// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
-/// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
+/// What identifies this translator: the BLAKE3 of the code of its sources
+/// (`whiskey_shader::sources`, comments and layout left out,
+/// `whiskey_pipeline::code`: the rules by hash are not among them, each
+/// program's key takes its own, [`cached`]), of this file's (the entries'
+/// encoding), of the compiler that built them, and of the translation
+/// settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes, and every
 /// `WHISKEY_` switch a translation reads, `whiskey_shader::SWITCHES`).
+///
+/// Not the package's version: with it every release translated every shader
+/// again at its first start, the translator changed or not (minutes of the
+/// menu's hold, and the blobs' names of the pipelines worked out anew with
+/// them, `pipeline::blobs`). The translator's sources are all it is made of,
+/// `whiskey_shader`'s tests see that `sources` names every file of the crate
+/// and `SWITCHES` every switch it reads.
 pub(crate) fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -59,10 +68,11 @@ pub(crate) fn build() -> &'static [u8; 32] {
         }
         let mut hash = blake3::Hasher::new();
         for source in whiskey_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-            hash.update(&(source.len() as u64).to_le_bytes());
-            hash.update(source.as_bytes());
+            whiskey_pipeline::code::hash_code(&mut hash, source);
         }
-        hash.update(env!("CARGO_PKG_VERSION").as_bytes());
+        // The compiler, in case a new one builds the same code differently
+        // (`build.rs`).
+        hash.update(env!("WHISKEY_RUSTC_VERSION").as_bytes());
         hash.update(&limit.to_le_bytes());
         // So are the view heap's null slot (it differs by host GPU) and the
         // null slot that ends the title's slots there (it follows from the

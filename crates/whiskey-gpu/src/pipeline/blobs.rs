@@ -659,8 +659,10 @@ pub(crate) fn take_name() -> Option<u128> {
 /// What builds the entries' names: the translator ([`crate::shader_cache::build`],
 /// with the switches a translation reads), and the sources that make a host
 /// pipeline's description from the translations and the title's state and
-/// name it ([`name`]). A name another change of the layer makes different is
-/// only looked for in vain: its pipeline is made at its first draw.
+/// name it ([`name`]), their code only (`whiskey_pipeline::code`: a comment
+/// edited there does not make every start name every pipeline anew). A name
+/// another change of the layer makes different is only looked for in vain:
+/// its pipeline is made at its first draw.
 fn build() -> &'static str {
     static BUILD: OnceLock<String> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -669,8 +671,7 @@ fn build() -> &'static str {
         // The static samplers put in their places at the start name the pipelines that have them.
         hash.update(&(super::sampler_order::placed() as u64).to_le_bytes());
         for source in [include_str!("host.rs"), include_str!("blobs.rs"), include_str!("../root.rs"), include_str!("../signature.rs")] {
-            hash.update(&(source.len() as u64).to_le_bytes());
-            hash.update(source.as_bytes());
+            whiskey_pipeline::code::hash_code(&mut hash, source);
         }
         hash.finalize().to_hex()[..32].to_owned()
     })
