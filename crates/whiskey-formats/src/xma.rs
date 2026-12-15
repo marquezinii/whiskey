@@ -1016,5 +1016,31 @@ fn window_overlap(block: &mut [f32], window: &[f32]) {
 }
 
 fn to_i16(v: f32) -> i16 {
-    (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16
+    // Half a sample added before the saturating cast, which truncates toward
+    // zero (and gives 0 for NaN): what rounding and clamping gave, at less
+    // cost a sample. In f64, so that the f32 just below a half step does not
+    // round up once biased; the scaling by a power of two is exact.
+    let scaled = f64::from(v) * 32768.0;
+    (scaled + 0.5_f64.copysign(scaled)) as i16
+}
+
+#[cfg(test)]
+mod pcm_tests {
+    use super::to_i16;
+
+    #[test]
+    fn pcm_rounding_is_the_same_on_both_sides_of_every_half_step() {
+        for n in i16::MIN..=i16::MAX {
+            let tie = (f32::from(n) + 0.5) / 32768.0;
+            for v in [tie.next_down(), tie, tie.next_up()] {
+                let expected = (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+                assert_eq!(to_i16(v), expected, "{v}");
+            }
+        }
+        assert_eq!(to_i16(f32::NAN), 0);
+        assert_eq!(to_i16(f32::INFINITY), i16::MAX);
+        assert_eq!(to_i16(f32::NEG_INFINITY), i16::MIN);
+        assert_eq!(to_i16(2.0), i16::MAX);
+        assert_eq!(to_i16(-2.0), i16::MIN);
+    }
 }
