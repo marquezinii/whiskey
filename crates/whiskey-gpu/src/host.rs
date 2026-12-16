@@ -1435,6 +1435,7 @@ pub(crate) fn log_removal_context() {
         return;
     }
     tracing::error!("device removal: {}", removal_context());
+    tracing::error!("device removal: how far the card got: {}", crate::record::progress());
     let line = match LINE.try_lock() {
         Ok(line) => line,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -1918,6 +1919,9 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         }
     }
     tracing::error!("{text}");
+    // What was sent to the card in the last seconds, beside the crash log, before anything
+    // below can cut the process off.
+    crate::record::write(&text);
     // The card driver's dump of the fault, if Aftermath is on: written by
     // a thread of the driver's, which the end of the process would cut off.
     #[cfg(feature = "aftermath")]
@@ -2082,6 +2086,9 @@ fn create() -> windows::core::Result<Host> {
         whiskey_shader::emit::set_host_nvidia(
             adapter.as_ref().and_then(|a| a.GetDesc1().ok()).is_some_and(|d| d.VendorId == 0x10de),
         );
+        if let Some(adapter) = &adapter {
+            crate::record::card_is(adapter);
+        }
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -7121,6 +7128,7 @@ impl Host {
                 }
             }
             self.copy_sent.store(value, Ordering::Release);
+            crate::record::note(crate::record::COPY_SIGNAL, value, STARTED.load(Ordering::Relaxed), 0);
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
         }
         let value = self.copy_sent.load(Ordering::Acquire);
@@ -8780,6 +8788,7 @@ impl Host {
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
+            crate::record::note(crate::record::FINISHED, last, 0, 0);
             presents_landed(last);
         }
         self.log_messages();
@@ -9014,7 +9023,25 @@ impl Host {
         // SAFETY: our queue and its fence.
         unsafe { self.queues[queue].Signal(&self.fences[queue], value) }?;
         self.signalled[queue].store(value, Ordering::Release);
+        crate::record::note(crate::record::SIGNAL, value, STARTED.load(Ordering::Relaxed), queue as u32);
         Ok(value)
+    }
+
+    /// For the record of failures (`crate::record`): per mark of the card's progress, the
+    /// value signalled last and the value the card has reached (`u64::MAX` for every one once
+    /// the device is removed): the graphics and compute queues' fences, the copy queue's, and
+    /// the one behind the graphics queue's tile mappings.
+    pub(crate) fn queue_marks(&self) -> [(u64, u64); 4] {
+        let (g, c) = (crate::queues::GRAPHICS, crate::queues::COMPUTE);
+        // SAFETY: plain queries of our fences.
+        unsafe {
+            [
+                (self.signalled[g].load(Ordering::Acquire), self.fences[g].GetCompletedValue()),
+                (self.signalled[c].load(Ordering::Acquire), self.fences[c].GetCompletedValue()),
+                (self.copy_sent.load(Ordering::Acquire), self.copy_fence.GetCompletedValue()),
+                (self.tiles_sent.load(Ordering::Acquire), self.tiles_fence.GetCompletedValue()),
+            ]
+        }
     }
 
     /// Sends a submission's `lists` to host queue `queue` and signals its
@@ -9173,6 +9200,7 @@ impl Host {
             fail(format_args!("the tile mappings' fence could not be signalled on the graphics queue ({e})"));
         }
         self.tiles_sent.store(value, Ordering::Relaxed);
+        crate::record::note(crate::record::TILES_SIGNAL, value, STARTED.load(Ordering::Relaxed), 0);
     }
 
     /// The copy queue runs nothing sent to it from here on before the
@@ -9587,6 +9615,7 @@ impl Host {
         // The title's freed view slots whose lists have finished go back to its pool.
         crate::slotfree::send();
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        crate::record::note(crate::record::SUBMIT, this_submission, runs.len() as u64, 0);
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
         // value waits before it wait for. Otherwise it waits for compute
@@ -10081,6 +10110,7 @@ impl Host {
         let _ = &firsts;
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::Release);
+        crate::record::note(crate::record::FINISHED, this_submission, 0, 0);
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);

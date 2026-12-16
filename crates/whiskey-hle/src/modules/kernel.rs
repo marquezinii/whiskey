@@ -238,6 +238,8 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
     say_the_run();
+    // A save still being written on its own thread (a hard disk) is finished first.
+    super::xgamesave::flush_saves();
     // A DualSense keeps its last trigger effect: let go before ending.
     super::gameinput::shutdown();
     host::exit(code)
@@ -343,6 +345,7 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
     if process as isize == -1 {
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         say_the_run();
+        super::xgamesave::flush_saves();
         super::gameinput::shutdown();
     }
     host::terminate_process(process, code)

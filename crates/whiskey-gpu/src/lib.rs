@@ -93,6 +93,9 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+/// The record of failures: the last seconds of what was sent to the card, written out when
+/// something fails.
+pub mod record;
 pub mod reflex;
 pub mod streamline;
 pub mod regions;

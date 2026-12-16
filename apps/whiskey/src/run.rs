@@ -147,6 +147,7 @@ pub fn run(
     whiskey_hle::settings::load(whiskey_hle::runtime::title().settings_file());
     whiskey_loader::report_crashes();
     whiskey_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    whiskey_hle::modules::d3d12x::failure_record_at(temp.with_file_name("failure-record.txt"));
     whiskey_hle::modules::kernel::report_host_aborts();
     whiskey_hle::modules::kernel::report_layer_state();
     whiskey_hle::runtime::use_console_timers();

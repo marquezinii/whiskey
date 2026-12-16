@@ -34,6 +34,8 @@ use super::xgameruntime::{
 use super::{storage, xuser};
 use crate::runtime;
 
+mod writer;
+
 pub const PROVIDER: Guid = Guid::new(
     0x704c_3f58,
     0xe629,
@@ -77,8 +79,24 @@ const READABLE: usize = 100;
 /// Every save operation, so none sees another's half-made version.
 static SAVES: Mutex<()> = Mutex::new(());
 
+/// The saves, for one operation, once no update handed to the writer's thread is still being
+/// written (`writer`): so the title reads, lists and deletes what it last submitted, and no
+/// two versions are made at once. An update is handed over only while this is held, so the
+/// thread writes while nobody holds it.
 fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
-    SAVES.lock().unwrap_or_else(|e| e.into_inner())
+    loop {
+        let saves = SAVES.lock().unwrap_or_else(|e| e.into_inner());
+        if writer::idle() {
+            return saves;
+        }
+        drop(saves);
+        writer::wait();
+    }
+}
+
+/// As the title ends: the updates still being written are finished first (`writer`).
+pub(crate) fn flush_saves() {
+    writer::flush();
 }
 
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
@@ -580,8 +598,15 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 }
 
 impl Update {
-    /// Applies the update as one new version of the container.
+    /// Applies the update as one new version of the container: written now, or, where the
+    /// saves lie on a hard disk, checked now and written by a thread of its own (`writer`).
     fn submit(&self) -> HRESULT {
+        let root = self.dir.parent().unwrap_or(&self.dir);
+        self.submit_with(writer::aside(root))
+    }
+
+    /// [`Self::submit`], the version written by the writer's thread if `aside`.
+    fn submit_with(&self, aside: bool) -> HRESULT {
         let _saves = saves_lock();
         let current = match current(&self.dir) {
             Ok(v) => v,
@@ -630,15 +655,70 @@ impl Update {
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
         let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else { return NO_ACCESS };
+        let old = current.as_ref().map(|v| v.dir.clone());
+        if aside && writer::started() {
+            return self.hand_over(number, display.unwrap_or(""), &blobs, old);
+        }
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
         // The old version is garbage now; a crash here leaves it for later.
-        if let Some(old) = &current {
-            let _ = std::fs::remove_dir_all(&old.dir);
+        if let Some(old) = &old {
+            let _ = std::fs::remove_dir_all(old);
             step();
         }
         S_OK
+    }
+
+    /// Hands version `number`, checked, to the writer's thread, which commits it as
+    /// [`Self::submit_with`] would and then removes the version it replaces (`old`). What it
+    /// needs is copied: the title may close the update as soon as it is told. Called with the
+    /// saves held, so nothing else touches them until it is written ([`saves_lock`]).
+    fn hand_over(&self, number: u64, display: &str, blobs: &[(&str, Source<'_>)], old: Option<PathBuf>) -> HRESULT {
+        enum Owned {
+            Data(Vec<u8>),
+            Kept(PathBuf),
+        }
+        let owned: Vec<(String, Owned)> = blobs
+            .iter()
+            .map(|(n, s)| {
+                let s = match s {
+                    Source::Data(d) => Owned::Data(d.to_vec()),
+                    Source::Kept(p) => Owned::Kept(p.clone()),
+                };
+                (n.to_string(), s)
+            })
+            .collect();
+        let (dir, name, display) = (self.dir.clone(), self.name.clone(), display.to_owned());
+        let job: writer::Job = Box::new(move || {
+            let blobs: Vec<(&str, Source<'_>)> = owned
+                .iter()
+                .map(|(n, s)| {
+                    let s = match s {
+                        Owned::Data(d) => Source::Data(d),
+                        Owned::Kept(p) => Source::Kept(p.clone()),
+                    };
+                    (n.as_str(), s)
+                })
+                .collect();
+            commit(&dir, number, &name, &display, &blobs).map_err(|e| format!("{}: {e}", dir.display()))?;
+            if let Some(old) = &old {
+                let _ = std::fs::remove_dir_all(old);
+                step();
+            }
+            Ok(())
+        });
+        match writer::send(job) {
+            Ok(()) => S_OK,
+            // The thread is gone: written here, as without it.
+            Err(mut job) => job().map_or_else(
+                |e| {
+                    tracing::warn!("game save: failed ({e})");
+                    NO_ACCESS
+                },
+                |()| S_OK,
+            ),
+        }
     }
 }
 
@@ -663,6 +743,34 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
     assert!(dir.join("v5/manifest").is_file());
     assert_eq!(read(&c, None).unwrap()[0].1, b"next");
     assert!(dir.join("v09").is_dir());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// On a hard disk an update is written by the writer's thread: the next call that touches the
+/// saves waits for it, so the title reads what it last submitted, and updates in a row make
+/// their versions in order, each replacing the one before.
+#[cfg(test)]
+#[test]
+fn updates_written_aside_are_read_back_in_order_by_the_next_call() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("whiskey-aside-{}-{unique}", std::process::id()));
+    // As a provider makes it: the room left is asked of the disk the root is on.
+    std::fs::create_dir_all(&root).unwrap();
+    let dir = container_dir(&root, "slot");
+    let update = |blob: &str, data: &[u8]| Update {
+        dir: dir.clone(),
+        name: "slot".into(),
+        display: Some("one".into()),
+        changes: vec![(blob.into(), Some(data.to_vec()))],
+    };
+    assert_eq!(update("checkpoint", b"first").submit_with(true), S_OK);
+    assert_eq!(update("checkpoint", b"second").submit_with(true), S_OK);
+    assert_eq!(update("settings", b"kept").submit_with(true), S_OK);
+    let c = Container { dir: dir.clone(), name: "slot".into() };
+    let blobs = read(&c, None).unwrap();
+    assert_eq!(blobs, vec![("checkpoint".into(), b"second".to_vec()), ("settings".into(), b"kept".to_vec())]);
+    assert!(dir.join("v3/manifest").is_file());
+    assert!(!dir.join("v1").exists() && !dir.join("v2").exists());
     std::fs::remove_dir_all(root).unwrap();
 }
 

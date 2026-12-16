@@ -35,6 +35,13 @@ fn host_gpu_failed(what: &str) -> ! {
     unreachable!("the process has ended")
 }
 
+/// The record of failures (`whiskey_gpu::record`) is written to `file` when the card is lost,
+/// the title stops making frames or the process crashes; a crash report names it.
+pub fn failure_record_at(file: std::path::PathBuf) {
+    whiskey_gpu::record::write_to(file);
+    whiskey_loader::add_crash_note(whiskey_gpu::record::at_crash);
+}
+
 /// Keeps the host's translations of the title's shaders in `dir` (a
 /// folder of the cache) across runs, and its compiled pipelines beside it
 /// (`pipelines`).

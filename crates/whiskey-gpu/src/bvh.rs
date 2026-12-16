@@ -196,6 +196,13 @@ pub fn structure_freed(at: u64) -> bool {
     crate::rt::freed(at)
 }
 
+/// The detour of `xmem_free_bvh` is placed: `free` is the function as it was, which
+/// [`structure_freed`] runs later for a range whose free it held while the card may still use
+/// what lies there (`crate::rt`'s held frees; on title threads only).
+pub fn title_free_is(free: usize) {
+    crate::rt::title_free_is(free);
+}
+
 /// The hooks are in place (`apps/whiskey` detoured the two memory functions, then wrote the
 /// title's imports); `console_prebuild` is what the prebuild's import was bound to, called when
 /// the host has no ray tracing. Before this, the detoured memory functions run as they were.

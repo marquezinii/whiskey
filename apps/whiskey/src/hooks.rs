@@ -2158,9 +2158,11 @@ extern "system" fn bvh_alloc(size: u64) -> u64 {
 
 /// In place of `xmem_free_bvh(memory)`: the layer ends what it holds at the address
 /// (`whiskey_gpu::bvh::structure_freed`), then the function as it was gives the memory back
-/// unless it was a buffer of the layer's. The function returns nothing (it ends in jumps to
-/// the two frees, or returns what a test left in `rax`; the callers read in the database call
-/// it for nothing back), so 0 stands for it when it does not run.
+/// unless it was a buffer of the layer's, or a range of the arena that a submission of the
+/// layer's on the card may still use (the layer gives it back later, on a title thread). The
+/// function returns nothing (it ends in jumps to the two frees, or returns what a test left in
+/// `rax`; the callers read in the database call it for nothing back), so 0 stands for it when
+/// it does not run.
 extern "system" fn bvh_freed(memory: u64) -> u64 {
     if !whiskey_hle::bvh::structure_freed(memory) {
         return 0;
@@ -2209,6 +2211,9 @@ pub fn bvh_memory(blake3_hex: &str, base: usize) -> bool {
             }
         }
     }
+    // The free as it was, for the ranges of the arena whose frees the layer holds until the
+    // card has run what may use them (run later, on title threads).
+    whiskey_hle::bvh::title_free_is(BVH_FREE.load(Ordering::Acquire));
     true
 }
 

@@ -96,6 +96,9 @@
 //! instance array).
 
 mod batch;
+mod held;
+
+pub(crate) use held::title_free_is;
 
 use batch::{Active, Scratch, batch_needs_barrier};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1428,7 +1431,8 @@ fn slab_counts() -> (u64, u64, usize, u64, usize) {
 // buffers' lock (`crate::sparse`) comes after every lock of this module: a span is taken or
 // dropped under any of them or none (a record, a range, what a top level holds or a heap slot
 // shows dropped under its lock; [`placed`] takes one with [`BLOCKS`] let go), and that module
-// takes none of this one's.
+// takes none of this one's. The held frees' lock (`held`) is taken alone and let go before
+// the title's function runs for them, which takes the arena's lock.
 
 /// A block of structure memory the title asked for (`xmem_alloc_wc_256_or_break`): a host
 /// buffer in the structures' state, named by its card address ([`BLOCKS`]). It is a reserved
@@ -1556,7 +1560,8 @@ pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
 /// runs after (it gives the address to the arena or the write-combined heap).
 ///
 /// - A range the title's arena handed out (its owns entry, then its size entry not 0): the
-///   record there ends, and the arena has the range back by the title's own free.
+///   record there ends, and the arena has the range back by the title's own free: at once
+///   when no submission of ours is on the card, else once those have run (`held`; false).
 /// - A block of ours: the records in it end and its buffer is released once the submissions in
 ///   flight have run (`crate::host::retire`; a list or top level holding it keeps it until
 ///   then). The arena's block has the address of the first range the arena can hand out: the
@@ -1573,11 +1578,16 @@ pub(crate) fn freed(at: u64) -> bool {
     if at == 0 || made().is_none() {
         return true;
     }
+    // Held frees first, with no lock of this module held (the title's function runs for
+    // them): one of this very address goes back before it is looked at again, then those
+    // whose submissions have run.
+    held::take(at);
+    held::give_held();
     // The title's arena first: its entries take a lock of the title's.
     if crate::bvh::in_arena(at) && crate::bvh::handed_out(at) != 0 {
         end_at(at);
         arrays_end(at, 1);
-        return true;
+        return !held::hold(at);
     }
     let (block, title) = {
         let mut b = blocks();
@@ -1587,6 +1597,8 @@ pub(crate) fn freed(at: u64) -> bool {
         }
     };
     if let Some(block) = block {
+        // The ranges of it whose frees are held go back to its arena first, while it is current.
+        held::within(at, at + block.len);
         let ended_here: Vec<(u64, Structure)> = {
             let mut m = map();
             m.as_mut().map_or_else(Vec::new, |m| {
@@ -2136,6 +2148,9 @@ struct Job {
 /// the scratch the title gave it ([`title_scratch`]).
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else { return };
+    // On the title's thread, before any lock of this module: the arena's ranges whose frees
+    // were held until the card had run what was in flight go back.
+    held::give_held();
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
     let count = u64::from(count.min(4096));
     // Every description's scratch address (+0x28): each build's range ends where the next of
@@ -2256,6 +2271,7 @@ fn post_asks(d: u64) -> Vec<u64> {
 /// bits of the dehydrated leaves against the geometries' flags ([`leaf_flags`]).
 pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const u64) {
     let Some(ready) = ready() else { return };
+    held::give_held();
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
     #[cfg(not(feature = "diagnostics"))]
     let _ = cpu;
@@ -2292,6 +2308,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
 /// its size fits the range the title gave it ([`placed`]).
 pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let Some(ready) = ready() else { return };
+    held::give_held();
     const COMPACT: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32;
     C[C_CALL_COPIES].fetch_add(1, Ordering::Relaxed);
     if mode != COMPACT && mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE.0 as u32 {
@@ -5205,6 +5222,7 @@ pub(crate) fn report(frames: f64) {
             per(C_SCRATCH_UNALIGNED),
         );
     }
+    held::report(frames);
     for (class, what) in [(Class::Positions, "the positions' pool"), (Class::Structures, "blocks of the title's structure memory")] {
         let n = crate::sparse::counts(class);
         let mb = |b: u64| b as f64 / (1 << 20) as f64;
