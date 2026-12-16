@@ -401,25 +401,25 @@ fn past_the_limit(kept: &[(String, u64)], limit: u64) -> Vec<&str> {
 pub fn start(l: &Layout, o: &Options, vram_mb: Option<u64>, amd: bool) -> Result<Child, String> {
     let exe = Path::new(&o.game_dir).join(GAME_EXE);
     if !exe.is_file() {
-        return Err(format!("The game is not at {}.", exe.display()));
+        return Err(format!("{} {}.", crate::lang::tr("The game is not at", "O jogo não está em"), exe.display()));
     }
     // Without the Agility SDK's runtime the layer makes no device.
     let core = l.bin.join("D3D12").join("D3D12Core.dll");
     if !core.is_file() {
-        return Err(format!("{} is missing: unpack the whole package again.", core.display()));
+        return Err(format!("{} {}", core.display(), crate::lang::tr("is missing: unpack the whole package again.", "está faltando: descompacte o pacote inteiro de novo.")));
     }
     // Frame generation is the game's setting, which the launcher's page and the menu in the game
     // (F10) both write: on as it was left, the stream budget makes room for it.
     let frame_generation = crate::system::title_setting(&l.data(), Path::new(&o.game_dir), "frame_generation")
         .is_some_and(|v| !matches!(v.to_ascii_lowercase().as_str(), "" | "off" | "default" | "0"));
     if o.mouse_keyboard && !l.bindings().is_file() {
-        std::fs::write(l.bindings(), DEFAULT_BINDINGS).map_err(|e| format!("{} could not be written: {e}", l.bindings().display()))?;
+        std::fs::write(l.bindings(), DEFAULT_BINDINGS).map_err(|e| format!("{} {}: {e}", l.bindings().display(), crate::lang::tr("could not be written", "não pôde ser gravado")))?;
     }
     for dir in [l.here.join("cache"), l.data(), l.logs()] {
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{} could not be made: {e}", dir.display()))?;
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{} {}: {e}", dir.display(), crate::lang::tr("could not be made", "não pôde ser criada")))?;
     }
     keep_last_log(l);
-    let mut log = std::fs::File::create(l.log()).map_err(|e| format!("{} could not be opened: {e}", l.log().display()))?;
+    let mut log = std::fs::File::create(l.log()).map_err(|e| format!("{} {}: {e}", l.log().display(), crate::lang::tr("could not be opened", "não pôde ser aberto")))?;
     let absent: Vec<&str> = SETS.iter().filter(|s| !missing(&l.bin, s).is_empty()).map(|s| s.name).collect();
     let owned = if o.licenses.is_empty() { "none".to_owned() } else { o.licenses.join(", ") };
     let _ = writeln!(
@@ -451,7 +451,7 @@ pub fn start(l: &Layout, o: &Options, vram_mb: Option<u64>, amd: bool) -> Result
             let _ = writeln!(log, "launcher       ray tracing: off, nothing traced (WHISKEY_RAY_TRACING=0)");
         }
     }
-    let err = log.try_clone().map_err(|e| format!("{} could not be opened: {e}", l.log().display()))?;
+    let err = log.try_clone().map_err(|e| format!("{} {}: {e}", l.log().display(), crate::lang::tr("could not be opened", "não pôde ser aberto")))?;
     let mut env = env(l, o, amd);
     // Where the game's settings hold no cap (its title id not read, so not written), the cap is
     // passed as before, or the game would take its own 30.
@@ -475,7 +475,7 @@ pub fn start(l: &Layout, o: &Options, vram_mb: Option<u64>, amd: bool) -> Result
         .stdout(log)
         .stderr(err)
         .spawn()
-        .map_err(|e| format!("The game could not be started: {e}"))
+        .map_err(|e| format!("{}: {e}", crate::lang::tr("The game could not be started", "O jogo não pôde ser iniciado")))
 }
 
 /// `bindings.ini` as the layer's package came with it.
