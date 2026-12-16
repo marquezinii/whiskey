@@ -295,7 +295,16 @@ extern "system" fn bvh_geometry(out: usize, geometry: usize, opaque: u64, own_fo
         let packed = get::<usize>(geometry + 0x40);
         let vb = get::<usize>(geometry + 8);
         let ib = get::<usize>(geometry + 0x10);
-        let indices = if packed != 0 { (get::<u32>(packed + 0xA) & 0x7F_FFFF).wrapping_mul(3) } else { get::<u32>(ib + 8) };
+        // A drawable with neither a packed index object nor an index buffer has no index
+        // count to read: the count read at `ib + 8` with `ib` 0 faulted at address 8, where
+        // below the geometry goes on without an index buffer already.
+        let indices = if packed != 0 {
+            (get::<u32>(packed + 0xA) & 0x7F_FFFF).wrapping_mul(3)
+        } else if ib != 0 {
+            get::<u32>(ib + 8)
+        } else {
+            0
+        };
         let format = get::<usize>(vb + 0x40);
         let flags = ((opaque as u8).wrapping_add(opaque as u8) | (get::<u8>(out) & 0xF8)).wrapping_add(1);
         put::<u8>(out, flags);
