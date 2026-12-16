@@ -37,11 +37,35 @@
 //!   title then streams by its own level choice;
 //! - the rest is required and is never refused.
 //!
+//! **The guard** ([`guarding`], `WHISKEY_VRAM_GUARD`, on unless `0` or
+//! `off`). The rules above make free space inside the layer's heaps, and a
+//! heap goes back to the system only when it is empty (the streamed
+//! textures' allocator keeps one empty heap of each of its three pools while
+//! the use is under the system's budget): dropping kept textures need not
+//! lower the use (a driven run with a limit of 15 GB dropped 3.4 GB of them
+//! in six seconds with the use unchanged, `crate::mips`, "The limit"). One
+//! run on a 12 GB card at 4K, its budget falling from 11.7 to 11.3 GB as
+//! other programs took the card, stayed past it at 15 to 20 frames a second
+//! with the card busy; its log did not say which pool grew, which the
+//! five-second line says now. While the use is past
+//! [`GUARD_ENTER_PCT`] of the budget, and until it is under
+//! [`GUARD_LEAVE_PCT`], the kept textures hold at most [`GUARD_FLOOR`]
+//! (`crate::mips` `kept_ceiling`), so more heaps empty and go back, and the
+//! card is pressed for room whatever its size ([`pressed`]), so the layer's
+//! heaps of buffers left wholly free go back too (`crate::heaps::retire_idle`).
+//! Only a cache and empty heaps are given up: nothing a frame shows. What it
+//! costs is a texture the title asks for again once it was dropped, read
+//! from storage again and later than a kept one. The figures are the frame's,
+//! so a budget that falls is followed at the next frame. The idea, its lines
+//! and its floor are victory-bogdy's VRAM guard (`guard_on`, `guard_step`;
+//! ByBogdy/victory-bogdy, commit 2a2bc3a, GPL-3.0-or-later; there on AMD cards
+//! only, after devices removed at 95 to 97% of the budget), written anew.
+//!
 //! What was given up is counted in every build and said with the account's
 //! line ([`line`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
@@ -165,6 +189,9 @@ fn look() -> (Option<Figures>, u64) {
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    if let Some(f) = l.figures {
+        guard(f);
+    }
     TARGET_SEEN.store(l.figures.map_or(0, |f| f.target()), Relaxed);
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
@@ -305,10 +332,117 @@ pub(crate) fn short_of_room() -> bool {
 
 /// Whether the card is pressed for room now: short of room ([`short_of_room`]) and its use past
 /// the target ([`Figures::target`]: less free than a sixteenth of the budget, at least
-/// [`MARGIN_LEAST`]). Where memory kept for speed alone is given back (`crate::heaps`' empty
-/// heaps). With no figures, not pressed.
+/// [`MARGIN_LEAST`]), or, whatever its size, while the guard acts ([`guarding`]). Where memory
+/// kept for speed alone is given back (`crate::heaps`' empty heaps). With no figures, not pressed.
 pub(crate) fn pressed() -> bool {
-    pressed_by(short_of_room(), figures())
+    // The frame's look first: it steps the guard.
+    let f = figures();
+    pressed_by(short_of_room(), f) || guarding()
+}
+
+/// The use, as a share of the budget, past which the guard acts (module comment, "The guard").
+pub(crate) const GUARD_ENTER_PCT: u64 = 90;
+/// The use under which it stops: apart from where it starts, so that a use near the line does
+/// not turn it on and off at every look.
+pub(crate) const GUARD_LEAVE_PCT: u64 = 85;
+/// The most bytes of kept textures while it acts.
+pub(crate) const GUARD_FLOOR: u64 = 256 << 20;
+
+/// Whether the guard acts now, as the frame's look left it.
+static GUARDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the guard acts (module comment, "The guard"): the use went past
+/// [`GUARD_ENTER_PCT`] of the budget at a look and has not been under [`GUARD_LEAVE_PCT`] at one
+/// since. Never with `WHISKEY_VRAM_GUARD=0`.
+pub(crate) fn guarding() -> bool {
+    GUARDING.load(Relaxed)
+}
+
+/// `WHISKEY_VRAM_GUARD`: on unless `0`, `off`, `false` or blank (read once).
+fn guard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::perf_flags::switch("WHISKEY_VRAM_GUARD", true);
+        if !on {
+            tracing::info!(
+                "card memory: no guard past {GUARD_ENTER_PCT}% of the budget (WHISKEY_VRAM_GUARD=0): the kept textures \
+                 are cut for the target only"
+            );
+        }
+        on
+    })
+}
+
+/// The guard's state after a look that found `used` bytes in use of a budget of `budget`, from
+/// `active`: on past [`GUARD_ENTER_PCT`], off under [`GUARD_LEAVE_PCT`], else as it was; with no
+/// budget, as it was.
+fn guard_step(active: bool, used: u64, budget: u64) -> bool {
+    if budget == 0 {
+        return active;
+    }
+    let (used, budget) = (u128::from(used) * 100, u128::from(budget));
+    if active { used >= budget * u128::from(GUARD_LEAVE_PCT) } else { used > budget * u128::from(GUARD_ENTER_PCT) }
+}
+
+/// The guard's step at a look of figures `f`, said when it turns (the first [`GUARD_SAID`] times
+/// each way; every turn is counted on the account's line).
+fn guard(f: Figures) {
+    if !guard_on() {
+        return;
+    }
+    let was = GUARDING.load(Relaxed);
+    let now = guard_step(was, f.used, f.budget);
+    if now == was {
+        if now {
+            add(GUARD_LOOKS, 1);
+        }
+        return;
+    }
+    GUARDING.store(now, Relaxed);
+    let mb = |b: u64| b >> 20;
+    if now {
+        add(GUARD_TURNED_ON, 1);
+        add(GUARD_LOOKS, 1);
+        if GUARD_ONS.fetch_add(1, Relaxed) < GUARD_SAID {
+            tracing::warn!(
+                "card memory: {} MB in use of a budget of {} MB, past {GUARD_ENTER_PCT}%: the kept mip textures hold at most \
+                 {} MB and the layer's empty heaps go back until the use is under {GUARD_LEAVE_PCT}% (WHISKEY_VRAM_GUARD=0: \
+                 not done)",
+                mb(f.used),
+                mb(f.budget),
+                mb(GUARD_FLOOR),
+            );
+        }
+    } else if GUARD_OFFS.fetch_add(1, Relaxed) < GUARD_SAID {
+        tracing::info!(
+            "card memory: {} MB in use of a budget of {} MB, under {GUARD_LEAVE_PCT}%: the kept mip textures may grow again",
+            mb(f.used),
+            mb(f.budget),
+        );
+    }
+}
+
+/// How many times the guard's turns are said each way.
+const GUARD_SAID: u64 = 16;
+static GUARD_ONS: AtomicU64 = AtomicU64::new(0);
+static GUARD_OFFS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+#[test]
+fn the_guard_acts_past_ninety_percent_of_the_budget_until_the_use_is_under_eighty_five() {
+    assert!(!guard_step(false, 90, 100), "at the line: not past it");
+    assert!(guard_step(false, 91, 100));
+    assert!(guard_step(true, 97, 100));
+    assert!(guard_step(true, 85, 100), "between the lines it stays as it was");
+    assert!(!guard_step(false, 88, 100), "between the lines it stays as it was");
+    assert!(!guard_step(true, 84, 100));
+    // No budget reported: as it was.
+    assert!(!guard_step(false, 5, 0));
+    assert!(guard_step(true, 5, 0));
+    // Past the budget on a card of 12 GB, with no overflow.
+    let budget = 11_300u64 << 20;
+    assert!(guard_step(false, 12_050 << 20, budget));
+    assert!(guard_step(false, u64::MAX, u64::MAX / 100 * 97));
 }
 
 /// [`pressed`] of a card short of room or not, with figures `f`.
@@ -364,7 +498,10 @@ pub(crate) const KEPT_CEILING_DROPPED: usize = 9;
 pub(crate) const KEPT_CEILING_DROPPED_BYTES: usize = 10;
 pub(crate) const KEPT_FOUND: usize = 11;
 pub(crate) const KEPT_NOT_FOUND: usize = 12;
-const COUNTS: usize = 13;
+/// The guard's turns on, and the looks it acted at ([`guard`]).
+const GUARD_TURNED_ON: usize = 13;
+const GUARD_LOOKS: usize = 14;
+const COUNTS: usize = 15;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -405,8 +542,9 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} for their ceiling ({} MB), changes answered from a kept texture {}, not found kept {} (read from \
-         storage), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         storage), the guard past {GUARD_ENTER_PCT}% turned on {} times and acting at {} looks{}, {} textures placed in \
+         a heap made past it, {} given a heap of their own; of {} streamed textures placed {} on 4 KiB, {} MB less than at \
+         64 KiB",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
@@ -420,6 +558,9 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         mb(c[KEPT_CEILING_DROPPED_BYTES]),
         c[KEPT_FOUND],
         c[KEPT_NOT_FOUND],
+        c[GUARD_TURNED_ON],
+        c[GUARD_LOOKS],
+        if guarding() { " (acting now)" } else { "" },
         c[PAST_TARGET],
         c[OWN_HEAP],
         c[PLACED],

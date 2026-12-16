@@ -417,7 +417,8 @@ fn release(kind: Kind, h: Heap) {
 }
 
 /// Once a sweep (`crate::host`, once a second), where the card is pressed for room
-/// (`crate::cardmem::pressed`: its budget under 10 GiB and its use past the target): of each
+/// (`crate::cardmem::pressed`: its budget under 10 GiB and its use past the target, or any card
+/// while the card's guard acts, its use past 90% of the budget and not yet back under 85%): of each
 /// kind of heap in the card's memory, one that has been wholly free for [`IDLE_RETIRE`] is
 /// released. Those are the spares [`put_back`] keeps for the next buffers ([`spares`]): a
 /// 128 MiB heap, and up to 6 of 4 MiB for chunks, that hold nothing while the card is at its
@@ -456,7 +457,7 @@ pub(crate) fn retire_idle() {
     tracing::debug!(
         mb = bytes >> 20,
         since_start_mb = all >> 20,
-        "heaps of placed buffers: heaps of the card wholly free for 2 s released, the card past its target \
+        "heaps of placed buffers: heaps of the card wholly free for 2 s released, the card pressed for room \
          (WHISKEY_HEAP_RETIRE_IDLE=0 keeps them)"
     );
 }

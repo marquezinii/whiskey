@@ -1772,7 +1772,7 @@ impl Store {
             while self.drop_for_target(frame).is_some() {}
             return;
         };
-        self.ceiling = kept_ceiling(kept_cap());
+        self.ceiling = kept_ceiling(kept_cap(), crate::cardmem::guarding());
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
@@ -1811,9 +1811,14 @@ impl Store {
 }
 
 /// The most bytes the kept side holds, if anything bounds it beside the budget's free-space
-/// rule: `asked`, the player's ceiling ([`kept_cap`]).
-fn kept_ceiling(asked: Option<u64>) -> Option<u64> {
-    asked
+/// rule: `asked`, the player's ceiling ([`kept_cap`]), and while the card's guard acts
+/// (`guarded`, `crate::cardmem::guarding`) at most its floor, `crate::cardmem::GUARD_FLOOR`.
+fn kept_ceiling(asked: Option<u64>, guarded: bool) -> Option<u64> {
+    let floor = guarded.then_some(crate::cardmem::GUARD_FLOOR);
+    match (asked, floor) {
+        (Some(a), Some(f)) => Some(a.min(f)),
+        (a, f) => a.or(f),
+    }
 }
 
 /// `WHISKEY_KEPT_MIPS_MB=<n>` (off until asked for): the kept textures hold at most `n` MiB
@@ -2993,8 +2998,17 @@ mod kept_ceiling_tests {
         assert_eq!(kept_cap_of(Some("0")), Some(0));
         // A number past what bytes can count asks for none.
         assert_eq!(kept_cap_of(Some(&u64::MAX.to_string())), None);
-        assert_eq!(kept_ceiling(None), None);
-        assert_eq!(kept_ceiling(Some(256 << 20)), Some(256 << 20));
+        assert_eq!(kept_ceiling(None, false), None);
+        assert_eq!(kept_ceiling(Some(256 << 20), false), Some(256 << 20));
+    }
+
+    #[test]
+    fn while_the_guard_acts_the_kept_textures_hold_its_floor_or_a_lower_ceiling() {
+        let floor = crate::cardmem::GUARD_FLOOR;
+        assert_eq!(kept_ceiling(None, true), Some(floor));
+        assert_eq!(kept_ceiling(Some(4 << 30), true), Some(floor));
+        assert_eq!(kept_ceiling(Some(64 << 20), true), Some(64 << 20));
+        assert_eq!(kept_ceiling(Some(0), true), Some(0));
     }
 }
 
