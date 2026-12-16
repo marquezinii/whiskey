@@ -79,6 +79,16 @@ pub fn make(l: &Layout, pc: Option<&Pc>, version: &str, checks: &[String], stamp
             write(name, &String::from_utf8_lossy(end))?;
         }
     }
+    // The layer keeps its crash log and its record of failures (numbers only: what was sent to
+    // the card last) in the title's folder of the data, not in logs.
+    for title in std::fs::read_dir(l.data()).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+        for name in ["crashes.log", "failure-record.txt"] {
+            if let Ok(bytes) = std::fs::read(title.join(name)) {
+                let end = &bytes[bytes.len().saturating_sub(LOG_BYTES)..];
+                write(name, &String::from_utf8_lossy(end))?;
+            }
+        }
+    }
     let zip = dir.join(format!("whiskey-support-{stamp}.zip"));
     let status = Command::new(system_tool("tar.exe"))
         .args(["-a", "-c", "-f"])

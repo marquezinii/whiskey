@@ -22,9 +22,12 @@
 //! and the log says so, as an error naming the container and Windows' error. Before, the title
 //! was told, and its save was lost the same way.
 //!
-//! `WHISKEY_SAVE_ASIDE`: unset, on a hard disk only; `0` (`off`) never; any other value on
-//! every disk. The idea is Porto's (0.1.1, "Saves on a hard disk"), written here anew from its
-//! description: Porto publishes its binaries only.
+//! So it trades a little of running correctly (a failure the title is not told of, and the
+//! moment between the answer and the write, when a crash loses what the title was told was
+//! saved) for even frame times on one kind of disk, and is off unless asked:
+//! `WHISKEY_SAVE_ASIDE=1` on a hard disk only, `=always` on every disk. The idea is Porto's
+//! (0.1.1, "Saves on a hard disk"), written here anew from its description: Porto publishes
+//! its binaries only.
 
 use std::path::Path;
 use std::sync::mpsc::Sender;
@@ -63,19 +66,20 @@ pub(super) fn aside(root: &Path) -> bool {
             } else {
                 "each update is written as the title submits it"
             },
-            if switch.is_some() { ", set" } else { "; a hard disk writes aside" },
+            if switch.is_some() { ", set" } else { " unset; =1 writes aside on a hard disk" },
         );
         aside
     })
 }
 
-/// The decision of [`aside`]: the switch's value if it is set (`0`, `off`, `false` or blank:
-/// never; anything else: always), else whether the volume has a seek penalty (`None`: it did
-/// not say, and nothing changes).
+/// The decision of [`aside`]: never unless the switch asks (unset, blank or off); `always` on
+/// every disk; on (`1`, `on`, `true`) where the volume has a seek penalty (`None`: it did not
+/// say, and nothing changes).
 fn writes_aside(switch: Option<&str>, seek_penalty: Option<bool>) -> bool {
-    match switch {
-        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | ""),
-        None => seek_penalty == Some(true),
+    match switch.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") => false,
+        Some("always") => true,
+        Some(v) => whiskey_core::switch::switch_on(v) && seek_penalty == Some(true),
     }
 }
 
@@ -264,18 +268,25 @@ mod tests {
     }
 
     #[test]
-    fn a_hard_disk_writes_aside_and_an_ssd_or_an_unknown_disk_does_not() {
-        assert!(writes_aside(None, Some(true)));
-        assert!(!writes_aside(None, Some(false)));
-        assert!(!writes_aside(None, None));
+    fn nothing_is_written_aside_unless_asked_whatever_the_disk() {
+        assert!(!writes_aside(None, Some(true)));
+        assert!(!writes_aside(Some(""), Some(true)));
+        assert!(!writes_aside(Some("0"), Some(true)));
+        assert!(!writes_aside(Some(" off "), Some(true)));
     }
 
     #[test]
-    fn the_switch_decides_whatever_the_disk() {
-        assert!(!writes_aside(Some("0"), Some(true)));
-        assert!(!writes_aside(Some(" off "), Some(true)));
-        assert!(writes_aside(Some("1"), Some(false)));
-        assert!(writes_aside(Some("on"), None));
+    fn asked_a_hard_disk_writes_aside_and_an_ssd_or_an_unknown_disk_does_not() {
+        assert!(writes_aside(Some("1"), Some(true)));
+        assert!(writes_aside(Some("On"), Some(true)));
+        assert!(!writes_aside(Some("1"), Some(false)));
+        assert!(!writes_aside(Some("1"), None));
+    }
+
+    #[test]
+    fn always_writes_aside_on_every_disk() {
+        assert!(writes_aside(Some("always"), Some(false)));
+        assert!(writes_aside(Some(" ALWAYS "), None));
     }
 
     #[test]

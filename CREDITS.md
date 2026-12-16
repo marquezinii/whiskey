@@ -107,6 +107,11 @@ Each ported file says where it came from, at its top.
   the ceiling on kept textures (V1.8 and V2.3, e8e25f0), all written here anew.
 - **[yotikz](https://github.com/Kosko4578/yotikz)** by Kosko4578, after the import
   (GPL-3.0-or-later): ray tracing's decode passes waiting for the title's writes (0846d64).
+- **[Porto](https://github.com/moesuito-dev/porto-releases)** by moesuito-dev
+  (GPL-3.0-or-later, published as binaries): ideas from its notes (DIFFERENCES.md, 0.1.x),
+  written here anew without its code: ray tracing's frees held until the card is done, a record
+  of failures beside the crash log, the queues' progress when the card stops, a game file that
+  will not open tried again, and saves on a hard disk written by a thread of their own.
 - **VODKA**, this round's too: the alias pool's overlap limit and the shore's pair (pull
   requests 443 and 2209), the upscaler's secondary bias (1099), the Focus view's targets apart
   (2434), the cube map's lowest level and dual-source blending (1498), a branch on a negated

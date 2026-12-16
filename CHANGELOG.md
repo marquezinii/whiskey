@@ -116,6 +116,17 @@ publishes that version's section as the release's notes. The format follows
   translator or in a pipeline's making is caught instead of ending the game; the audio heap stays
   allocated while the decoder reads it.
 - The decoded-data cache of DirectStorage is marked as Whiskey's and made again once.
+- After Porto's notes, written anew: a range of ray tracing's memory the game frees is given
+  back only once the card has run what may still use it (`WHISKEY_RT_HOLD_FREES=0` goes back); a
+  record of the last work sent to the card, numbers only, is written as `failure-record.txt`
+  beside the crash log when the card is lost, hangs or the game crashes, and the launcher's
+  support bundle carries both (`WHISKEY_FAILURE_RECORD=0` leaves it out); when the card stops,
+  the log says how far each queue got; a game file Windows refuses to open (an antivirus, a
+  backup holding it) is tried again for 3 s, then named in the log with Windows' error
+  (`WHISKEY_FILE_RETRY_MS=0` goes back). `WHISKEY_SAVE_ASIDE=1`, off unless asked: on a hard
+  disk, a save is checked at once and written by a thread of its own, so the game does not stand
+  still for the disk at each autosave; the game is then told it saved before the file is on the
+  disk, which is why it is not on.
 - Every switch reads alike: `0`, `off`, `false`, `no` and a blank turn it off, `1`, `on`, `true`
   turn it on, whatever the case. Some took any value as on before, `0` too (`WHISKEY_D3D12_DRED`
   among them), and some took `off` as on; a fix that is on stays on with a blank.
