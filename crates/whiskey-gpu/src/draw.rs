@@ -467,7 +467,7 @@ pub(crate) struct State {
     /// The host copies those recordings named (whether the index buffer's,
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
-    input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    input_copies: Vec<(bool, FoundCopy, u64, u64)>,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -568,9 +568,9 @@ impl Memo {
     }
 
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
-    /// found and kept.
+    /// found and kept; the fed heap's lent ([`FoundCopy`]).
     #[track_caller]
-    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<FoundCopy> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(not(feature = "diagnostics"))]
@@ -595,7 +595,7 @@ impl Memo {
                     fresh.as_ref().map(|f| (f, address, len)),
                 );
             }
-            return Some(fed.clone());
+            return Some(FoundCopy::Fed(fed));
         }
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::seq();
@@ -630,7 +630,7 @@ impl Memo {
                 );
             }
             shadow.used_again();
-            return Some(shadow.clone());
+            return Some(FoundCopy::Counted(shadow.clone()));
         }
         #[cfg(feature = "diagnostics")]
         drawstat::add(
@@ -647,7 +647,29 @@ impl Memo {
             }
             self.slots[i] = Some((address, len, shadow.clone()));
         }
-        found
+        found.map(FoundCopy::Counted)
+    }
+}
+
+/// A host copy [`Memo::find`] gives. The fed heap's is lent, not counted: it
+/// lives for the run (`crate::heapfeed::copy_holding`), and every recording
+/// thread's finds in the heap answer with that one copy, so a count taken
+/// and given back at each find had them all write the one count, a line of
+/// memory passed from core to core at every root view, vertex or index
+/// buffer and table constants they bound there. Any other copy is counted.
+enum FoundCopy {
+    Fed(&'static std::sync::Arc<crate::shadow::Shadow>),
+    Counted(std::sync::Arc<crate::shadow::Shadow>),
+}
+
+impl std::ops::Deref for FoundCopy {
+    type Target = std::sync::Arc<crate::shadow::Shadow>;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            FoundCopy::Fed(copy) => copy,
+            FoundCopy::Counted(copy) => copy,
+        }
     }
 }
 
@@ -2020,7 +2042,7 @@ fn view_bias(
     roots: &[Root],
     blocks: &[UploadBlock],
     slot: u8,
-    find: impl FnOnce(u64) -> Option<std::sync::Arc<crate::shadow::Shadow>>,
+    find: impl FnOnce(u64) -> Option<FoundCopy>,
 ) -> u32 {
     let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
         return 0;
@@ -2899,7 +2921,9 @@ impl State {
         if kind == USER_VIEW_BIAS {
             // ([`view_bias`]; a bind takes it with the list's memo,
             // `State::bind`.)
-            return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| crate::shadow::find(a, 1));
+            return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| {
+                crate::shadow::find(a, 1).map(FoundCopy::Counted)
+            });
         }
         if kind.wrapping_sub(whiskey_shader::emit::sites::USER_RTAS) < u32::from(whiskey_shader::emit::sites::RTAS_VIEWS) {
             // The host structure view a ray query traces (`bind` binds it); the shader

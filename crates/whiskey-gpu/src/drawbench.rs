@@ -72,6 +72,16 @@ fn bench_a_shared_count_taken_at_each_find() {
     let six: Vec<f64> = threads.into_iter().map(|t| t.join().unwrap()).collect();
     let six = six.iter().sum::<f64>() / six.len() as f64;
     println!("bench: a shared count taken and given back at a find: {alone:.1} ns on one thread, {six:.1} ns on each of six");
+    // What a find in the fed heap does now (`super::FoundCopy::Fed`): the
+    // copy lent, nothing written.
+    let lend = |_| {
+        black_box(&**black_box(one));
+    };
+    let alone = per_call(10_000_000, 5, lend);
+    let threads: Vec<_> = (0..6).map(|_| std::thread::spawn(move || per_call(10_000_000, 5, lend))).collect();
+    let six: Vec<f64> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    let six = six.iter().sum::<f64>() / six.len() as f64;
+    println!("bench: the copy lent at a find: {alone:.1} ns on one thread, {six:.1} ns on each of six");
 }
 
 /// A host copy over a test buffer of the host GPU, of `len` bytes of
