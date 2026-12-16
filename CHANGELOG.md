@@ -7,6 +7,38 @@ publishes that version's section as the release's notes. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-15
+
+Steadier and lighter where the game is heaviest: less of the processor for each draw, a guard
+that keeps the layer within the card's memory, crashes others found fixed here, audio that does
+not wait for the decoder, and a launcher with more of the game's own settings.
+
+> **About this release.** Most of what this version changes is fixes and ideas from the projects
+> Whiskey builds on, written or ported for it. Each change builds and passes its tests, but most
+> were **not played in Whiskey before this release, and no frame rate was measured**; each one
+> that could surprise someone has a switch to go back, named below. If something looks or runs
+> worse than in 0.1.0, an [issue](https://github.com/marquezinii/whiskey/issues/new/choose) with
+> the support bundle from *Help* is the fastest way to a fix.
+
+### Highlights
+
+- **Less waiting on the processor**: each of the game's 10,000 and more draws a frame costs the
+  layer less, the game's threads and the decompression's are ranked so they crowd each other
+  less, and the layer's work no longer waits on locks it can do without.
+- **Within the card's memory**: past 90% of the card's budget, the layer lets go of what is not on
+  screen until it is back under 85%, and the log says what holds the card's memory, kind by kind.
+- **Fewer crashes**: a dozen crashes found by other projects fixed (a page fault in streamed
+  geometry, out of memory at the first frame, unfilled draw records, and others); a failure
+  inside one recorded call no longer ends the game; when the card fails, a record of what was
+  sent to it last is kept for the support bundle.
+- **Audio**: voices decoded ahead of the game, and a mixer that never waits for the decoder.
+- **The launcher**: a preset like the Series S for PCs with room to spare, ray tracing at the
+  game's minimum, the rest of the menu in the game's picture settings before playing, *Native
+  (DLAA)*, a look of its own, and the menu in the game (F10) in Portuguese too.
+- **Logs worth sending**: every run's log is kept, and the log says, every ten seconds, how the
+  processor's threads are used.
+- **The first start after updating translates the shaders again, once, and takes long.**
+
 ### Audio
 
 - The XMA voices decode up to 60 ms ahead of their rings, wait 50 ms for the game's next buffer

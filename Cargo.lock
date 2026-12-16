@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "whiskey"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -604,7 +604,7 @@ dependencies = [
 
 [[package]]
 name = "whiskey-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "thiserror",
@@ -613,7 +613,7 @@ dependencies = [
 
 [[package]]
 name = "whiskey-formats"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fast-bcpack",
  "whiskey-core",
@@ -621,7 +621,7 @@ dependencies = [
 
 [[package]]
 name = "whiskey-game"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "memchr",
  "thiserror",
@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "whiskey-gpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "whiskey-hle"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "libdeflater",
@@ -672,7 +672,7 @@ dependencies = [
 
 [[package]]
 name = "whiskey-launcher"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "windows",
  "windows-sys",
@@ -680,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "whiskey-loader"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -694,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "whiskey-pe"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "object",
  "thiserror",
@@ -702,7 +702,7 @@ dependencies = [
 
 [[package]]
 name = "whiskey-pipeline"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "whiskey-shader"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "thiserror",
@@ -725,7 +725,7 @@ dependencies = [
 
 [[package]]
 name = "whiskey-tracy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",
