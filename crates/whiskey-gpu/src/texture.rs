@@ -224,6 +224,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             ),
         );
     }
+    // (Copies between the title's draws: no indirect execution spans them.)
+    crate::drawruns::other();
     // SAFETY: an open list and live resources; the buffer is as big as
     // the footprints and rests in the common state between copies.
     unsafe {

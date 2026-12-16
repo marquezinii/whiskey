@@ -2444,7 +2444,7 @@ impl State {
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
-        if self.topology != topology || !self.topology_set {
+        if crate::drawruns::on() && (self.topology != topology || !self.topology_set) {
             self.runs.changed(crate::drawruns::OTHER);
         }
         self.topology = topology;
@@ -2778,7 +2778,7 @@ impl State {
     /// (Each notes for `crate::drawruns` a value other than the one it
     /// replaces: state no command signature sets.)
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
-        if self.viewports != viewports {
+        if crate::drawruns::on() && self.viewports != viewports {
             self.runs.changed(crate::drawruns::OTHER);
         }
         self.viewports.clear();
@@ -2787,7 +2787,7 @@ impl State {
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
-        if self.scissors != rects {
+        if crate::drawruns::on() && self.scissors != rects {
             self.runs.changed(crate::drawruns::OTHER);
         }
         self.scissors.clear();
@@ -2796,7 +2796,7 @@ impl State {
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
-        if self.blend.as_ref() != factor {
+        if crate::drawruns::on() && self.blend.as_ref() != factor {
             self.runs.changed(crate::drawruns::OTHER);
         }
         self.blend = factor.copied();
@@ -2804,7 +2804,7 @@ impl State {
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
-        if self.stencil != Some(reference) {
+        if crate::drawruns::on() && self.stencil != Some(reference) {
             self.runs.changed(crate::drawruns::OTHER);
         }
         self.stencil = Some(reference);
@@ -2812,7 +2812,7 @@ impl State {
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
-        if self.depth_bounds != Some([min, max]) {
+        if crate::drawruns::on() && self.depth_bounds != Some([min, max]) {
             self.runs.changed(crate::drawruns::OTHER);
         }
         self.depth_bounds = Some([min, max]);

@@ -10764,6 +10764,8 @@ impl HostList {
             from
         };
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
+        // (A barrier between the title's draws: no indirect execution spans it.)
+        crate::drawruns::other();
         // SAFETY: an open list and a live texture.
         unsafe { self.list.ResourceBarrier(&[barrier]) };
     }
@@ -11122,6 +11124,8 @@ impl HostList {
         let constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
             | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
             | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        // (A copy between the title's draws: no indirect execution spans it.)
+        crate::drawruns::other();
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
