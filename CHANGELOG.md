@@ -52,6 +52,8 @@ not wait for the decoder, and a launcher with more of the game's own settings.
   samples), the decoder's lock is not held while the audio memory is zeroed, the controller's
   haptics never make the mixer wait for their ring, a context's fields are written with a
   compare-exchange, and a sample that is not a number is taken as zero in the reverb.
+- The reverb's sums are made with the processor's AVX instructions (`WHISKEY_DSP_SIMD=0` goes
+  back).
 
 ### Video memory
 
@@ -108,6 +110,10 @@ not wait for the decoder, and a launcher with more of the game's own settings.
 
 ### Frame times
 
+- The card's memory is looked at once a second by a thread of its own, not by the one that
+  presents, where the look took milliseconds at times (`WHISKEY_MEMORY_LOOK_ASIDE=0` goes back).
+- Off unless asked, to compare: `WHISKEY_STAGING_TRIM=1` gives back the upload memory left idle,
+  and `WHISKEY_SKIP_EMPTY_WORK=1` lets go of draws that would run no work.
 - Less of the processor for each of the 10,000 and more draws a frame: the draw counts every
   recording thread kept in one shared place are spread one place a thread, a find in the fed heap
   lends its copy instead of counting it, and a root view in a list's block is found without a
@@ -214,6 +220,8 @@ not wait for the decoder, and a launcher with more of the game's own settings.
   preset already set stays. Expected to fit from the console's own memory, not run in the game.
 - The preset row is greyed out while the game runs, as the rows that write the game's settings
   are: F10 owns them then.
+- The install's check (a file missing from `bin`, a folder that cannot be written, the drive's
+  free room, a small card or RAM) and the errors a start can give are in Portuguese too.
 - Ray tracing has a third choice, **The game's minimum**, between On and Off: the card's ray
   tracing stays on and the game's five ray-tracing settings go to their lowest, where Off drops
   the passes without the game knowing. Less than the console's, so a choice and never the
