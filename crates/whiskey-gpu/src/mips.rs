@@ -1856,10 +1856,21 @@ pub struct Loaded {
     /// chunks are read before its place), and their size.
     pub memory: usize,
     pub size: u64,
+    /// The most of its memory's start the title's CPU row reader can ask
+    /// for at the texture's width (`apps/whiskey` `mips.rs`
+    /// `rows_from_memory`): kept as placed where the layer cannot rebuild
+    /// them ([`placed_row_prefix`]).
+    pub row_prefix_len: usize,
 }
 
 /// A loaded handle's own part of its record.
 struct Loading {
+    /// The first bytes of its memory as the title placed them, padding
+    /// included, which no read back from the card can give
+    /// ([`placed_row_prefix`]); let go of for good once a resource object
+    /// is made at the handle, as the title's lists may change the texture
+    /// from then.
+    row_prefix: Option<Arc<[u8]>>,
     /// The texture's memory field names the handle ([`field_names`]), and
     /// whether the front end has said so once (before that the handle lives
     /// whatever names it: the title is creating its resource).
@@ -1912,6 +1923,14 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let shape = crate::texevents::handle_shape(&key, 0);
     let hosted = shape.as_deref().and_then(Hosted::for_loaded);
     let texture = l.texture;
+    let bytes: &[u8] = if l.memory == 0 || l.size == 0 {
+        &[]
+    } else {
+        // SAFETY: the texture's bytes, which the title's own constructor
+        // gave the card as its memory: committed and readable, written by
+        // the storage read before the place.
+        unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) }
+    };
     let range = Range {
         kind: Kind::Whole,
         texinfo: l.texture,
@@ -1935,15 +1954,17 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         next_change: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
-        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, unsent: None, sent: false })),
+        loaded: Some(Box::new(Loading { row_prefix: None, field: false, told: false, objects: 0, unsent: None, sent: false })),
     };
     let mut ops = Vec::new();
+    // Whether the layer can rebuild the texture's memory from its levels
+    // (`memory_start`): it is hosted, and every piece was where its layout
+    // puts it. Where it cannot, the start of the bytes is kept as placed for
+    // the title's CPU row reader ([`placed_row_prefix`]); where it can, the
+    // rebuilding serves as before and no copy is held.
+    let mut rebuilt = false;
     match (&shape, &hosted) {
-        (Some(shape), Some(hosted)) if l.memory != 0 && l.size != 0 => {
-            // SAFETY: the texture's bytes, which the title's own constructor
-            // gave the card as its memory: committed and readable, written
-            // by the storage read before the place.
-            let bytes = unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) };
+        (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
             let layout = shape.layout();
@@ -1957,6 +1978,8 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                         l.size, layout.size
                     )
                 });
+            } else {
+                rebuilt = d.upload.is_some();
             }
             if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
                 && let Some(loading) = record.loaded.as_mut()
@@ -1973,6 +1996,13 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                  no bytes: it is not uploaded"
             )
         }),
+    }
+    let prefix = l.row_prefix_len.min(bytes.len());
+    if !rebuilt
+        && prefix != 0
+        && let Some(loading) = record.loaded.as_mut()
+    {
+        loading.row_prefix = Some(Arc::from(&bytes[..prefix]));
     }
     let handle = with_mips(|m| {
         let handle = insert(m, record);
@@ -2109,6 +2139,17 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
     // so it lives meanwhile).
     match hosted.texture(crate::texevents::Maker::Slot) {
         Some(texture) => {
+            // The placed bytes go before the object is handed out, even in a
+            // layout that only reads: the title's lists may write the texture
+            // through it from now on (the object names the handle, so the
+            // record lives).
+            with_mips(|m| {
+                if let Ok(r) = record(m, handle)
+                    && let Some(l) = r.loaded.as_mut()
+                {
+                    l.row_prefix = None;
+                }
+            });
             add(OBJECTS_MADE, 1);
             AtHandle::Loaded(texture.clone(), hosted.rest().0 as u32)
         }
@@ -2322,6 +2363,19 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     // SAFETY: the read-back buffer's bytes hold each footprint.
     let bytes = unsafe { tight(bytes.as_ptr(), &plan.parts, plan.rows, plan.row_bytes) };
     Some(plan.image(bytes))
+}
+
+/// The first bytes of loaded handle `handle`'s memory as the title placed
+/// them, kept when it was handed out ([`Loaded::row_prefix_len`]), if they
+/// hold the `len` asked for (or the whole texture, a smaller one) and no
+/// resource object was ever made at the handle. The reader keeps a
+/// reference of its own. (clancy-larp 9149bb6.)
+pub fn placed_row_prefix(handle: u64, len: usize) -> Option<Arc<[u8]>> {
+    with_mips(|m| {
+        let r = record(m, handle).ok()?;
+        let bytes = r.loaded.as_ref()?.row_prefix.as_ref()?;
+        (bytes.len() >= len.min(r.range.size as usize)).then(|| bytes.clone())
+    })
 }
 
 /// The first `len` bytes of loaded handle `handle`'s memory as the title
