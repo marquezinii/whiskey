@@ -616,6 +616,7 @@ name = "whiskey-formats"
 version = "0.1.0"
 dependencies = [
  "fast-bcpack",
+ "whiskey-core",
 ]
 
 [[package]]
@@ -639,6 +640,7 @@ dependencies = [
  "blake3",
  "cc",
  "tracing",
+ "whiskey-core",
  "whiskey-formats",
  "whiskey-pipeline",
  "whiskey-shader",
@@ -656,6 +658,7 @@ dependencies = [
  "libdeflater",
  "opus-pure",
  "tracing",
+ "whiskey-core",
  "whiskey-formats",
  "whiskey-game",
  "whiskey-gpu",
@@ -726,6 +729,7 @@ version = "0.1.0"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",
+ "whiskey-core",
  "windows-sys",
 ]
 

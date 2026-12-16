@@ -513,9 +513,11 @@ fn worker_priority_of(value: Option<&str>) -> Option<i32> {
         THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST,
     };
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("0" | "normal") => None,
+        Some("normal") => None,
         Some("lowest") => Some(THREAD_PRIORITY_LOWEST),
         Some("above") => Some(THREAD_PRIORITY_ABOVE_NORMAL),
+        // `0`, and the other words a switch is off for: not lowered.
+        Some(v) if !v.is_empty() && !whiskey_core::switch::switch_on(v) => None,
         _ => Some(THREAD_PRIORITY_BELOW_NORMAL),
     }
 }

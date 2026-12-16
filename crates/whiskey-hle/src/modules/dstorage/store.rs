@@ -41,7 +41,7 @@ use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
 pub(crate) fn check() -> bool {
     static CHECK: OnceLock<bool> = OnceLock::new();
     cfg!(feature = "diagnostics")
-        && *CHECK.get_or_init(|| std::env::var_os("WHISKEY_DSTORAGE_CACHE_CHECK").is_some_and(|v| v == "1"))
+        && *CHECK.get_or_init(|| whiskey_core::switch::switch("WHISKEY_DSTORAGE_CACHE_CHECK", false))
 }
 
 /// The decoded-data cache's magic. A cache from another layer or an earlier format has another

@@ -134,12 +134,10 @@ pub struct Tables {
 pub const FAST_VERSION: &str = fast_bcpack::VERSION;
 
 /// Whether streams go to fast-bcpack first: unless `WHISKEY_FAST_BCPACK=0`
-/// (or `off`), which keeps this file's decoder alone, as before.
+/// (or another word a switch is off for, `whiskey_core::switch`), which keeps
+/// this file's decoder alone, as before.
 pub fn fast_decoding() -> bool {
-    !matches!(
-        std::env::var("WHISKEY_FAST_BCPACK").ok().as_deref().map(str::trim),
-        Some("0" | "off")
-    )
+    whiskey_core::switch::switch("WHISKEY_FAST_BCPACK", true)
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -333,7 +331,7 @@ impl Tables {
 /// fix (skip the word after the widths, 31 indices), for an A/B. Off by
 /// default: that reading differs from the console's decoder.
 pub fn old_bc7_reading() -> bool {
-    std::env::var_os("WHISKEY_BCPACK_OLD_BC7").is_some_and(|v| v == "1")
+    whiskey_core::switch::switch("WHISKEY_BCPACK_OLD_BC7", false)
 }
 
 const MAX_RETAINED_RECORDS: usize = 8 << 20;

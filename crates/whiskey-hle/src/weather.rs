@@ -124,13 +124,10 @@ const BASES: [&str; 4] = ["rain", "drizzle", "shower", "thunderstorm"];
 const RARE: [&str; 2] = ["hurricane", "tropicalstorm"];
 
 /// Whether `WHISKEY_WEATHER_FIX` (its value, `None` unset) asks for the
-/// fix: `0` no, `1` yes, else [`ON_BY_DEFAULT`].
+/// fix: `0`, `off`, `false` or `no` no, `1`, `on` or another word yes,
+/// unset or blank [`ON_BY_DEFAULT`] (`whiskey_core::switch`).
 pub fn wanted(value: Option<&str>) -> bool {
-    match value.map(str::trim) {
-        Some("0") => false,
-        Some("1") => true,
-        _ => ON_BY_DEFAULT,
-    }
+    whiskey_core::switch::switch_value(value, ON_BY_DEFAULT)
 }
 
 /// What the game's scripts and missions hold the weather by, as one look
@@ -1017,7 +1014,8 @@ mod tests {
         assert!(wanted(Some("1")));
         assert_eq!(wanted(None), ON_BY_DEFAULT);
         assert_eq!(wanted(Some("")), ON_BY_DEFAULT);
-        assert_eq!(wanted(Some("off")), ON_BY_DEFAULT);
+        assert!(!wanted(Some("off")) && !wanted(Some("False")), "the words of the layer's other switches");
+        assert!(wanted(Some("on")) && wanted(Some("true")));
     }
 
     #[test]

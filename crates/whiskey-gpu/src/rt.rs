@@ -236,7 +236,7 @@ fn make_ready() -> Option<Ready> {
     TIER.store(tier as u64, Ordering::Relaxed);
     // `WHISKEY_RAY_TRACING=0`: none, as on a card without it (a way to play where the card's
     // ray tracing stops answering).
-    if std::env::var("WHISKEY_RAY_TRACING").is_ok_and(|v| v.trim() == "0") {
+    if !crate::perf_flags::switch("WHISKEY_RAY_TRACING", true) {
         tracing::warn!("host ray tracing: off (WHISKEY_RAY_TRACING=0)");
         return None;
     }

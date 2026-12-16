@@ -89,11 +89,7 @@ static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 /// not set). The idea is DarlingLucia's `texheap_fit` (Praisser/DarlingLucia, commit b9bae8ef,
 /// GPL-3.0).
 fn fit_wanted(value: Option<&str>, short_of_room: bool) -> bool {
-    match value.map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => short_of_room,
-    }
+    whiskey_core::switch::switch_said(value).unwrap_or(short_of_room)
 }
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {

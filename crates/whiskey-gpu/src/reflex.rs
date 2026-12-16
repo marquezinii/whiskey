@@ -157,20 +157,49 @@ fn given_mode() -> u8 {
     if wanted == Mode::Off as u8 && crate::dlssfg::dlss_asked() { Mode::On as u8 } else { wanted }
 }
 
-/// For the settings menu: how the mode stands now.
-pub fn status() -> String {
+/// For the settings menu, in its language (`pt`, `crate::menu_words`): how
+/// the mode stands now.
+pub fn status(pt: bool) -> String {
     let wanted = given_mode();
     if GIVEN.load(Relaxed) != wanted {
-        return "Given to the driver at the title's next frame.".to_owned();
+        return said(&Said::AtFrame, pt);
     }
     if wanted != WANTED.load(Relaxed) {
-        return "On while DLSS generates frames: it runs only with Reflex.".to_owned();
+        return said(&Said::ForFrameGeneration, pt);
     }
     match API.get() {
-        Some(Err(why)) if wanted != Mode::Off as u8 => format!("Not there: {why}."),
-        _ if wanted != Mode::Off as u8 && !ACTIVE.load(Relaxed) => "The driver refused the mode.".to_owned(),
+        Some(Err(why)) if wanted != Mode::Off as u8 => said(&Said::NotThere(why), pt),
+        _ if wanted != Mode::Off as u8 && !ACTIVE.load(Relaxed) => said(&Said::Refused, pt),
         _ => String::new(),
     }
+}
+
+/// A sentence of [`status`].
+enum Said<'a> {
+    /// The mode asked for is given at the title's next frame.
+    AtFrame,
+    /// On although asked off: DLSS generates frames.
+    ForFrameGeneration,
+    /// NVAPI is not there, and why.
+    NotThere(&'a str),
+    /// The driver refused the mode.
+    Refused,
+}
+
+/// A sentence of [`status`] in the menu's language.
+fn said(said: &Said, pt: bool) -> String {
+    use crate::menu_words::{reason, tr};
+    match said {
+        Said::AtFrame => tr(pt, "Given to the driver at the title's next frame.", "Passado ao driver no próximo quadro do jogo."),
+        Said::ForFrameGeneration => tr(
+            pt,
+            "On while DLSS generates frames: it runs only with Reflex.",
+            "Ligado enquanto o DLSS gera quadros: ele só roda com o Reflex.",
+        ),
+        Said::NotThere(why) => return format!("{} {}.", tr(pt, "Not there:", "Indisponível:"), reason(why, pt)),
+        Said::Refused => tr(pt, "The driver refused the mode.", "O driver recusou o modo."),
+    }
+    .to_owned()
 }
 
 /// Where the calls go: Streamline's where it is set up
@@ -554,4 +583,37 @@ pub(crate) fn line() {
         NOT_RUN.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
     );
+}
+
+#[cfg(test)]
+mod menu_line_tests {
+    use super::{Said, said, status};
+    use crate::menu_words::ROOM;
+
+    /// Every sentence of Reflex's line in the settings menu is in both languages and fits its
+    /// row, and the line the menu shows follows the language it is asked in.
+    #[test]
+    fn reflexs_menu_line_is_in_english_and_portuguese() {
+        let all = [
+            Said::AtFrame,
+            Said::ForFrameGeneration,
+            Said::NotThere("no nvapi64.dll: the card's driver is not NVIDIA's"),
+            Said::Refused,
+        ];
+        for s in &all {
+            let (en, pt) = (said(s, false), said(s, true));
+            assert!(!en.is_empty() && en != pt, "{en}");
+            for line in [&en, &pt] {
+                assert!(line.chars().count() <= ROOM, "longer than the menu's row: {line}");
+            }
+        }
+        // Before the title's first frame the mode is yet to be given to the driver.
+        assert_eq!(
+            (status(false), status(true)),
+            (
+                "Given to the driver at the title's next frame.".to_owned(),
+                "Passado ao driver no próximo quadro do jogo.".to_owned()
+            )
+        );
+    }
 }

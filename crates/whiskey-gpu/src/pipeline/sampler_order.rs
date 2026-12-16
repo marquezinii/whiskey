@@ -85,7 +85,7 @@ static ORDER: Mutex<Option<Order>> = Mutex::new(None);
 /// Puts the samplers earlier runs met in their places, in the order they met them, on NVIDIA's
 /// driver. Right after the device is made, before any root signature.
 pub(crate) fn put_in_place(device: &ID3D12Device) {
-    if crate::host::on_wine() || std::env::var("WHISKEY_SAMPLER_ORDER").is_ok_and(|v| v.trim() == "0") || !nvidia(device)
+    if crate::host::on_wine() || !crate::perf_flags::switch("WHISKEY_SAMPLER_ORDER", true) || !nvidia(device)
     {
         return;
     }

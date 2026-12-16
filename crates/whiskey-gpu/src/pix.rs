@@ -37,9 +37,10 @@ fn installed() -> Option<PathBuf> {
         .max()
 }
 
-/// Loads the capture libraries if the switch is set; says which, or why not.
+/// Loads the capture libraries if the switch is on (`WHISKEY_PIX`; any value
+/// turned it on before, `0` too); says which, or why not.
 pub(crate) fn load() {
-    if std::env::var_os("WHISKEY_PIX").is_none() {
+    if !crate::perf_flags::switch("WHISKEY_PIX", false) {
         return;
     }
     let Some(folder) = installed() else {

@@ -3,23 +3,19 @@
 //!
 //! Ported from larp (larpcity/larp, commits 79a3a467 and 7404959e),
 //! GPL-3.0-or-later: [`opt_record_priority`] and its tests. larp reads it
-//! through a parser its core crate shares; this crate has none, so the
-//! words are matched here ([`switch_on`] for the plain on-or-off ones).
+//! through a parser its core crate shares; so does this layer
+//! (`whiskey_core::switch`, here [`switch_on`] and [`switch`] for the plain
+//! on-or-off ones).
 
 use std::sync::OnceLock;
 
-/// Whether a switch's value turns it on: anything but `0`, `off`, `false`
-/// or blanks, whatever the case and with the blanks around it left out
-/// (`set WHISKEY_X=0 ` in a `.cmd` keeps the blank).
-pub(crate) fn switch_on(value: &str) -> bool {
-    !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "")
-}
+/// Whether a switch's value turns it on: anything but `0`, `off`, `false`,
+/// `no` or blanks (`whiskey_core::switch::switch_on`).
+pub(crate) use whiskey_core::switch::switch_on;
 
-/// [`switch_on`] for the environment variable `name`; `unset` where it is
-/// not set.
-pub(crate) fn switch(name: &str, unset: bool) -> bool {
-    std::env::var_os(name).map_or(unset, |v| switch_on(&v.to_string_lossy()))
-}
+/// The switch `name`: `unset` where it is not set or blank, else
+/// [`switch_on`] (`whiskey_core::switch::switch`).
+pub(crate) use whiskey_core::switch::switch;
 
 /// The once-a-second look at the card's memory (`crate::hostmem::second`)
 /// is made by a thread of its own (`WHISKEY_MEMORY_LOOK_ASIDE`, on unless

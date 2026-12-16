@@ -79,8 +79,7 @@ impl Feedback {
 fn follows_input() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("WHISKEY_VIBRATION_FOLLOWS_INPUT")
-            .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        let on = whiskey_core::switch::switch("WHISKEY_VIBRATION_FOLLOWS_INPUT", true);
         tracing::info!(
             on,
             "controller feedback: muted while the keyboard or the mouse is used (WHISKEY_VIBRATION_FOLLOWS_INPUT)"

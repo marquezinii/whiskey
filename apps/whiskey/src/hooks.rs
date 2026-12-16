@@ -307,7 +307,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
 /// several frames gave the upscaler and frame generation motion that the
 /// picture did not have. `WHISKEY_TURN_LIMIT=1` keeps the title's limit.
 fn camera_turns(c: &whiskey_game::hooks::Capacities, base: usize) {
-    if std::env::var_os("WHISKEY_TURN_LIMIT").is_some_and(|v| v == "1") {
+    if whiskey_core::switch::switch("WHISKEY_TURN_LIMIT", false) {
         tracing::info!("hook: the camera's turn limit kept (WHISKEY_TURN_LIMIT=1)");
         return;
     }
@@ -2431,7 +2431,10 @@ unsafe extern "C" fn weather_update(_regs: *mut whiskey_loader::callhook::Regs) 
 pub fn weather(blake3_hex: &str, base: usize, size: usize) {
     let asked = std::env::var("WHISKEY_WEATHER_FIX").ok();
     if !whiskey_hle::weather::wanted(asked.as_deref()) {
-        let why = if asked.is_some() { "WHISKEY_WEATHER_FIX=0" } else { "off until tried in the game; WHISKEY_WEATHER_FIX=1 tries it" };
+        let why = match asked.as_deref().map(str::trim) {
+            Some(v) if !v.is_empty() => format!("WHISKEY_WEATHER_FIX={v}"),
+            _ => "off until tried in the game; WHISKEY_WEATHER_FIX=1 tries it".to_owned(),
+        };
         tracing::info!("weather fix: off ({why}), nothing placed: the game's weather as this build has it");
         return;
     }

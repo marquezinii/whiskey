@@ -35,7 +35,7 @@ fn toggles() -> u32 {
     if t != UNREAD {
         return t;
     }
-    let on = std::env::var("WHISKEY_PERF_OVERLAY").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
+    let on = crate::perf_flags::switch("WHISKEY_PERF_OVERLAY", false);
     let _ = TOGGLES.compare_exchange(UNREAD, u32::from(on), Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
 }

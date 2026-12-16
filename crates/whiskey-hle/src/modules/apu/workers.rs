@@ -40,7 +40,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// and the Opus results at moments this layer cannot see, and a result that is late where the plain
 /// path never made one is a change it may not take well; it is for trying until it has been played.
 fn switch_is_on(value: Option<&str>) -> bool {
-    matches!(value.map(str::trim), Some("1" | "on"))
+    whiskey_core::switch::switch_value(value, false)
 }
 
 /// Whether the decoder and the DSP use worker threads (`WHISKEY_AUDIO_ASYNC=1`; off by default). Read
@@ -399,6 +399,9 @@ mod tests {
         assert!(!switch_is_on(None));
         assert!(switch_is_on(Some("1")));
         assert!(switch_is_on(Some(" on ")));
+        assert!(switch_is_on(Some("true")));
+        assert!(!switch_is_on(Some("False")));
+        assert!(!switch_is_on(None));
         assert!(!switch_is_on(Some("")));
         assert!(!switch_is_on(Some("0")));
         assert!(!switch_is_on(Some("off")));

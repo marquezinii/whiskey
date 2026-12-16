@@ -464,22 +464,61 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     PASSES.fetch_add(1, Relaxed);
 }
 
-/// For the settings menu: which sharpener runs, or why none.
-pub fn status() -> String {
+/// For the settings menu, in its language (`pt`, `crate::menu_words`):
+/// which sharpener runs, or why none.
+pub fn status(pt: bool) -> String {
     if strength() <= 0.0 {
-        return "Off.".to_owned();
+        return said(&Said::Off, pt);
     }
     if let Some(why) = GIVEN_UP.get() {
-        return format!("NVIDIA Image Scaling failed: {why}.");
+        return said(&Said::Failed(why), pt);
     }
-    match crate::dlss::upscaler() {
-        crate::dlss::DLSS if LAST_DLSS.load(Relaxed) != 0 => {
-            let mode = if HDR.load(Relaxed) { "linear HDR" } else { "SDR" };
-            format!("NVIDIA Image Scaling on DLSS's picture ({mode}).")
+    said(
+        &match crate::dlss::upscaler() {
+            crate::dlss::DLSS if LAST_DLSS.load(Relaxed) != 0 => Said::OnDlss(Some(HDR.load(Relaxed))),
+            crate::dlss::DLSS => Said::OnDlss(None),
+            crate::dlss::FSR => Said::Rcas,
+            _ => Said::TitleOwn,
+        },
+        pt,
+    )
+}
+
+/// A sentence of [`status`].
+enum Said<'a> {
+    /// The strength is 0.
+    Off,
+    /// NVIDIA Image Scaling was given up for the run, and why.
+    Failed(&'a str),
+    /// NVIDIA Image Scaling sharpens DLSS's picture: linear HDR or SDR, once
+    /// DLSS has evaluated.
+    OnDlss(Option<bool>),
+    /// FSR sharpens its own picture.
+    Rcas,
+    /// The title's own upscaler answers, and nothing is sharpened.
+    TitleOwn,
+}
+
+/// A sentence of [`status`] in the menu's language.
+fn said(said: &Said, pt: bool) -> String {
+    use crate::menu_words::{reason, tr};
+    match said {
+        Said::Off => tr(pt, "Off.", "Desligado.").to_owned(),
+        Said::Failed(why) => {
+            format!("{} {}.", tr(pt, "NVIDIA Image Scaling failed:", "O NVIDIA Image Scaling falhou:"), reason(why, pt))
         }
-        crate::dlss::DLSS => "NVIDIA Image Scaling on DLSS's picture.".to_owned(),
-        crate::dlss::FSR => "FSR's own sharpening (RCAS).".to_owned(),
-        _ => "The title's own upscaler is not sharpened.".to_owned(),
+        Said::OnDlss(hdr) => {
+            let on = tr(pt, "NVIDIA Image Scaling on DLSS's picture", "NVIDIA Image Scaling na imagem do DLSS");
+            match hdr {
+                Some(true) => format!("{on} ({}).", tr(pt, "linear HDR", "HDR linear")),
+                Some(false) => format!("{on} (SDR)."),
+                None => format!("{on}."),
+            }
+        }
+        Said::Rcas => tr(pt, "FSR's own sharpening (RCAS).", "A nitidez do próprio FSR (RCAS).").to_owned(),
+        Said::TitleOwn => {
+            tr(pt, "The title's own upscaler is not sharpened.", "O upscaler do próprio jogo não ganha nitidez.").to_owned()
+        }
     }
 }
 
@@ -497,4 +536,35 @@ pub(crate) fn report(frames: f64) {
         MADE.load(Relaxed),
         GIVEN_UP.get().map_or(String::new(), |why| format!("; given up: {why}")),
     );
+}
+
+#[cfg(test)]
+mod menu_line_tests {
+    use super::{Said, said, status};
+    use crate::menu_words::ROOM;
+
+    /// Every sentence of the sharpening's line in the settings menu is in both languages and
+    /// fits its row, and the line the menu shows follows the language it is asked in.
+    #[test]
+    fn the_sharpenings_menu_line_is_in_english_and_portuguese() {
+        let all = [
+            Said::Off,
+            Said::Failed("its pipeline, HDR true (0x80070057)"),
+            Said::OnDlss(Some(true)),
+            Said::OnDlss(Some(false)),
+            Said::OnDlss(None),
+            Said::Rcas,
+            Said::TitleOwn,
+        ];
+        for s in &all {
+            let (en, pt) = (said(s, false), said(s, true));
+            assert!(!en.is_empty() && en != pt, "{en}");
+            for line in [&en, &pt] {
+                assert!(line.chars().count() <= ROOM, "longer than the menu's row: {line}");
+            }
+        }
+        assert_eq!(said(&Said::OnDlss(Some(true)), false), "NVIDIA Image Scaling on DLSS's picture (linear HDR).");
+        // No strength asked for in a test: off.
+        assert_eq!((status(false), status(true)), ("Off.".to_owned(), "Desligado.".to_owned()));
+    }
 }

@@ -1802,7 +1802,7 @@ fn kept_check() -> bool {
     #[cfg(feature = "diagnostics")]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("WHISKEY_KEPT_CHECK").is_some_and(|v| v == "1"))
+        *ON.get_or_init(|| crate::perf_flags::switch("WHISKEY_KEPT_CHECK", false))
     }
     #[cfg(not(feature = "diagnostics"))]
     false

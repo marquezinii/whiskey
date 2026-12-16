@@ -127,7 +127,7 @@ fn prefer_hid(mode: super::playstation::Mode, sdl_requested: bool) -> bool {
 fn ps_pads_to_hid() -> bool {
     prefer_hid(
         super::playstation::mode(),
-        std::env::var("WHISKEY_DS_SDL").is_ok_and(|v| v.trim() == "1"),
+        whiskey_core::switch::switch("WHISKEY_DS_SDL", false),
     )
 }
 

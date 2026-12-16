@@ -324,13 +324,19 @@ pub fn texture_drop_placed() {
     TEXTURE_DROP_PLACED.store(true, Relaxed);
 }
 
-/// The texture detail's line for the menu: empty when it takes effect.
-pub fn texture_drop_status() -> String {
-    if TEXTURE_DROP_PLACED.load(Relaxed) {
-        String::new()
-    } else {
-        "not in effect: the title's band choice is not the layer's on this build".to_owned()
-    }
+/// The texture detail's line for the menu, in its language (`pt`,
+/// `crate::menu_words`): empty when it takes effect.
+pub fn texture_drop_status(pt: bool) -> String {
+    if TEXTURE_DROP_PLACED.load(Relaxed) { String::new() } else { texture_drop_unplaced(pt).to_owned() }
+}
+
+/// [`texture_drop_status`] where the title's band choice is not the layer's.
+fn texture_drop_unplaced(pt: bool) -> &'static str {
+    crate::menu_words::tr(
+        pt,
+        "Not in effect: the title's band choice is not the layer's on this build.",
+        "Sem efeito: neste build a escolha de faixas do jogo não é a da camada.",
+    )
 }
 
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
@@ -371,14 +377,7 @@ fn reserve(placed: &AtomicU64, used: u64, bytes: u64, cap: u64) -> bool {
 /// `WHISKEY_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
     static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| {
-            let value = std::env::var("WHISKEY_ALIAS_SHARE").ok()?;
-            match value.trim().to_ascii_lowercase().as_str() {
-                "1" | "on" | "true" => Some(true),
-                "0" | "off" | "false" => Some(false),
-                _ => None,
-            }
-        });
+        std::sync::LazyLock::new(|| whiskey_core::switch::switch_said(std::env::var("WHISKEY_ALIAS_SHARE").ok().as_deref()));
     // By the first figures there are, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -568,5 +567,23 @@ mod tests {
         assert!(reserve(&placed, 80, 10, 100));
         assert_eq!(placed.load(Relaxed), 20);
         assert!(!reserve(&placed, u64::MAX, 1, u64::MAX - 1));
+    }
+}
+
+#[cfg(test)]
+mod menu_line_tests {
+    use super::{texture_drop_status, texture_drop_unplaced};
+    use crate::menu_words::ROOM;
+
+    /// The texture detail's line in the settings menu is in both languages and fits its row.
+    #[test]
+    fn the_texture_details_menu_line_is_in_english_and_portuguese() {
+        let (en, pt) = (texture_drop_unplaced(false), texture_drop_unplaced(true));
+        assert_ne!(en, pt);
+        for line in [en, pt] {
+            assert!(line.chars().count() <= ROOM, "longer than the menu's row: {line}");
+        }
+        // No build's band choice is the layer's in a test: the line says so, in either language.
+        assert_eq!((texture_drop_status(false), texture_drop_status(true)), (en.to_owned(), pt.to_owned()));
     }
 }

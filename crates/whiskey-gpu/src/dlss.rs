@@ -53,10 +53,12 @@ use crate::object::This;
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
-/// `WHISKEY_UPSCALER=off` leaves the title's own, unhooked.
+/// `WHISKEY_UPSCALER=off` leaves the title's own, unhooked, as `0`, the
+/// option's off by its number, and the other words a switch is off for
+/// (`crate::perf_flags::switch`).
 pub fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("WHISKEY_UPSCALER").map_or(true, |v| !v.trim().eq_ignore_ascii_case("off")))
+    *ON.get_or_init(|| crate::perf_flags::switch("WHISKEY_UPSCALER", true))
 }
 
 /// The upscalers: the title's own (TAA2), DLSS, FSR.
@@ -193,30 +195,61 @@ pub fn live() -> bool {
     NOT_USED.get().is_none() && RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)
 }
 
-/// For the settings menu: how the upscaler stands against what was asked
-/// for: which answers (and FSR's version), why one asked is not there, or
-/// when what is asked is taken; empty with nothing to say.
-pub fn status() -> String {
+/// For the settings menu, in its language (`pt`, `crate::menu_words`): how
+/// the upscaler stands against what was asked for: which answers (and FSR's
+/// version), why one asked is not there, or when what is asked is taken;
+/// empty with nothing to say.
+pub fn status(pt: bool) -> String {
     if let Some(why) = NOT_USED.get() {
-        return format!("Not there: {why}.");
+        return said(&Said::NotUsed(why), pt);
     }
-    let mut said = Vec::new();
+    let mut lines = Vec::new();
     let asked = ASKED_UPSCALER.load(Relaxed);
     if matches!(asked, DLSS | FSR) && !ready(asked) {
         let why = MISSING[asked as usize - 1].get().map_or("not readied", String::as_str);
-        said.push(format!("{} not there: {why}.", name(asked)));
+        lines.push(said(&Said::Missing(asked, why), pt));
     }
     match TAKEN.load(Relaxed) {
         taken if taken != NOT_TAKEN && taken != asked_for() => {
-            said.push(if live() { "Waits for the title's frame reset." } else { "Taken at the next start." }.to_owned());
+            lines.push(said(if live() { &Said::AtReset } else { &Said::AtStart }, pt));
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
-            DLSS => said.push("DLSS answers.".to_owned()),
-            FSR => said.push(crate::fsr::version().map_or("FSR answers.".to_owned(), |v| format!("FSR {v} answers."))),
+            DLSS => lines.push(said(&Said::Answers(DLSS, None), pt)),
+            FSR => lines.push(said(&Said::Answers(FSR, crate::fsr::version()), pt)),
             _ => {}
         },
     }
-    said.join(" ")
+    lines.join(" ")
+}
+
+/// A sentence of [`status`].
+enum Said<'a> {
+    /// Neither DLSS nor FSR answers in this run, and why.
+    NotUsed(&'a str),
+    /// The upscaler asked for is not there, and why.
+    Missing(u32, &'a str),
+    /// What is asked is taken at the title's frame reset, or at the next start.
+    AtReset,
+    AtStart,
+    /// The upscaler that answers, with FSR's version where it is known.
+    Answers(u32, Option<String>),
+}
+
+/// A sentence of [`status`] in the menu's language.
+fn said(said: &Said, pt: bool) -> String {
+    use crate::menu_words::{reason, tr};
+    match said {
+        Said::NotUsed(why) => format!("{} {}.", tr(pt, "Not there:", "Indisponível:"), reason(why, pt)),
+        Said::Missing(upscaler, why) => {
+            format!("{} {} {}.", name(*upscaler), tr(pt, "not there:", "indisponível:"), reason(why, pt))
+        }
+        Said::AtReset => tr(pt, "Waits for the title's frame reset.", "Espera o reset de quadro do jogo.").to_owned(),
+        Said::AtStart => tr(pt, "Taken at the next start.", "Vale no próximo início.").to_owned(),
+        Said::Answers(upscaler, version) => {
+            let which = version.as_ref().map_or_else(|| name(*upscaler).to_owned(), |v| format!("{} {v}", name(*upscaler)));
+            format!("{which} {}", tr(pt, "answers.", "em uso."))
+        }
+    }
 }
 
 /// What the title is answered with: at its first question what is asked,
@@ -676,7 +709,7 @@ pub fn prepare() -> Result<String, String> {
     let paths: &'static [*const u16] = Box::leak(
         model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
     );
-    let log = std::env::var_os("WHISKEY_DLSS_LOG").is_some_and(|v| v == "1");
+    let log = crate::perf_flags::switch("WHISKEY_DLSS_LOG", false);
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
         paths: if paths.is_empty() { std::ptr::null() } else { paths.as_ptr() },
         path_count: paths.len() as u32,
@@ -1579,7 +1612,7 @@ fn usable_pre_exposure(pre_exposure: f32) -> f32 {
 fn reactive_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("WHISKEY_DLSS_REACTIVE").is_ok_and(|v| matches!(v.trim(), "1" | "on"));
+        let on = crate::perf_flags::switch("WHISKEY_DLSS_REACTIVE", false);
         if on {
             tracing::info!("DLSS: the title's reactive mask is its bias towards the current colour (WHISKEY_DLSS_REACTIVE=1)");
         }
@@ -1755,5 +1788,38 @@ mod replace_tests {
         assert!(slot.is_none());
         // An empty slot is filled as well.
         assert_eq!(replace_feature(&mut slot, || Some(3)).as_deref(), Some(&3));
+    }
+}
+
+#[cfg(test)]
+mod menu_line_tests {
+    use super::{DLSS, FSR, Said, said};
+    use crate::menu_words::ROOM;
+
+    /// Every sentence of the upscaler's line in the settings menu is in both languages and fits
+    /// its row; the English is the line as it was.
+    #[test]
+    fn the_upscalers_menu_line_is_in_english_and_portuguese() {
+        let all = [
+            Said::NotUsed("neither DLSS nor FSR is there"),
+            Said::Missing(DLSS, "not readied"),
+            Said::Missing(FSR, "DLSS needs a newer driver"),
+            Said::AtReset,
+            Said::AtStart,
+            Said::Answers(DLSS, None),
+            Said::Answers(FSR, Some("3.1.4".to_owned())),
+        ];
+        for s in &all {
+            let (en, pt) = (said(s, false), said(s, true));
+            assert!(!en.is_empty() && en != pt, "{en}");
+            for line in [&en, &pt] {
+                assert!(line.chars().count() <= ROOM, "longer than the menu's row: {line}");
+            }
+        }
+        assert_eq!(said(&Said::NotUsed("neither DLSS nor FSR is there"), false), "Not there: neither DLSS nor FSR is there.");
+        assert_eq!(said(&Said::NotUsed("neither DLSS nor FSR is there"), true), "Indisponível: nem DLSS nem FSR estão presentes.");
+        assert_eq!(said(&Said::AtReset, false), "Waits for the title's frame reset.");
+        assert_eq!(said(&Said::Answers(FSR, Some("3.1.4".to_owned())), false), "FSR 3.1.4 answers.");
+        assert_eq!(said(&Said::Answers(DLSS, None), true), "DLSS em uso.");
     }
 }

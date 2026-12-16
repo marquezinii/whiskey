@@ -111,7 +111,7 @@ fn letting_go_deletes_the_named_sets_and_nothing_beside_them() {
 
 /// Whether the cache's pipelines should be pruned (`WHISKEY_CACHE_PRUNE`).
 fn on() -> bool {
-    std::env::var("WHISKEY_CACHE_PRUNE").map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    crate::perf_flags::switch("WHISKEY_CACHE_PRUNE", true)
 }
 
 /// Starts, once, the thread that looks for the folder this run writes in

@@ -219,13 +219,20 @@ fn chosen() -> Generator {
 /// layer's, no camera hook, no Streamline, no AMD runtime, given up after
 /// failures, ...).
 pub fn offered() -> Result<(Generator, u32), String> {
+    offered_in(false)
+}
+
+/// [`offered`], with why there is none in the settings menu's language
+/// (`pt`, `crate::menu_words`).
+fn offered_in(pt: bool) -> Result<(Generator, u32), String> {
+    use crate::menu_words::reason;
     let generator = chosen();
     offered_by(generator).map(|most| (generator, most)).map_err(|why| {
         if ASKED_GENERATOR.load(Relaxed) == 0 {
             let fsr = offered_by(Generator::Fsr).err().unwrap_or_default();
-            format!("DLSS: {why}; FSR: {fsr}")
+            format!("DLSS: {}; FSR: {}", reason(&why, pt), reason(&fsr, pt))
         } else {
-            format!("{}: {why}", generator.name())
+            format!("{}: {}", generator.name(), reason(&why, pt))
         }
     })
 }
@@ -251,43 +258,89 @@ pub fn ask_generator(which: Option<u32>) {
     );
 }
 
-/// For the settings menu: how frame generation stands against what was
-/// asked for, and which generator generates; empty while none is asked for.
-pub fn status() -> String {
+/// For the settings menu, in its language (`pt`, `crate::menu_words`): how
+/// frame generation stands against what was asked for, and which generator
+/// generates; empty while none is asked for.
+pub fn status(pt: bool) -> String {
     let asked = asked();
     if asked == 0 {
         return String::new();
     }
-    let (generator, most) = match offered() {
+    let (generator, most) = match offered_in(pt) {
         Ok(found) => found,
-        Err(why) => return format!("Not there: {why}."),
+        Err(why) => return said(&Said::NotThere(&why), pt),
     };
     // The layer's upscaler, whose dispatch gives the inputs: as the title
     // was last told, without fixing what it is told first.
     if !crate::dlss::on() {
-        return "Needs the layer's upscaler (DLSS or FSR) on.".to_owned();
+        return said(&Said::NeedsUpscaler, pt);
     }
     let count = asked.min(most);
-    let mut said = if (running(), generated_each()) != (Some(generator), count) {
-        format!("{}: taken at the title's next present.", generator.name())
+    let mut line = if (running(), generated_each()) != (Some(generator), count) {
+        said(&Said::AtPresent(generator), pt)
     } else {
-        match generator {
-            Generator::Dlss => format!("DLSS generates {count} to each frame ({}x); Streamline shows and paces them.", count + 1),
-            Generator::Fsr => format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version()),
-        }
+        said(&Said::Generates(generator, count, fsr_version(pt)), pt)
     };
     if asked > most {
-        said.push_str(&format!(" Its most is {}x.", most + 1));
+        line.push(' ');
+        line.push_str(&said(&Said::MostIs(most), pt));
     }
-    said
+    line
+}
+
+/// A sentence of [`status`].
+enum Said<'a> {
+    /// No generator, and why (in the menu's language already).
+    NotThere(&'a str),
+    /// The layer's upscaler is off.
+    NeedsUpscaler,
+    /// What is asked is taken at the title's next present.
+    AtPresent(Generator),
+    /// The generator generates this many to each frame (FSR: its version).
+    Generates(Generator, u32, String),
+    /// The most it generates is fewer than asked.
+    MostIs(u32),
+}
+
+/// A sentence of [`status`] in the menu's language.
+fn said(said: &Said, pt: bool) -> String {
+    use crate::menu_words::tr;
+    match said {
+        Said::NotThere(why) => format!("{} {why}.", tr(pt, "Not there:", "Indisponível:")),
+        Said::NeedsUpscaler => {
+            tr(pt, "Needs the layer's upscaler (DLSS or FSR) on.", "Precisa do upscaler da camada (DLSS ou FSR) ligado.").to_owned()
+        }
+        Said::AtPresent(generator) => format!(
+            "{}: {}",
+            generator.name(),
+            tr(pt, "taken at the title's next present.", "vale no próximo quadro mostrado pelo jogo.")
+        ),
+        Said::Generates(Generator::Dlss, count, _) if pt => {
+            format!("O DLSS gera {count} por quadro ({}x); o Streamline os mostra e cadencia.", count + 1)
+        }
+        Said::Generates(Generator::Dlss, count, _) => {
+            format!("DLSS generates {count} to each frame ({}x); Streamline shows and paces them.", count + 1)
+        }
+        Said::Generates(Generator::Fsr, count, version) if pt => {
+            format!("O FSR gera {count} por quadro ({}x), pela versão {version}.", count + 1)
+        }
+        Said::Generates(Generator::Fsr, count, version) => {
+            format!("FSR generates {count} to each frame ({}x), by {version}.", count + 1)
+        }
+        Said::MostIs(most) if pt => format!("O máximo dele é {}x.", most + 1),
+        Said::MostIs(most) => format!("Its most is {}x.", most + 1),
+    }
 }
 
 /// The version of FSR frame generation that runs: the one AMD's runtime
 /// named for the last context made, else the newest it offers, which it
-/// makes unless told otherwise.
-fn fsr_version() -> String {
+/// makes unless told otherwise (said so, in the menu's language, `pt`).
+fn fsr_version(pt: bool) -> String {
     held(&FSR_RUNS).clone().unwrap_or_else(|| {
-        FSR_VERSIONS.get().and_then(|v| v.first()).map_or_else(|| "?".to_owned(), |v| format!("{v} (offered)"))
+        FSR_VERSIONS.get().and_then(|v| v.first()).map_or_else(
+            || "?".to_owned(),
+            |v| format!("{v} ({})", crate::menu_words::tr(pt, "offered", "oferecida")),
+        )
     })
 }
 
@@ -1796,4 +1849,49 @@ pub(crate) fn report(frames: f64) {
         FEATURES.load(Relaxed),
         COPIES_MADE.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod menu_line_tests {
+    use super::{Generator, Said, offered_in, said};
+    use crate::menu_words::ROOM;
+
+    /// Every sentence of frame generation's line in the settings menu is in both languages and
+    /// fits its row; the English is the line as it was.
+    #[test]
+    fn frame_generations_menu_line_is_in_english_and_portuguese() {
+        let all = [
+            Said::NotThere("DLSS: Streamline is not set up"),
+            Said::NeedsUpscaler,
+            Said::AtPresent(Generator::Dlss),
+            Said::AtPresent(Generator::Fsr),
+            Said::Generates(Generator::Dlss, 3, String::new()),
+            Said::Generates(Generator::Fsr, 1, "1.1.4 (offered)".to_owned()),
+            Said::MostIs(3),
+        ];
+        for s in &all {
+            let (en, pt) = (said(s, false), said(s, true));
+            assert!(!en.is_empty() && en != pt, "{en}");
+            for line in [&en, &pt] {
+                assert!(line.chars().count() <= ROOM, "longer than the menu's row: {line}");
+            }
+        }
+        assert_eq!(
+            said(&Said::Generates(Generator::Dlss, 3, String::new()), false),
+            "DLSS generates 3 to each frame (4x); Streamline shows and paces them."
+        );
+        assert_eq!(said(&Said::MostIs(3), true), "O máximo dele é 4x.");
+    }
+
+    /// Why no generator is there is put into Portuguese in the menu's line, where the reasons
+    /// are the layer's own.
+    #[test]
+    fn why_no_generator_is_there_is_said_in_the_menus_language() {
+        // Nothing prepared in a test: neither generator is offered.
+        if let (Err(en), Err(pt)) = (offered_in(false), offered_in(true)) {
+            assert!(en.starts_with("DLSS: ") && pt.starts_with("DLSS: "), "{en} / {pt}");
+            assert_ne!(en, pt);
+            assert!(pt.contains("a camada não responde pelo upscaler do jogo"), "{pt}");
+        }
+    }
 }
