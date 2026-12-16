@@ -5064,6 +5064,8 @@ impl State {
         if x == 0 && crate::emptywork::skip(list, crate::emptywork::Kind::Mesh) {
             return;
         }
+        // More than the host runs in a dimension is undefined there.
+        let x = crate::indirect::mesh_groups(x);
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true) && {

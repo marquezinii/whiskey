@@ -8338,7 +8338,10 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = whiskey_tracy::zone!("wait: the card (a level read back)");
-                WaitForSingleObject(event, INFINITE);
+                // In slices, as every wait of a title thread on the card: on
+                // `INFINITE` a removed device whose fences never move (as
+                // under vkd3d-proton) held the title's thread for good.
+                wait_card(event, "a level read back");
                 Ok(())
             })()
         };
@@ -8494,7 +8497,8 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = whiskey_tracy::zone!("wait: the card (card copies fetched)");
-                WaitForSingleObject(event, INFINITE);
+                // In slices, as above for a level read back.
+                wait_card(event, "card copies fetched");
                 drop(waiting);
                 Ok(after)
             })()

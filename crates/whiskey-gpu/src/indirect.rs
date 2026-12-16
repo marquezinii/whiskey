@@ -25,10 +25,21 @@
 //! run empty, saturating without 32-bit wraparound so a list of thousands of
 //! garbage records cannot run for seconds either.
 //!
-//! shortcut: the bounds (2^24 vertices, 2^26 vertex instances, 65,535
-//! groups per dimension and 2^20 per dispatch, one-dimensional mesh
-//! dispatches, the budget) cut legitimate work beyond them; raise them if
-//! the title needs more.
+//! A draw record of 2^23 or more vertices or indices an instance, and a
+//! mesh record over 65,535 groups (D3D12's most in a dimension, the
+//! console's too), is a slot the title has not filled: it leaves all ones
+//! there. Clamped, such a record ran as 2^24 vertices an instance, or as
+//! 65,535 mesh groups whose meshlets read the garbage beside it, past every
+//! buffer: a page fault or a reset of the display driver. It runs empty now
+//! and charges nothing. (clancy-larp 2ad6d02, ka1qux/clancy-larp,
+//! GPL-3.0-or-later; a window checker there found 90 records of 2^24
+//! vertices in one list.) `WHISKEY_INDIRECT_UNFILLED=0` clamps and runs them
+//! as before.
+//!
+//! shortcut: the bounds (below 2^23 vertices an instance, 2^26 vertex
+//! instances, 65,535 groups per dimension and 2^20 per dispatch,
+//! one-dimensional mesh dispatches, the budget) cut legitimate work beyond
+//! them; raise them if the title needs more.
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -61,6 +72,11 @@ RWStructuredBuffer<uint> dst_args : register(u0);
 // records run empty.
 RWStructuredBuffer<uint> budget : register(u1);
 static const uint BUDGET = 1u << 27;
+// 1: a record no draw or mesh dispatch of the title's asks (a slot it has
+// not filled) runs empty; 0: it is clamped and run (`WHISKEY_INDIRECT_UNFILLED`).
+static const uint UNFILLED_EMPTY = 1u;
+// The vertices or indices an instance from which a draw record runs empty.
+static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
 static const uint SPLIT = 4;
@@ -119,6 +135,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (active && rkind <= 1) {
         // Draws: vertex or index count, then instances.
         uint2 want = uint2(src_args[src_at], src_args[src_at + 1u]);
+        // A record of MOST_DRAW vertices or indices an instance, or more, is
+        // no draw of the title's (a slot it has not filled): it runs empty
+        // and charges nothing.
+        if (UNFILLED_EMPTY != 0u && want.x >= MOST_DRAW) {
+            want = uint2(0u, 0u);
+        }
         uint count = min(want.x, 1u << 24);
         uint instances = min(want.y, (1u << 26) / max(count, 1u));
         cost = count * instances;
@@ -140,6 +162,13 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.
         uint3 g = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
+        // A record over the most a dispatch runs is a slot the title has
+        // not filled (all ones): empty, and not counted as asked either.
+        // As 65,535 groups, its meshlets read the garbage beside it, past
+        // every buffer.
+        if (UNFILLED_EMPTY != 0u && g.x > 65535u) {
+            g = uint3(0u, 0u, 0u);
+        }
         asked = g.x;
         g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
@@ -296,11 +325,77 @@ fn make() -> windows::core::Result<Clamp> {
 }
 
 fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
-    make_from(device, SOURCE)
+    make_from(device, &source_for(unfilled_empty()))
+}
+
+/// `WHISKEY_INDIRECT_UNFILLED` (module comment): records no draw or mesh
+/// dispatch of the title's asks run empty, unless it is `0`, `off` or
+/// `false`.
+fn unfilled_empty() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = unfilled_empty_by(std::env::var("WHISKEY_INDIRECT_UNFILLED").ok().as_deref());
+        if !on {
+            tracing::info!("WHISKEY_INDIRECT_UNFILLED=0: indirect records the title has not filled are clamped and run");
+        }
+        on
+    })
+}
+
+/// [`unfilled_empty`] for the switch's value; a blank is taken as unset.
+fn unfilled_empty_by(asked: Option<&str>) -> bool {
+    asked.map(str::trim).filter(|v| !v.is_empty()).is_none_or(crate::perf_flags::switch_on)
+}
+
+/// The line of [`SOURCE`] that runs unfilled records empty.
+const UNFILLED_ON: &str = "static const uint UNFILLED_EMPTY = 1u;";
+
+/// [`SOURCE`], with unfilled records run empty or clamped and run.
+fn source_for(unfilled_empty: bool) -> std::borrow::Cow<'static, str> {
+    if unfilled_empty {
+        SOURCE.into()
+    } else {
+        SOURCE.replace(UNFILLED_ON, "static const uint UNFILLED_EMPTY = 0u;").into()
+    }
+}
+
+/// The most groups a mesh dispatch runs in a dimension: D3D12's limit, past
+/// which what the host does is undefined (the console's are
+/// one-dimensional, `x` only). A direct dispatch over it is cut to it, said
+/// once. (clancy-larp 2ad6d02.)
+pub(crate) fn mesh_groups(x: u32) -> u32 {
+    const MOST: u32 = 65_535;
+    if x > MOST {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(groups = x, "a mesh dispatch over 65,535 groups is cut to 65,535 (said once)"));
+        return MOST;
+    }
+    x
 }
 
 /// The clamp compiled from `source`.
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    let code = compile(source)?;
+    let root = root_signature(device)?;
+    // SAFETY: the blob's own bytes.
+    unsafe {
+        let bytes =
+            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            },
+            ..Default::default()
+        })?;
+        Ok(Clamp { root, pso })
+    }
+}
+
+/// The clamp's program compiled from `source` by the system's compiler
+/// (needs no card).
+fn compile(source: &str) -> windows::core::Result<ID3DBlob> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -332,22 +427,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
         }
         return Err(e);
     }
-    let code = code.ok_or_else(windows::core::Error::empty)?;
-    let root = root_signature(device)?;
-    // SAFETY: the blob's own bytes.
-    unsafe {
-        let bytes =
-            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
-            CS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: bytes.as_ptr().cast(),
-                BytecodeLength: bytes.len(),
-            },
-            ..Default::default()
-        })?;
-        Ok(Clamp { root, pso })
-    }
+    code.ok_or_else(windows::core::Error::empty)
 }
 
 /// Constants b0 (six words), SRVs t0..t1, and UAVs u0..u1.
@@ -747,5 +827,40 @@ mod split_tests {
             let groups = width.div_ceil(16) * height.div_ceil(16) * 8;
             assert!(groups <= SPLIT * PART, "{width}x{height}: {groups} groups");
         }
+    }
+}
+
+#[cfg(test)]
+mod unfilled_tests {
+    use super::{SOURCE, UNFILLED_ON, compile, mesh_groups, source_for, unfilled_empty_by};
+
+    #[test]
+    fn the_clamp_compiles_with_unfilled_records_run_empty_or_clamped() {
+        assert!(SOURCE.contains(UNFILLED_ON));
+        assert!(!source_for(false).contains(UNFILLED_ON));
+        assert!(source_for(false).contains("static const uint UNFILLED_EMPTY = 0u;"));
+        for empty in [true, false] {
+            if let Err(e) = compile(&source_for(empty)) {
+                panic!("the clamp did not compile ({empty}): {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn unfilled_records_run_empty_unless_the_switch_says_off() {
+        for v in [None, Some(""), Some("  "), Some("1"), Some("on")] {
+            assert!(unfilled_empty_by(v), "{v:?}");
+        }
+        for v in ["0", " off ", "False"] {
+            assert!(!unfilled_empty_by(Some(v)), "{v}");
+        }
+    }
+
+    #[test]
+    fn a_direct_mesh_dispatch_is_cut_to_the_most_a_dimension_runs() {
+        assert_eq!(mesh_groups(0), 0);
+        assert_eq!(mesh_groups(65_535), 65_535);
+        assert_eq!(mesh_groups(65_536), 65_535);
+        assert_eq!(mesh_groups(u32::MAX), 65_535);
     }
 }

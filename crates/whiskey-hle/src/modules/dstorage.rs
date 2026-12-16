@@ -1313,6 +1313,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         .state
         .file;
     let mut done = 0;
+    let mut waited = 0;
     loop {
         if done == out.len() {
             break Ok(());
@@ -1320,9 +1321,40 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         match read_at(file, &mut out[done..], request.offset + done as u64) {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
+            // Windows out of a kernel resource for the moment (seen on PCs short of memory as
+            // hundreds of failed reads, then the title's assertion): wait and read again, for
+            // about a second and a half at most.
+            Err(error) if transient(&error) && waited < RETRY_WAITS.len() => {
+                retried(&error);
+                std::thread::sleep(std::time::Duration::from_millis(RETRY_WAITS[waited]));
+                waited += 1;
+            }
             Err(error) => break Err(from_win32(&error)),
         }
     }
+}
+
+/// The waits before each new try of a read Windows refused for want of a
+/// resource, in ms: 1.5 s in all, then the read fails as before. (From
+/// vodka-rdna's pull request 26, VGLALALA/vodka-rdna, GPL-3.0; its issue 16
+/// saw such reads fail and the title stop at its assertion.)
+const RETRY_WAITS: [u64; 8] = [2, 5, 10, 20, 50, 100, 300, 1000];
+
+/// Whether a read failed for want of a resource that may be had a moment
+/// later: `ERROR_NO_SYSTEM_RESOURCES` (1450), `ERROR_NONPAGED_SYSTEM_RESOURCES`
+/// (1451), `ERROR_PAGED_SYSTEM_RESOURCES` (1452), `ERROR_WORKING_SET_QUOTA`
+/// (1453), `ERROR_COMMITMENT_LIMIT` (1455), `ERROR_NOT_ENOUGH_MEMORY` (8),
+/// `ERROR_OUTOFMEMORY` (14).
+fn transient(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(8 | 14 | 1450 | 1451 | 1452 | 1453 | 1455))
+}
+
+/// Says the first read tried again, with its error.
+fn retried(error: &std::io::Error) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(%error, "dstorage: Windows refused a read for want of a resource; it is read again after a wait (said once)");
+    });
 }
 
 /// Reads into `out` from `file` at `at`: how many bytes came (0 at the end).
@@ -1484,6 +1516,19 @@ mod tests {
         let started = std::time::Instant::now();
         give_way(20);
         assert!(started.elapsed() < std::time::Duration::from_millis(20));
+    }
+
+    #[test]
+    fn reads_refused_for_want_of_a_resource_are_tried_again_for_a_while() {
+        for code in [8, 14, 1450, 1451, 1452, 1453, 1455] {
+            assert!(transient(&std::io::Error::from_raw_os_error(code)), "{code}");
+        }
+        // Not found, end of file, a bad handle, a broken read: no new try.
+        for code in [2, 38, 6, 23] {
+            assert!(!transient(&std::io::Error::from_raw_os_error(code)), "{code}");
+        }
+        assert!(!transient(&std::io::Error::other("no code")));
+        assert!(RETRY_WAITS.iter().sum::<u64>() < 2000, "a read gives up within two seconds");
     }
 
     #[test]
