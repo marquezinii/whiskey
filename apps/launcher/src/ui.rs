@@ -1008,7 +1008,7 @@ pub fn items(a: &App, page: Page) -> Vec<Item> {
                     Control::Button(tr("Choose", "Escolher").to_owned())
                 },
             ));
-            all.push(button(Id::Logs, "Logs", tr("The last run's is play.log", "O da última sessão é o play.log"), tr("Open", "Abrir")));
+            all.push(button(Id::Logs, "Logs", tr("The last run's is play.log; earlier ones are in sessions", "O da última sessão é o play.log; os anteriores ficam em sessions"), tr("Open", "Abrir")));
             all.push(button(Id::OpenFolder, tr("Whiskey's folder", "Pasta do Whiskey"), a.layout.here.display().to_string(), tr("Open", "Abrir")));
             all.push(Item::Row(Row {
                 id: Id::Cache,

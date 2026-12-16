@@ -49,6 +49,11 @@ impl Layout {
         self.logs().join("play.log")
     }
 
+    /// The earlier runs' logs ([`keep_last_log`]).
+    pub fn sessions(&self) -> PathBuf {
+        self.logs().join("sessions")
+    }
+
     pub fn data(&self) -> PathBuf {
         self.here.join("data")
     }
@@ -320,8 +325,76 @@ pub fn reaching(l: &Layout, o: &Options, amd: bool) -> Vec<String> {
     names
 }
 
+/// How much the earlier runs' logs keep at most, all together: a run's log is some hundreds of
+/// kilobytes an hour, so this is hundreds of runs. The oldest go first.
+const SESSIONS_KEPT: u64 = 512 << 20;
+
+/// Moves the last run's log, if it holds anything, into `logs\sessions`, named by the time it was
+/// last written ([`session_name`]), and lets the oldest there go past [`SESSIONS_KEPT`]. A run's
+/// log is then read days later, beside the others, instead of being written over by the next
+/// start. Nothing here stops a start: a log that cannot be moved is written over, as before.
+fn keep_last_log(l: &Layout) {
+    let last = l.log();
+    let Ok(meta) = std::fs::metadata(&last) else { return };
+    let dir = l.sessions();
+    if meta.len() == 0 || std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let ended = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    let mut name = session_name(ended, 1);
+    for n in 2..100 {
+        if !dir.join(&name).exists() {
+            break;
+        }
+        name = session_name(ended, n);
+    }
+    let _ = std::fs::rename(&last, dir.join(&name));
+    let mut kept: Vec<(String, u64)> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| Some((e.file_name().into_string().ok()?, e.metadata().ok()?.len())))
+        .filter(|(n, _)| n.starts_with("play-") && n.ends_with(".log"))
+        .collect();
+    // The names sort by time.
+    kept.sort_by(|a, b| b.0.cmp(&a.0));
+    for name in past_the_limit(&kept, SESSIONS_KEPT) {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+}
+
+/// A kept log's name: `play-` and the time the run's log was last written, in UTC as the log's own
+/// lines are, then `-2`, `-3` for runs that ended in the same second.
+fn session_name(ended: u64, n: u32) -> String {
+    let (days, secs) = ((ended / 86_400) as i64, ended % 86_400);
+    // Days since 1970 to a date (Howard Hinnant's civil_from_days, public domain).
+    let z = days + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let again = if n > 1 { format!("-{n}") } else { String::new() };
+    format!("play-{year:04}-{month:02}-{day:02}T{:02}-{:02}-{:02}Z{again}.log", secs / 3_600, secs / 60 % 60, secs % 60)
+}
+
+/// The kept logs to let go, from `kept` (name and size, newest first): those past `limit` bytes
+/// all together, the newest always kept.
+fn past_the_limit(kept: &[(String, u64)], limit: u64) -> Vec<&str> {
+    let mut total = 0u64;
+    kept.iter()
+        .enumerate()
+        .filter_map(|(i, (name, size))| {
+            total = total.saturating_add(*size);
+            (i > 0 && total > limit).then_some(name.as_str())
+        })
+        .collect()
+}
+
 /// Starts the game, its output in `logs\play.log` (written anew each start, after a heading that
-/// says what it was started with).
+/// says what it was started with; the one before kept in `logs\sessions`, [`keep_last_log`]).
 pub fn start(l: &Layout, o: &Options, vram_mb: Option<u64>, amd: bool) -> Result<Child, String> {
     let exe = Path::new(&o.game_dir).join(GAME_EXE);
     if !exe.is_file() {
@@ -342,6 +415,7 @@ pub fn start(l: &Layout, o: &Options, vram_mb: Option<u64>, amd: bool) -> Result
     for dir in [l.here.join("cache"), l.data(), l.logs()] {
         std::fs::create_dir_all(&dir).map_err(|e| format!("{} could not be made: {e}", dir.display()))?;
     }
+    keep_last_log(l);
     let mut log = std::fs::File::create(l.log()).map_err(|e| format!("{} could not be opened: {e}", l.log().display()))?;
     let absent: Vec<&str> = SETS.iter().filter(|s| !missing(&l.bin, s).is_empty()).map(|s| s.name).collect();
     let owned = if o.licenses.is_empty() { "none".to_owned() } else { o.licenses.join(", ") };
@@ -454,6 +528,43 @@ mod tests {
     fn layout() -> Layout {
         let here = PathBuf::from("D:\\whiskey");
         Layout { bin: here.join("bin"), layer: here.join("bin").join("whiskey.exe"), here }
+    }
+
+    /// A kept log is named by the time its run ended, in UTC, and the names sort as the times do.
+    #[test]
+    fn a_kept_log_is_named_by_when_its_run_ended() {
+        assert_eq!(session_name(1_797_350_692, 1), "play-2026-12-15T16-04-52Z.log");
+        assert_eq!(session_name(1_709_164_800, 1), "play-2024-02-29T00-00-00Z.log");
+        assert_eq!(session_name(0, 2), "play-1970-01-01T00-00-00Z-2.log");
+        assert!(session_name(1_709_164_800, 1) < session_name(1_797_350_692, 1));
+    }
+
+    #[test]
+    fn the_oldest_kept_logs_go_past_the_limit_and_the_newest_stays() {
+        let kept = [("c".to_owned(), 300), ("b".to_owned(), 300), ("a".to_owned(), 300)];
+        assert_eq!(past_the_limit(&kept, 700), ["a"]);
+        assert_eq!(past_the_limit(&kept, 100), ["b", "a"], "the newest is kept even past the limit");
+        assert!(past_the_limit(&kept, 900).is_empty());
+    }
+
+    /// The last run's log goes into `sessions` at a start; an empty one is left to be written over.
+    #[test]
+    fn a_start_keeps_the_last_runs_log_beside_the_others() {
+        let here = std::env::temp_dir().join(format!("whiskey-sessions-{}", std::process::id()));
+        let l = Layout { bin: here.join("bin"), layer: here.join("bin").join("whiskey.exe"), here: here.clone() };
+        std::fs::create_dir_all(l.logs()).unwrap();
+        std::fs::write(l.log(), "").unwrap();
+        keep_last_log(&l);
+        assert!(l.log().is_file() && !l.sessions().exists(), "an empty log is not kept");
+        for _ in 0..2 {
+            std::fs::write(l.log(), "a run").unwrap();
+            keep_last_log(&l);
+            assert!(!l.log().exists());
+        }
+        let names: Vec<String> = std::fs::read_dir(l.sessions()).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        assert_eq!(names.len(), 2, "two runs, in the same second or not: {names:?}");
+        assert!(names.iter().all(|n| n.starts_with("play-") && n.ends_with(".log")));
+        let _ = std::fs::remove_dir_all(&here);
     }
 
     fn strings(v: Vec<OsString>) -> Vec<String> {
