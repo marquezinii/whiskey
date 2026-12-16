@@ -13602,8 +13602,15 @@ impl Meter {
                 .take(4)
                 .map(|&(pool, bytes)| format!("{} {:.2}", pool.name(), bytes as f64 / 1e9))
                 .collect();
+            // And the card's, by pool: who took it when its use passes the budget. Atomics and
+            // the look's figures, as the PC's; the kept textures' bytes without the streaming's
+            // lock (`crate::mips::kept_seen`).
+            let card = account.card_line(crate::mips::kept_seen(), seen.groups.map(|g| g[0][1]));
+            // Whether the card's guard acts: its turns are said only the first times, and an A/B
+            // of it reads this line.
+            let card = if crate::cardmem::guarding() { card + "; the card's guard acting" } else { card };
             let memory = format!(
-                "{memory}; RAM {:.2} GB, the PC's free {:.2} GB; the layer's objects in the PC's memory {:.2} GB ({})",
+                "{memory}; RAM {:.2} GB, the PC's free {:.2} GB; the layer's objects in the PC's memory {:.2} GB ({}){card}",
                 seen.resident as f64 / 1e9,
                 seen.pc_free as f64 / 1e9,
                 account.total(crate::hostmem::Place::Pc) as f64 / 1e9,
