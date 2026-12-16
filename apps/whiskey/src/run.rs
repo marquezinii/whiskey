@@ -150,6 +150,8 @@ pub fn run(
     whiskey_hle::modules::kernel::report_host_aborts();
     whiskey_hle::modules::kernel::report_layer_state();
     whiskey_hle::runtime::use_console_timers();
+    // The processor the run takes, in the log every ten seconds.
+    crate::cpuuse::start();
     // Every thread's stack when the title stops for good (the stall observer).
     whiskey_hle::modules::d3d12x::stacks_at_stall(whiskey_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]
