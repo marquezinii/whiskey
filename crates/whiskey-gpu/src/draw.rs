@@ -302,6 +302,11 @@ impl crate::host::Reuse for Views {
     }
 }
 
+/// Microbenchmarks of pieces of the per-draw path, run by hand.
+#[cfg(test)]
+#[path = "drawbench.rs"]
+mod bench;
+
 #[cfg(test)]
 #[test]
 #[ignore = "requires D3D12; two real shader-visible heaps, no title"]
@@ -462,7 +467,10 @@ pub(crate) struct State {
     /// The host copies those recordings named (whether the index buffer's,
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
-    input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    input_copies: Vec<(bool, FoundCopy, u64, u64)>,
+    /// The list's draws as runs that one indirect execution could record
+    /// (diagnostics of the 5-second line, `crate::drawruns`).
+    runs: crate::drawruns::Runs,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -563,9 +571,9 @@ impl Memo {
     }
 
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
-    /// found and kept.
+    /// found and kept; the fed heap's lent ([`FoundCopy`]).
     #[track_caller]
-    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<FoundCopy> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(not(feature = "diagnostics"))]
@@ -590,7 +598,7 @@ impl Memo {
                     fresh.as_ref().map(|f| (f, address, len)),
                 );
             }
-            return Some(fed.clone());
+            return Some(FoundCopy::Fed(fed));
         }
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::seq();
@@ -625,7 +633,7 @@ impl Memo {
                 );
             }
             shadow.used_again();
-            return Some(shadow.clone());
+            return Some(FoundCopy::Counted(shadow.clone()));
         }
         #[cfg(feature = "diagnostics")]
         drawstat::add(
@@ -642,7 +650,29 @@ impl Memo {
             }
             self.slots[i] = Some((address, len, shadow.clone()));
         }
-        found
+        found.map(FoundCopy::Counted)
+    }
+}
+
+/// A host copy [`Memo::find`] gives. The fed heap's is lent, not counted: it
+/// lives for the run (`crate::heapfeed::copy_holding`), and every recording
+/// thread's finds in the heap answer with that one copy, so a count taken
+/// and given back at each find had them all write the one count, a line of
+/// memory passed from core to core at every root view, vertex or index
+/// buffer and table constants they bound there. Any other copy is counted.
+enum FoundCopy {
+    Fed(&'static std::sync::Arc<crate::shadow::Shadow>),
+    Counted(std::sync::Arc<crate::shadow::Shadow>),
+}
+
+impl std::ops::Deref for FoundCopy {
+    type Target = std::sync::Arc<crate::shadow::Shadow>;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            FoundCopy::Fed(copy) => copy,
+            FoundCopy::Counted(copy) => copy,
+        }
     }
 }
 
@@ -780,6 +810,7 @@ impl Drop for State {
         for &(heap, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
         }
+        crate::drawruns::forget(&mut self.runs);
     }
 }
 
@@ -1551,12 +1582,14 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
         .map_or_else(|| "?".to_owned(), |s| s.shader.hash.to_string())
 }
 
-/// Draws recorded on the host GPU since the last frame line.
-static DRAWN: AtomicU64 = AtomicU64::new(0);
+/// Draws recorded on the host GPU so far, added to by every recording thread
+/// at each draw: spread so that they do not all write one line of memory
+/// (`crate::spread`).
+static DRAWN: crate::spread::Spread = crate::spread::Spread::new();
 
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
-    DRAWN.load(Ordering::Relaxed)
+    DRAWN.sum()
 }
 
 /// The draws traced since the last present (diagnostics builds, with
@@ -2015,7 +2048,7 @@ fn view_bias(
     roots: &[Root],
     blocks: &[UploadBlock],
     slot: u8,
-    find: impl FnOnce(u64) -> Option<std::sync::Arc<crate::shadow::Shadow>>,
+    find: impl FnOnce(u64) -> Option<FoundCopy>,
 ) -> u32 {
     let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
         return 0;
@@ -2113,6 +2146,9 @@ struct Had {
 #[derive(Default)]
 struct Sent {
     had: [Vec<Had>; 2],
+    /// What the graphics arguments sent since the last draw changed
+    /// (`crate::drawruns`' bits; taken at each draw, `State::run_drawn`).
+    changed: u8,
 }
 
 impl Sent {
@@ -2153,6 +2189,9 @@ impl Sent {
         }
         (had.kind, had.value) = (kind as u8, value);
         add(if table { N::RootTables } else { N::RootViews }, 1);
+        if !compute {
+            self.changed |= if table { crate::drawruns::TABLES } else { crate::drawruns::VIEWS };
+        }
         let l = &list.list;
         // SAFETY: the caller's.
         unsafe {
@@ -2187,6 +2226,9 @@ impl Sent {
         had.words.clear();
         had.words.extend_from_slice(values);
         add(N::RootConstants, 1);
+        if !compute {
+            self.changed |= crate::drawruns::CONSTANTS;
+        }
         let (l, count) = (&list.list, values.len() as u32);
         // SAFETY: the caller's.
         unsafe {
@@ -2290,10 +2332,12 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            runs,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
+        crate::drawruns::forget(runs);
         *pipeline = 0;
         *heaps = [0; 2];
         graphics.reuse();
@@ -2373,31 +2417,36 @@ impl State {
         self.upload_blocks.iter().any(|b| b.start <= address && address - b.start < b.len)
     }
 
-    /// For a root view at `address` inside a block the list handed out:
-    /// the buffer of `list`'s upload memory that holds the block's bytes,
-    /// the offset of `address` there, its host GPU address and the bytes
-    /// of the block from there on. The bytes are filled when the list is
-    /// submitted, once per block and host list.
-    fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(ID3D12Resource, u64, u64, u64)> {
+    /// For a root view at `address` inside a block the list handed out: the
+    /// offset of `address` in the buffer of `list`'s upload memory that
+    /// holds the block's bytes, its host GPU address and the bytes of the
+    /// block from there on. The bytes are filled when the list is submitted,
+    /// once per block and host list. (The buffer is not handed back: no
+    /// caller binds by it, and a count taken on it at every root view and
+    /// given back at once was a call into the runtime each way.)
+    fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(u64, u64, u64)> {
         let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
         if block.copy.is_none() {
             let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
             list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
             block.copy = Some((buffer.to_owned(), offset, gpu));
         }
-        let (buffer, offset, gpu) = block.copy.as_ref()?;
+        let (_, offset, gpu) = block.copy.as_ref()?;
         let into = address - block.start;
         #[cfg(feature = "diagnostics")]
         {
             UPLOAD_VIEWS[0].fetch_add(1, Ordering::Relaxed);
             UPLOAD_VIEWS[1].fetch_add(block.len - into, Ordering::Relaxed);
         }
-        Some((buffer.clone(), offset + into, gpu + into, block.len - into))
+        Some((offset + into, gpu + into, block.len - into))
     }
 
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+        if crate::drawruns::on() && (self.topology != topology || !self.topology_set) {
+            self.runs.changed(crate::drawruns::OTHER);
+        }
         self.topology = topology;
         self.topology_set = true;
         let host = match topology {
@@ -2726,29 +2775,46 @@ impl State {
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
     /// on the host list at once, and kept for [`State::replay`].
+    /// (Each notes for `crate::drawruns` a value other than the one it
+    /// replaces: state no command signature sets.)
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+        if crate::drawruns::on() && self.viewports != viewports {
+            self.runs.changed(crate::drawruns::OTHER);
+        }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         crate::draw::viewports(list, viewports);
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        if crate::drawruns::on() && self.scissors != rects {
+            self.runs.changed(crate::drawruns::OTHER);
+        }
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         crate::draw::scissors(list, rects);
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+        if crate::drawruns::on() && self.blend.as_ref() != factor {
+            self.runs.changed(crate::drawruns::OTHER);
+        }
         self.blend = factor.copied();
         crate::draw::blend_factor(list, factor);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        if crate::drawruns::on() && self.stencil != Some(reference) {
+            self.runs.changed(crate::drawruns::OTHER);
+        }
         self.stencil = Some(reference);
         crate::draw::stencil_ref(list, reference);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+        if crate::drawruns::on() && self.depth_bounds != Some([min, max]) {
+            self.runs.changed(crate::drawruns::OTHER);
+        }
         self.depth_bounds = Some([min, max]);
         crate::draw::depth_bounds(list, min, max);
     }
@@ -2756,6 +2822,8 @@ impl State {
     /// Work of the layer's recorded on the host list set its own compute root signature and
     /// pipeline (`crate::rt`): the next dispatch sets the title's again.
     pub(crate) fn host_compute_lost(&mut self) {
+        // (No indirect execution of the title's draws spans that work.)
+        crate::drawruns::end(&mut self.runs);
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
     }
@@ -2789,6 +2857,9 @@ impl State {
     /// The host list has none of the state the title set: the pipeline, root
     /// signatures and heaps are set by the next bind, the rest here.
     fn set_again(&mut self, list: &HostList) {
+        // (Another host list, or work not of the title's between two draws:
+        // no indirect execution spans it.)
+        crate::drawruns::end(&mut self.runs);
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -2900,7 +2971,9 @@ impl State {
         if kind == USER_VIEW_BIAS {
             // ([`view_bias`]; a bind takes it with the list's memo,
             // `State::bind`.)
-            return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| crate::shadow::find(a, 1));
+            return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| {
+                crate::shadow::find(a, 1).map(FoundCopy::Counted)
+            });
         }
         if kind.wrapping_sub(whiskey_shader::emit::sites::USER_RTAS) < u32::from(whiskey_shader::emit::sites::RTAS_VIEWS) {
             // The host structure view a ray query traces (`bind` binds it); the shader
@@ -3071,6 +3144,7 @@ impl State {
             unsafe {
                 if count > 0 {
                     l.IASetVertexBuffers(0, Some(&views[..count]));
+                    self.runs.changed(crate::drawruns::INPUTS);
                 }
             }
             if whole {
@@ -3092,6 +3166,7 @@ impl State {
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
+            self.runs.changed(crate::drawruns::INPUTS);
             self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
             self.input_index = Some(index_key);
         }
@@ -3198,6 +3273,7 @@ impl State {
             unsafe { l.SetDescriptorHeaps(&heaps) };
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
+            self.runs.changed(crate::drawruns::OTHER);
         }
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
@@ -3421,7 +3497,7 @@ impl State {
                     // out: the block's bytes (on 256 bytes of it only).
                     let block = self
                         .upload_view(list, address)
-                        .map(|(_, _, gpu, _)| gpu)
+                        .map(|(_, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
                     let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
                         continue;
@@ -3599,7 +3675,7 @@ impl State {
             return None;
         }
         let (gpu, offset) = if self.in_upload_block(address) {
-            let Some((_, offset, gpu, _)) = self.upload_view(list, address) else {
+            let Some((offset, gpu, _)) = self.upload_view(list, address) else {
                 #[cfg(feature = "diagnostics")]
                 null(buffer_null::NO_COPY);
                 return None;
@@ -5011,7 +5087,8 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            DRAWN.add(1);
+            self.run_drawn();
             true
         };
         self.queried(list, ran);
@@ -6337,6 +6414,7 @@ impl State {
         if rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
+            self.runs.changed(crate::drawruns::INPUTS);
         }
         if ran {
             // Rectangles were expanded into their own vertex buffers.
@@ -6367,7 +6445,8 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            DRAWN.add(1);
+            self.run_drawn();
         }
         self.queried(list, ran);
         if !ran {
@@ -6375,6 +6454,14 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// A draw was recorded on the host list with what the bind left set: it
+    /// joins the list's run or begins one (`crate::drawruns`), with what
+    /// changed since the draw before.
+    fn run_drawn(&mut self) {
+        self.runs.changed(std::mem::take(&mut self.sent.changed));
+        crate::drawruns::drawn(&mut self.runs, (self.host_pipeline, self.host_roots[0], self.targets_key));
     }
 
     /// A title draw on `list`, recorded on the host if `ran`: the title's
@@ -6541,7 +6628,8 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            DRAWN.add(1);
+            self.run_drawn();
         }
         self.queried(list, ran);
         if !ran {
@@ -6778,7 +6866,7 @@ impl State {
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            DRAWN.add(1);
         }
         true
     }

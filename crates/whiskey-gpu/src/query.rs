@@ -509,6 +509,9 @@ pub(crate) fn drawn(list: &crate::host::HostList, ran: bool, what: impl FnOnce()
 /// title's queries: the open segment ends before it and another begins
 /// after, so no query counts its samples.
 pub(crate) fn outside(list: &crate::host::HostList, work: impl FnOnce()) {
+    // (A draw of the layer's between the title's: no indirect execution of
+    // theirs spans it.)
+    crate::drawruns::other();
     if !list.queries().open() {
         return work();
     }

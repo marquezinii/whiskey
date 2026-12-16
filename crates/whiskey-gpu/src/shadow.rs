@@ -1893,6 +1893,16 @@ impl Shadow {
         }
     }
 
+    /// A plain copy of `len` bytes of title memory at `start` over `buffer`,
+    /// for tests that ask refreshes of it and never submit them (no CPU side:
+    /// nothing is copied).
+    #[cfg(test)]
+    pub(crate) fn for_test(buffer: ID3D12Resource, start: u64, len: u64) -> Shadow {
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len)
+    }
+
     /// The host copy object of a buffer of pieces (`crate::pieces`):
     /// `buffer` holds the pieces at addresses `[start, start + len)` (`start`
     /// on 64 KiB), and the copy is memory the GPU owns, as

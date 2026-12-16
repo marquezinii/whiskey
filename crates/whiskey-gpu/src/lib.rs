@@ -68,6 +68,7 @@ mod copystat;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod drawruns;
 mod driverthreads;
 mod emptywork;
 pub mod dxgi;
@@ -108,6 +109,7 @@ mod memory;
 mod mip_bias;
 mod shadow;
 mod safecopy;
+mod spread;
 mod staging;
 #[cfg(feature = "diagnostics")]
 mod nullviews;
