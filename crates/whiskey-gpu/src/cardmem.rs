@@ -13,7 +13,9 @@
 //!
 //! **The figures.** The system's budget and use ([`figures`]) are asked once
 //! a frame and held: every reader in a frame goes by the same figures, and
-//! a copy made on a title thread costs no call into the system. The launch
+//! a copy made on a title thread costs no call into the system. They are
+//! asked by a thread of their own ([`look`]), so the readers of a frame
+//! that come before its answer go by the frame before's. The launch
 //! may name a lower budget (`whiskey run --card-budget`, [`ask`]): for a
 //! card other programs share, and for a run on a large card that is to
 //! behave as a small one.
@@ -139,40 +141,136 @@ const RESERVE_MOST: u64 = 1 << 30;
 const HELD: Duration = Duration::from_millis(50);
 
 /// The last look at the system: the frame and the time of it, what it
-/// gave, and the bytes of the streamed textures' heaps then.
+/// gave, and the bytes of the streamed textures' heaps then; and whether the
+/// thread that looks is asked for a look ([`looker`]).
 struct Look {
     frame: u64,
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    wanted: bool,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, wanted: false });
+
+/// Told when [`Look::wanted`] is set.
+static LOOK_WANTED: std::sync::Condvar = std::sync::Condvar::new();
+
+fn lock_look() -> std::sync::MutexGuard<'static, Look> {
+    LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether figures of a look made in frame `looked` at `at` are this
+/// frame's (`frame`, at `now`): the same frame, and less than [`HELD`] ago.
+fn fresh(at: Option<Instant>, looked: u64, frame: u64, now: Instant) -> bool {
+    at.is_some_and(|at| looked == frame && now.saturating_duration_since(at) < HELD)
+}
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
+///
+/// With [`crate::perf_flags::card_look_aside`] the asking is a thread's of
+/// its own ([`looker`]): the first call of a frame asks it for a look and
+/// goes on with the figures of the look before, at most a frame (or
+/// [`HELD`]) older, without waiting; the calls after it do the same until the
+/// look is in. The system was asked on the calling thread before, a title
+/// thread that makes a copy or places a texture, with [`LOOK`] held, so every
+/// other such thread waited too. The first look of the run is made at once:
+/// without figures every bound says yes.
 fn look() -> (Option<Figures>, u64) {
     let frame = crate::frame::current();
-    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
+    let mut l = lock_look();
+    if fresh(l.at, l.frame, frame, Instant::now()) {
         return (l.figures, l.heaps);
     }
+    if l.at.is_some() && crate::perf_flags::card_look_aside() && looker() {
+        if !l.wanted {
+            l.wanted = true;
+            LOOK_WANTED.notify_one();
+        }
+        return (l.figures, l.heaps);
+    }
+    let heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    let figures = ask_system();
+    publish(&mut l, frame, figures, heaps, None);
+    (l.figures, l.heaps)
+}
+
+/// The system's figures now, with the launch's budget where it is lower.
+fn ask_system() -> Option<Figures> {
     let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
+    crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
         used,
-    });
-    l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    TARGET_SEEN.store(l.figures.map_or(0, |f| f.target()), Relaxed);
-    PLACED_SINCE.store(0, Relaxed);
+    })
+}
+
+/// Makes `figures`, asked in `frame` with the streamed textures' heaps at
+/// `heaps`, the look's; `placed`: what [`PLACED_SINCE`] held before the system
+/// was asked (`None`: it was asked with [`LOOK`] held, nothing placed
+/// meanwhile), which is all that the new figures may already count.
+fn publish(l: &mut Look, frame: u64, figures: Option<Figures>, heaps: u64, placed: Option<u64>) {
+    l.figures = figures;
+    l.heaps = heaps;
+    TARGET_SEEN.store(figures.map_or(0, |f| f.target()), Relaxed);
+    match placed {
+        None => PLACED_SINCE.store(0, Relaxed),
+        Some(before) => {
+            let _ = PLACED_SINCE.try_update(Relaxed, Relaxed, |since| Some(placed_after(since, before)));
+        }
+    }
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
+    if figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+}
+
+/// What [`PLACED_SINCE`] holds after a look made beside the callers: of
+/// `since`, what was allowed after `before` was read, ahead of the system's
+/// answer. What was allowed between that read and the answer may be counted
+/// in the answer's use too, and is counted twice for a frame: the bound errs
+/// towards no.
+fn placed_after(since: u64, before: u64) -> u64 {
+    since.saturating_sub(before)
+}
+
+/// Starts, once, the thread that asks the system for the figures when a
+/// call of [`look`] wants them; whether it runs.
+///
+/// It reads what [`PLACED_SINCE`] holds and the streamed textures' heaps'
+/// bytes before it asks, so what is placed and grown while it asks counts
+/// against the bound until the next look, whether the answer has it or not,
+/// and puts the answer in with [`LOOK`] held, all of it in one step: a caller
+/// sees the figures and what was placed since them as a pair, of the same
+/// look.
+fn looker() -> bool {
+    static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *RUNS.get_or_init(|| {
+        let spawned = std::thread::Builder::new().name("whiskey-card-look".into()).spawn(|| {
+            loop {
+                {
+                    let mut l = lock_look();
+                    while !l.wanted {
+                        l = LOOK_WANTED.wait(l).unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                }
+                let frame = crate::frame::current();
+                let placed = PLACED_SINCE.load(Relaxed);
+                let heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+                let figures = ask_system();
+                let mut l = lock_look();
+                publish(&mut l, frame, figures, heaps, Some(placed));
+                l.wanted = false;
+            }
+        });
+        if let Err(e) = &spawned {
+            tracing::warn!(error = %e, "card memory: no thread to look at it; the threads that ask look themselves");
+        }
+        spawned.is_ok()
+    })
 }
 
 /// [`Figures::target`] at the last look, 0 before one or with no figures:
@@ -439,6 +537,27 @@ mod tests {
         });
         assert_eq!(allowed.load(Relaxed), 100);
         assert_eq!(placed.load(Relaxed), 100 * MIB);
+    }
+
+    #[test]
+    fn figures_are_this_frames_for_the_frame_they_were_asked_in_and_fifty_ms() {
+        let then = Instant::now();
+        assert!(!fresh(None, 0, 0, then), "no look yet");
+        assert!(fresh(Some(then), 7, 7, then + Duration::from_millis(49)));
+        assert!(!fresh(Some(then), 7, 7, then + HELD), "held 50 ms where no frame begins");
+        assert!(!fresh(Some(then), 7, 8, then), "a new frame looks again");
+        // A clock read before the look's own (another thread's) is not past it.
+        assert!(fresh(Some(then + Duration::from_millis(1)), 7, 7, then));
+    }
+
+    #[test]
+    fn what_was_placed_while_the_system_was_asked_still_counts_after_the_look() {
+        // 40 MB allowed before the look read the count: in the answer's use.
+        // 10 MB more while it asked: they stay counted.
+        assert_eq!(placed_after(50, 40), 10);
+        assert_eq!(placed_after(40, 40), 0);
+        // Taken back meanwhile (a caller's own look on the old path): none.
+        assert_eq!(placed_after(5, 40), 0);
     }
 
     #[test]

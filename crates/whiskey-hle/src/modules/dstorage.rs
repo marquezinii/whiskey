@@ -484,19 +484,85 @@ fn depth_now() -> (usize, usize) {
 
 /// The workers' priority (`WHISKEY_DSTORAGE_PRIORITY`, read once): below
 /// the title's threads by default, `lowest` lower still, `0` as Windows
-/// gives it (the title's own). The workers read, inflate, copy and detile
-/// (`whiskey_gpu::mips::landed`): in a town run's slowest frames that was
-/// about 135 ms of processor a frame between them, at the title's own
-/// priority on a 12-thread processor, and the title's recording phases took
-/// twice as long in those frames as in the fast ones (a Tracy capture). Below
-/// it, a recording thread that becomes ready takes a worker's place at once;
-/// the workers run on what is left, which most frames have plenty of.
+/// gives it (the title's own), `above` over it. The workers read, inflate,
+/// copy and detile (`whiskey_gpu::mips::landed`): in a town run's slowest
+/// frames that was about 135 ms of processor a frame between them, at the
+/// title's own priority on a 12-thread processor, and the title's recording
+/// phases took twice as long in those frames as in the fast ones (a Tracy
+/// capture). Below it, a recording thread that becomes ready takes a
+/// worker's place at once; the workers run on what is left, which most
+/// frames have plenty of.
+///
+/// `above` is for an A/B of the other side of that trade: a texture or a
+/// stretch of road that lands frames late is detail the console shows and
+/// the player does not, and above the title's threads the reads land sooner
+/// while the recording waits for them. victory-bogdy (GPL-3.0-or-later,
+/// V2.3) runs its workers above normal and found roads and textures that
+/// came late on an AMD card came in time; nothing of it is measured here.
+/// With `WHISKEY_DSTORAGE_YIELD_MS` the workers also give way while the
+/// title submits ([`yield_ms`]).
 fn worker_priority() -> Option<i32> {
-    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST};
-    match std::env::var("WHISKEY_DSTORAGE_PRIORITY").ok().as_deref().map(str::trim) {
-        Some("0") | Some("normal") => None,
+    worker_priority_of(std::env::var("WHISKEY_DSTORAGE_PRIORITY").ok().as_deref())
+}
+
+/// [`worker_priority`] for a value of `WHISKEY_DSTORAGE_PRIORITY` (`None`:
+/// not set), whatever its case and with the blanks around it left out;
+/// a value that is none of the words is the default.
+fn worker_priority_of(value: Option<&str>) -> Option<i32> {
+    use windows_sys::Win32::System::Threading::{
+        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST,
+    };
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "normal") => None,
         Some("lowest") => Some(THREAD_PRIORITY_LOWEST),
+        Some("above") => Some(THREAD_PRIORITY_ABOVE_NORMAL),
         _ => Some(THREAD_PRIORITY_BELOW_NORMAL),
+    }
+}
+
+/// `WHISKEY_DSTORAGE_YIELD_MS=N` (read once; unset or 0: off, as before;
+/// at most 20): after each read it has finished and published, a worker
+/// that finds a title thread inside a submission of ours
+/// (`whiskey_gpu::queue::submitting`) waits, without the scheduler's lock,
+/// until none is or N ms have gone by, before it takes the next read. The
+/// frame waits for that thread (the copies a submission is prepared with
+/// run on it), and with the workers at `above` they would take its
+/// processor. Reads are only delayed, never dropped or reordered. The wait
+/// is in steps of the system's timer, about 1 ms under the layer's
+/// `timeBeginPeriod(1)`, so a worker may wait up to a step past the
+/// submission's end. A submission that waits for the card (where it settles
+/// flights) is counted too, so a worker may stand aside while the processor
+/// is free: one more reason the switch is off and for an A/B.
+///
+/// The idea is victory-bogdy's (GPL-3.0-or-later, V2.4
+/// `BOGDY_DSTORAGE_YIELD_MS`: its workers give way while a submission waits
+/// for its lists' translators), written anew for where this layer's frame
+/// waits.
+fn yield_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = yield_ms_of(std::env::var("WHISKEY_DSTORAGE_YIELD_MS").ok().as_deref());
+        if ms != 0 {
+            tracing::info!(ms, "dstorage: the workers give way while a title thread submits (WHISKEY_DSTORAGE_YIELD_MS)");
+        }
+        ms
+    })
+}
+
+/// The longest wait [`yield_ms`] takes.
+const YIELD_MOST_MS: u64 = 20;
+
+/// [`yield_ms`] for a value of `WHISKEY_DSTORAGE_YIELD_MS` (`None`: not set):
+/// a whole number of milliseconds up to [`YIELD_MOST_MS`]; anything else 0.
+fn yield_ms_of(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(YIELD_MOST_MS)
+}
+
+/// Waits while a title thread submits, for `ms` at most ([`yield_ms`]).
+fn give_way(ms: u64) {
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    while whiskey_gpu::queue::submitting() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
 
@@ -515,6 +581,7 @@ fn work(scheduler: &'static Scheduler) {
         // SAFETY: this thread's own handle.
         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
     }
+    let give_way_ms = yield_ms();
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -540,6 +607,13 @@ fn work(scheduler: &'static Scheduler) {
             scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
+        // The read is finished and published: the wait holds nothing back
+        // but this worker's next read.
+        if give_way_ms != 0 && whiskey_gpu::queue::submitting() {
+            drop(lanes);
+            give_way(give_way_ms);
+            lanes = scheduler.lock();
+        }
     }
 }
 
@@ -1373,6 +1447,42 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_workers_run_below_the_title_unless_asked_otherwise() {
+        use windows_sys::Win32::System::Threading::{
+            THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST,
+        };
+        for unset_or_unknown in [None, Some(""), Some(" "), Some("1"), Some("high"), Some("above_normal")] {
+            assert_eq!(worker_priority_of(unset_or_unknown), Some(THREAD_PRIORITY_BELOW_NORMAL), "{unset_or_unknown:?}");
+        }
+        for title_own in ["0", "normal", " Normal\r\n"] {
+            assert_eq!(worker_priority_of(Some(title_own)), None, "{title_own:?}");
+        }
+        assert_eq!(worker_priority_of(Some("lowest")), Some(THREAD_PRIORITY_LOWEST));
+        for above in ["above", " ABOVE ", "Above\r\n"] {
+            assert_eq!(worker_priority_of(Some(above)), Some(THREAD_PRIORITY_ABOVE_NORMAL), "{above:?}");
+        }
+    }
+
+    #[test]
+    fn the_workers_give_way_only_when_asked_and_for_twenty_ms_at_most() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("-3"), Some("4.5")] {
+            assert_eq!(yield_ms_of(off), 0, "{off:?}");
+        }
+        assert_eq!(yield_ms_of(Some("4")), 4);
+        assert_eq!(yield_ms_of(Some(" 4 ")), 4);
+        assert_eq!(yield_ms_of(Some("20")), 20);
+        assert_eq!(yield_ms_of(Some("500")), 20);
+    }
+
+    #[test]
+    fn a_worker_waits_no_longer_than_asked_while_a_title_thread_submits() {
+        // Nothing submits in a test: the wait ends at once.
+        let started = std::time::Instant::now();
+        give_way(20);
+        assert!(started.elapsed() < std::time::Duration::from_millis(20));
+    }
 
     #[test]
     fn a_submit_wakes_a_worker_for_each_command_and_one_at_least() {

@@ -38,6 +38,49 @@ pub(crate) fn memory_look_aside() -> bool {
     })
 }
 
+/// Whether host objects that a table of the layer's hands out are made with
+/// that table's lock let go and put in under it afterwards
+/// (`WHISKEY_MAKE_OUTSIDE_LOCKS`, on unless `0`, `off`, `false` or blank):
+/// the windows of title memory outside buffers (`crate::shadow`, a 4 MiB
+/// buffer made and mapped by the driver), and the heap pieces of reserved
+/// buffers' chunks (`crate::sparse`, where a take may make a heap). With the
+/// lock held, every recording thread that asks for a window, made or not,
+/// waits for the driver's call; and every thread that takes or drops a span
+/// of a reserved buffer, and the submission, which collects the chunks to
+/// map from that table, wait for the heap. What is handed out is the same
+/// either way; off holds the lock throughout, as before.
+pub(crate) fn make_outside_locks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = switch("WHISKEY_MAKE_OUTSIDE_LOCKS", true);
+        if !on {
+            tracing::info!("host objects are made with their tables locked (WHISKEY_MAKE_OUTSIDE_LOCKS)");
+        }
+        on
+    })
+}
+
+/// Whether the card's memory figures the layer's bounds go by
+/// (`crate::cardmem`, once a frame) are asked of the system by a thread of
+/// their own (`WHISKEY_CARD_LOOK_ASIDE`, on unless `0`, `off`, `false` or
+/// blank). The first caller of a frame, a title thread making a copy or
+/// placing a texture, asked before, with every other such thread waiting
+/// on it (larp-amd measured 3.5 to 16.5 ms for its once-a-second look, which
+/// asks the system the same and more, on its tree's presenting thread; this
+/// one's look is not measured). Aside, the callers go by the look
+/// before until the new one is in: figures up to a frame older. Off: the
+/// first caller of a frame asks, as before.
+pub(crate) fn card_look_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = switch("WHISKEY_CARD_LOOK_ASIDE", true);
+        if !on {
+            tracing::info!("card memory: the first thread of a frame that needs the figures asks for them (WHISKEY_CARD_LOOK_ASIDE)");
+        }
+        on
+    })
+}
+
 /// `WHISKEY_RECORD_PRIORITY` (opt-in): 1 (`1`, `on` or `highest`) raises
 /// the title's recording threads to `THREAD_PRIORITY_HIGHEST`
 /// (`crate::list`'s `recording_priority`); 2 (`ab`) switches that at every
