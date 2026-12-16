@@ -1431,6 +1431,7 @@ pub(crate) fn log_removal_context() {
         return;
     }
     tracing::error!("device removal: {}", removal_context());
+    tracing::error!("device removal: how far the card got: {}", crate::record::progress());
     let line = match LINE.try_lock() {
         Ok(line) => line,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -9008,6 +9009,23 @@ impl Host {
         self.signalled[queue].store(value, Ordering::Release);
         crate::record::note(crate::record::SIGNAL, value, STARTED.load(Ordering::Relaxed), queue as u32);
         Ok(value)
+    }
+
+    /// For the record of failures (`crate::record`): per mark of the card's progress, the
+    /// value signalled last and the value the card has reached (`u64::MAX` for every one once
+    /// the device is removed): the graphics and compute queues' fences, the copy queue's, and
+    /// the one behind the graphics queue's tile mappings.
+    pub(crate) fn queue_marks(&self) -> [(u64, u64); 4] {
+        let (g, c) = (crate::queues::GRAPHICS, crate::queues::COMPUTE);
+        // SAFETY: plain queries of our fences.
+        unsafe {
+            [
+                (self.signalled[g].load(Ordering::Acquire), self.fences[g].GetCompletedValue()),
+                (self.signalled[c].load(Ordering::Acquire), self.fences[c].GetCompletedValue()),
+                (self.copy_sent.load(Ordering::Acquire), self.copy_fence.GetCompletedValue()),
+                (self.tiles_sent.load(Ordering::Acquire), self.tiles_fence.GetCompletedValue()),
+            ]
+        }
     }
 
     /// Sends a submission's `lists` to host queue `queue` and signals its
