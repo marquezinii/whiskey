@@ -103,7 +103,8 @@ Each ported file says where it came from, at its top.
   with no work let go of (pull request 215), DLSS's reactive mask (pull request 152), and the
   ideas of ray tracing at the game's lowest with the card's kept on (V2.3), the cap on the
   game's thread priorities on smaller CPUs (V1.6, itself after MiniXS's pull request 501) and the
-  decompression's priority and giving way (V2.3, V2.4), all written here anew.
+  decompression's priority and giving way (V2.3, V2.4), the video memory guard (V2.1, 2a2bc3a) and
+  the ceiling on kept textures (V1.8 and V2.3, e8e25f0), all written here anew.
 - **[yotikz](https://github.com/Kosko4578/yotikz)** by Kosko4578, after the import
   (GPL-3.0-or-later): ray tracing's decode passes waiting for the title's writes (0846d64).
 - **VODKA**, this round's too: the alias pool's overlap limit and the shore's pair (pull

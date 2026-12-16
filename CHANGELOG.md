@@ -32,6 +32,17 @@ publishes that version's section as the release's notes. The format follows
 - A heap of placed buffers that ran out of memory is tried again a second later instead of
   leaving every later buffer committed. A thread waiting for upload memory is woken when bytes come
   back, and copies made at the same time no longer all see the same room on the card.
+- A guard against running past the card's memory, on every card: past 90% of the budget the kept
+  textures (those not on screen) hold at most 256 MB and the layer's empty heaps go back, until
+  the use is under 85% (`WHISKEY_VRAM_GUARD=0` goes back). A run on a 12 GB card at 4K went from
+  11.4 to 12.05 GB of an 11.3 GB budget and the frame rate fell with it; the guard frees only
+  cache and empty heaps, and how far that brings the use down is not measured. After victory-bogdy
+  (V2.1), written here anew.
+- `WHISKEY_KEPT_MIPS_MB=<n>`, off unless asked: a ceiling on the kept textures, at the cost of a
+  texture asked for again coming later from the disk (after victory-bogdy, V1.8 and V2.3).
+- The log's line every five seconds says what the layer holds on the card, by pool, the kept
+  textures, the room free in its heaps and what is outside them all (the driver, DLSS, frame
+  generation, the swap chain), so a run that runs out says who took it.
 
 > Written from fixes in the projects Whiskey builds on. Built and unit-tested; **not yet played in
 > Whiskey, and no frame rate, video memory or audio underrun was measured**. The switches above
@@ -96,6 +107,14 @@ publishes that version's section as the release's notes. The format follows
   translator or in a pipeline's making is caught instead of ending the game; the audio heap stays
   allocated while the decoder reads it.
 - The decoded-data cache of DirectStorage is marked as Whiskey's and made again once.
+- Every switch reads alike: `0`, `off`, `false`, `no` and a blank turn it off, `1`, `on`, `true`
+  turn it on, whatever the case. Some took any value as on before, `0` too (`WHISKEY_D3D12_DRED`
+  among them), and some took `off` as on; a fix that is on stays on with a blank.
+- Every run's log is kept, in `logs\sessions`, named by when it ended; the oldest go once all of
+  them pass 512 MB. Before, the next start wrote over it.
+- The log says, every ten seconds, how many of the PC's threads the run keeps busy and its five
+  busiest threads in parts of a core, so a run held back by the processor shows it
+  (`WHISKEY_CPU_LINE=0` leaves it out; a millisecond every ten seconds, on a thread of its own).
 
 > Built and unit-tested; **not yet played in Whiskey, and no frame rate, frame time or video
 > memory was measured**. The switches above reach the game from the launcher's start as well.
@@ -226,9 +245,9 @@ publishes that version's section as the release's notes. The format follows
 - In Portuguese as well as English: its pages, every option's name and what it does (the
   untested ones too), the values, when a change takes effect and its messages, in the launcher's
   own words for the options both have. It follows the launcher's language, and its new first
-  option, *Language / Idioma*, changes it at once and keeps it in the game's settings. The
-  status lines of DLSS, frame generation, Reflex, sharpening and texture detail are still in
-  English. Not yet seen in the game.
+  option, *Language / Idioma*, changes it at once and keeps it in the game's settings, and the
+  status lines of DLSS, frame generation, Reflex, sharpening and texture detail are in both too
+  (a driver's or Windows' own message after them stays as it came). Not yet seen in the game.
 
 ### Pads
 
@@ -241,6 +260,12 @@ publishes that version's section as the release's notes. The format follows
 - The layer is built with a newer Rust compiler, and the shader translator has the fixes under
   *Picture*: both are part of what keeps a translation, so the first start after this update
   translates the shaders again, once, and takes long.
+- Three more of the translator's in the same translation: a descriptor loaded from an address
+  that lanes chose apart after a branch of their own is each lane's, not one for the wave (the
+  console reads each lane's; D3D12 leaves one handle for differing lanes undefined); a join that
+  every lane reaches by one edge keeps its descriptor one for the wave; and
+  `WHISKEY_CLAMP_HDR=1`, off unless asked, now clamps only targets of a narrow float (16-bit and
+  R11G11B10), never a 32-bit depth or position. Not run in the game.
 
 ## [0.1.0] - 2026-12-15
 
