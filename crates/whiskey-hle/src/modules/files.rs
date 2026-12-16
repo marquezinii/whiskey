@@ -266,7 +266,7 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
-    opening::open(path, access, disposition, || {
+    opening::open(path, p.ptr(), access, disposition, || {
         host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
             p.ptr(),
             access,
@@ -292,7 +292,7 @@ pub extern "system" fn CreateFileA(
         Some(p) => {
             // SAFETY: a path on a virtual drive, so not null and NUL-terminated.
             let title = unsafe { CStr::from_ptr(path) }.to_bytes();
-            opening::open_narrow(title, access, disposition, || {
+            opening::open_narrow(title, p.as_ptr(), access, disposition, || {
                 host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                     p.as_ptr(),
                     access,
@@ -327,7 +327,7 @@ pub extern "system" fn CreateFile2(
     params: *const c_void,
 ) -> Handle {
     let p = wide(path);
-    opening::open(path, access, disposition, || {
+    opening::open(path, p.ptr(), access, disposition, || {
         host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
             p.ptr(),
             access,
