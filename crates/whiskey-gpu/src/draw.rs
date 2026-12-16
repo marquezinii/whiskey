@@ -2402,26 +2402,28 @@ impl State {
         self.upload_blocks.iter().any(|b| b.start <= address && address - b.start < b.len)
     }
 
-    /// For a root view at `address` inside a block the list handed out:
-    /// the buffer of `list`'s upload memory that holds the block's bytes,
-    /// the offset of `address` there, its host GPU address and the bytes
-    /// of the block from there on. The bytes are filled when the list is
-    /// submitted, once per block and host list.
-    fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(ID3D12Resource, u64, u64, u64)> {
+    /// For a root view at `address` inside a block the list handed out: the
+    /// offset of `address` in the buffer of `list`'s upload memory that
+    /// holds the block's bytes, its host GPU address and the bytes of the
+    /// block from there on. The bytes are filled when the list is submitted,
+    /// once per block and host list. (The buffer is not handed back: no
+    /// caller binds by it, and a count taken on it at every root view and
+    /// given back at once was a call into the runtime each way.)
+    fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(u64, u64, u64)> {
         let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
         if block.copy.is_none() {
             let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
             list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
             block.copy = Some((buffer.to_owned(), offset, gpu));
         }
-        let (buffer, offset, gpu) = block.copy.as_ref()?;
+        let (_, offset, gpu) = block.copy.as_ref()?;
         let into = address - block.start;
         #[cfg(feature = "diagnostics")]
         {
             UPLOAD_VIEWS[0].fetch_add(1, Ordering::Relaxed);
             UPLOAD_VIEWS[1].fetch_add(block.len - into, Ordering::Relaxed);
         }
-        Some((buffer.clone(), offset + into, gpu + into, block.len - into))
+        Some((offset + into, gpu + into, block.len - into))
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -3446,7 +3448,7 @@ impl State {
                     // out: the block's bytes (on 256 bytes of it only).
                     let block = self
                         .upload_view(list, address)
-                        .map(|(_, _, gpu, _)| gpu)
+                        .map(|(_, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
                     let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
                         continue;
@@ -3624,7 +3626,7 @@ impl State {
             return None;
         }
         let (gpu, offset) = if self.in_upload_block(address) {
-            let Some((_, offset, gpu, _)) = self.upload_view(list, address) else {
+            let Some((offset, gpu, _)) = self.upload_view(list, address) else {
                 #[cfg(feature = "diagnostics")]
                 null(buffer_null::NO_COPY);
                 return None;

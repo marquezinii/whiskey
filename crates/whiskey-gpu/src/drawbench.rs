@@ -154,3 +154,39 @@ fn bench_a_root_view_in_a_list_block() {
     list.close();
     list.release();
 }
+
+/// What the benchmarks' pieces answer, beside their cost: a root view in a
+/// list's block is at the block's copy plus its place in the block.
+#[test]
+#[ignore = "requires D3D12"]
+fn a_root_view_in_a_list_block_is_at_the_blocks_copy_plus_its_place() {
+    let list = crate::host::host().expect("a host GPU").new_list().expect("a host list");
+    let block = vec![0u8; 1 << 12];
+    let start = block.as_ptr() as u64;
+    let mut state = Box::<super::State>::default();
+    state.upload_block(start, block.len() as u64);
+    let first = state.upload_view(&list, start).expect("the block's copy");
+    assert_eq!(first.2, block.len() as u64);
+    for into in [0x10, 0x100, 0xff0] {
+        assert_eq!(state.upload_view(&list, start + into), Some((first.0 + into, first.1 + into, first.2 - into)));
+    }
+    assert_eq!(state.upload_view(&list, start + block.len() as u64), None);
+    drop(state);
+    list.close();
+    list.release();
+}
+
+/// The fed heap's copy lent by a find is that copy, and takes no count.
+#[test]
+#[ignore = "requires D3D12"]
+fn a_lent_copy_is_the_copy_itself_and_takes_no_count() {
+    let copy: &'static std::sync::Arc<crate::shadow::Shadow> = Box::leak(Box::new(test_copy(1 << 16, 0x7_1000_0000)));
+    let before = std::sync::Arc::strong_count(copy);
+    let lent = super::FoundCopy::Fed(copy);
+    assert!(std::sync::Arc::ptr_eq(&lent, copy));
+    assert_eq!(lent.gpu(0x7_1000_0040), copy.gpu(0x7_1000_0040));
+    assert_eq!(std::sync::Arc::strong_count(copy), before);
+    let counted = super::FoundCopy::Counted(std::sync::Arc::clone(copy));
+    assert!(std::sync::Arc::ptr_eq(&counted, copy));
+    assert_eq!(std::sync::Arc::strong_count(copy), before + 1);
+}
