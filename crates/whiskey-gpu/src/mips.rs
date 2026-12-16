@@ -171,7 +171,8 @@
 //! at once a frame, where a texture is kept or a submission is sent
 //! ([`submission`]); the bytes dropped count as free until their textures
 //! can have gone. Nothing a user holds is dropped. The title's pool count never holds a kept texture: the release
-//! counts as before.
+//! counts as before. A ceiling may hold the kept side lower than the budget does
+//! ([`kept_ceiling`]), at every keep.
 //!
 //! **Loaded handles.** A third kind beside the two above: a loaded
 //! texture's (one whose place constructor is `tex_init_loaded_q`, replaced
@@ -1656,6 +1657,9 @@ struct Store {
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: u64,
+    /// The most bytes kept, as the last look set it ([`kept_ceiling`]); none: only the
+    /// budget's rule bounds them.
+    ceiling: Option<u64>,
 }
 
 impl Store {
@@ -1665,6 +1669,7 @@ impl Store {
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
+            crate::cardmem::add(crate::cardmem::KEPT_NOT_FOUND, 1);
             return None;
         };
         if s.key != *key {
@@ -1684,6 +1689,7 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             KEPT_SEEN.store(self.kept_bytes, Relaxed);
             add(FROM_KEPT, 1);
+            crate::cardmem::add(crate::cardmem::KEPT_FOUND, 1);
         } else {
             add(FROM_SHOWN, 1);
         }
@@ -1737,22 +1743,36 @@ impl Store {
     /// textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
     /// not have gone yet count as free). With no budget reported, nothing
-    /// is kept. Looked at once a frame, at the first call of it: a frame
-    /// keeps tens of textures and sends tens of submissions.
+    /// is kept. The card is looked at once a frame, at the first call of
+    /// it: a frame keeps tens of textures and sends tens of submissions. A
+    /// ceiling ([`kept_ceiling`]) holds at every keep: it asks the system
+    /// nothing, and a frame's tens of textures would pass it by as much.
     fn trim(&mut self) {
         if self.kept.is_empty() {
             return;
         }
         let frame = crate::frame::current();
-        if self.looked == frame {
-            return;
+        if self.looked != frame {
+            self.looked = frame;
+            self.look(frame);
         }
-        self.looked = frame;
+        if let Some(ceiling) = self.ceiling {
+            while self.kept_bytes > ceiling {
+                let Some(bytes) = self.drop_oldest(frame) else { break };
+                crate::cardmem::add(crate::cardmem::KEPT_CEILING_DROPPED, 1);
+                crate::cardmem::add(crate::cardmem::KEPT_CEILING_DROPPED_BYTES, bytes);
+            }
+        }
+    }
+
+    /// [`Store::trim`]'s look at the card's memory, once a frame.
+    fn look(&mut self, frame: u64) {
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
-            while self.drop_oldest(frame).is_some() {}
+            while self.drop_for_target(frame).is_some() {}
             return;
         };
+        self.ceiling = kept_ceiling(kept_cap());
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
@@ -1763,9 +1783,17 @@ impl Store {
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+            let Some(bytes) = self.drop_for_target(frame) else { break };
             free += bytes;
         }
+    }
+
+    /// [`Store::drop_oldest`], counted with the budget's line as dropped for the target.
+    fn drop_for_target(&mut self, frame: u64) -> Option<u64> {
+        let bytes = self.drop_oldest(frame)?;
+        crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
+        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, bytes);
+        Some(bytes)
     }
 
     /// The least recently kept texture leaves the store (counted): its
@@ -1778,10 +1806,50 @@ impl Store {
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+}
+
+/// The most bytes the kept side holds, if anything bounds it beside the budget's free-space
+/// rule: `asked`, the player's ceiling ([`kept_cap`]).
+fn kept_ceiling(asked: Option<u64>) -> Option<u64> {
+    asked
+}
+
+/// `WHISKEY_KEPT_MIPS_MB=<n>` (off until asked for): the kept textures hold at most `n` MiB
+/// (`0`: none is kept), read once. Off, they hold what the card's target leaves (module comment,
+/// "The limit"), which on a card with room is gigabytes no frame shows. The cost of a ceiling: a
+/// texture the title asks for again once it was dropped is read from storage, detiled and
+/// uploaded again, so it comes later than a kept one would (the title shows a coarser level of
+/// it until then) and costs that work; the account's line counts the textures dropped for the
+/// ceiling, and the streaming's own line the textures found kept and not found. The idea is
+/// victory-bogdy's `BOGDY_KEPT_MIPS_MB` (`kept_limit`; ByBogdy/victory-bogdy, commit e8e25f0,
+/// GPL-3.0-or-later), written anew.
+fn kept_cap() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let value = std::env::var("WHISKEY_KEPT_MIPS_MB").ok();
+        let cap = kept_cap_of(value.as_deref());
+        match (cap, value.as_deref().map(str::trim)) {
+            (Some(cap), _) => tracing::info!(
+                "card memory: the kept mip textures hold at most {} MB (WHISKEY_KEPT_MIPS_MB); one asked for again past it \
+                 is read from storage again",
+                cap >> 20
+            ),
+            (None, Some(v)) if !v.is_empty() && !v.eq_ignore_ascii_case("off") => tracing::warn!(
+                "card memory: WHISKEY_KEPT_MIPS_MB={v} is no number of megabytes; the kept mip textures hold what the \
+                 card's target leaves"
+            ),
+            _ => {}
+        }
+        cap
+    })
+}
+
+/// The ceiling a value of `WHISKEY_KEPT_MIPS_MB` (`None`: not set) asks for, in bytes: a whole
+/// number of MiB; unset, blank, `off` or anything else asks for none.
+fn kept_cap_of(value: Option<&str>) -> Option<u64> {
+    value?.trim().parse::<u64>().ok()?.checked_mul(1 << 20)
 }
 
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
@@ -2907,6 +2975,26 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod kept_ceiling_tests {
+    use super::{kept_cap_of, kept_ceiling};
+
+    #[test]
+    fn the_kept_textures_have_no_ceiling_unless_a_number_of_megabytes_asks_for_one() {
+        for none in [None, Some(""), Some("  "), Some("off"), Some("OFF"), Some("lots"), Some("-1"), Some("1.5")] {
+            assert_eq!(kept_cap_of(none), None, "{none:?}");
+        }
+        assert_eq!(kept_cap_of(Some("1024")), Some(1 << 30));
+        assert_eq!(kept_cap_of(Some(" 512\r\n")), Some(512 << 20));
+        // 0 keeps nothing: every texture let go is dropped.
+        assert_eq!(kept_cap_of(Some("0")), Some(0));
+        // A number past what bytes can count asks for none.
+        assert_eq!(kept_cap_of(Some(&u64::MAX.to_string())), None);
+        assert_eq!(kept_ceiling(None), None);
+        assert_eq!(kept_ceiling(Some(256 << 20)), Some(256 << 20));
     }
 }
 

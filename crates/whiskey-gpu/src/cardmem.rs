@@ -357,7 +357,14 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+/// Kept textures dropped for their ceiling (`crate::mips` `kept_ceiling`), and their bytes;
+/// changes answered from a kept texture, and changes whose texture the store did not have
+/// (new to it, or dropped: read from storage).
+pub(crate) const KEPT_CEILING_DROPPED: usize = 9;
+pub(crate) const KEPT_CEILING_DROPPED_BYTES: usize = 10;
+pub(crate) const KEPT_FOUND: usize = 11;
+pub(crate) const KEPT_NOT_FOUND: usize = 12;
+const COUNTS: usize = 13;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -397,7 +404,8 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
-         it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
+         it ({} MB), {} for their ceiling ({} MB), changes answered from a kept texture {}, not found kept {} (read from \
+         storage), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
          placed {} on 4 KiB, {} MB less than at 64 KiB",
         mb(f.target()),
         mb(f.budget),
@@ -408,6 +416,10 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[LOOKS],
         c[KEPT_DROPPED],
         mb(c[KEPT_DROPPED_BYTES]),
+        c[KEPT_CEILING_DROPPED],
+        mb(c[KEPT_CEILING_DROPPED_BYTES]),
+        c[KEPT_FOUND],
+        c[KEPT_NOT_FOUND],
         c[PAST_TARGET],
         c[OWN_HEAP],
         c[PLACED],
