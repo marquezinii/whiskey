@@ -194,6 +194,12 @@ pub const USER_QUAD_MASK: u32 = 0x109;
 /// flashing). The same rows read at a row the driver cannot know are always
 /// right.
 pub const USER_ZERO: u32 = 0x10a;
+/// `RootType::Other` code of a user-data dword the host sets: bit n for each colour target n
+/// of the pipeline whose format is a float narrower than 32 bits (16-bit floats, R11G11B10).
+/// Asked for by pixel programs only with `WHISKEY_CLAMP_HDR=1`, whose clamp of colour
+/// exports to a 16-bit float's range applies only to such targets (`lower.rs`
+/// `sanitize_hdr`).
+pub const USER_HALF_TARGETS: u32 = 0x10b;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

@@ -175,6 +175,23 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
     host
 }
 
+/// Bit n for each colour target n of `targets` whose host format is a float narrower than 32
+/// bits, where a value past 65504 becomes an infinity: the 16-bit floats and R11G11B10. A
+/// pixel program asks for it with `WHISKEY_CLAMP_HDR=1` (`whiskey_shader::emit::USER_HALF_TARGETS`)
+/// and clamps its exports to those targets only; a 32-bit float target (a linear depth, a
+/// position) keeps its range.
+fn half_float_targets(targets: &D3D12_RT_FORMAT_ARRAY) -> u32 {
+    let count = (targets.NumRenderTargets as usize).min(8);
+    (0..count)
+        .filter(|&n| {
+            matches!(
+                targets.RTFormats[n],
+                DXGI_FORMAT_R16_FLOAT | DXGI_FORMAT_R16G16_FLOAT | DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R11G11B10_FLOAT
+            )
+        })
+        .fold(0, |bits, n| bits | 1 << n)
+}
+
 /// A title's constant depth bias as the host takes it. On a UNORM depth
 /// buffer D3D12 applies `DepthBias * 2^-bits`: the console's 16-bit depth
 /// has a 24-bit stand-in on the host, where its bias would be 2^8 times too
@@ -593,6 +610,9 @@ pub(crate) struct HostPipeline {
     /// A quad mask variant (`super::quad_pipeline`) of a title pipeline with
     /// no pixel stage, which it was given (`super::quad_mask_stage`).
     pub(crate) quad_stage: bool,
+    /// Bit n for each colour target n whose format is a float narrower than 32 bits
+    /// ([`half_float_targets`]): the user-data dword `whiskey_shader::emit::USER_HALF_TARGETS`.
+    pub(crate) half_targets: u32,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
@@ -920,6 +940,7 @@ impl HostPipeline {
                 samples: 1,
                 sample_mask: u32::MAX,
                 quad_stage: false,
+                half_targets: 0,
                 card_name: std::sync::OnceLock::new(),
             });
         }
@@ -983,6 +1004,7 @@ impl HostPipeline {
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
+                half_targets: half_float_targets(&g.targets),
                 card_name: std::sync::OnceLock::new(),
             });
         }
@@ -1113,6 +1135,7 @@ impl HostPipeline {
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
+            half_targets: half_float_targets(&g.targets),
             card_name: std::sync::OnceLock::new(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
@@ -1483,6 +1506,29 @@ mod blend_tests {
         assert!(host.IndependentBlendEnable.as_bool());
         assert!(!host.RenderTarget[0].BlendEnable.as_bool());
         assert_eq!(host.RenderTarget[1], g.blend.RenderTarget[0]);
+    }
+
+    #[test]
+    fn only_targets_of_a_float_narrower_than_32_bits_are_named_for_the_hdr_clamp() {
+        let mut targets = D3D12_RT_FORMAT_ARRAY {
+            RTFormats: [
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                DXGI_FORMAT_R32_FLOAT,
+                DXGI_FORMAT_R11G11B10_FLOAT,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                DXGI_FORMAT_R16_FLOAT,
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                DXGI_FORMAT_R16G16_FLOAT,
+                DXGI_FORMAT_R16G16B16A16_UNORM,
+            ],
+            NumRenderTargets: 8,
+        };
+        assert_eq!(half_float_targets(&targets), 0b0101_0101);
+        // Only the targets the pipeline has.
+        targets.NumRenderTargets = 3;
+        assert_eq!(half_float_targets(&targets), 0b101);
+        targets.NumRenderTargets = 0;
+        assert_eq!(half_float_targets(&targets), 0);
     }
 }
 

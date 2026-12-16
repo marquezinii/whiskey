@@ -221,6 +221,9 @@ struct Readers {
     insts: HashMap<Value, Vec<Site>>,
     /// The descriptors built from what a load loads.
     taken: HashMap<Site, HashSet<Site>>,
+    /// Where each value is written: its block, and the instruction there (none: a phi of the
+    /// block). A program input has none.
+    defs: HashMap<Value, (usize, Option<usize>)>,
 }
 
 impl Readers {
@@ -229,9 +232,11 @@ impl Readers {
             phis: HashMap::new(),
             insts: HashMap::new(),
             taken: HashMap::new(),
+            defs: HashMap::new(),
         };
         for (b, block) in p.blocks.iter().enumerate() {
             for phi in &block.phis {
+                r.defs.insert(phi.value, (b, None));
                 for &a in &phi.args {
                     r.phis.entry(a).or_default().push(phi.value);
                 }
@@ -239,6 +244,9 @@ impl Readers {
             for (i, at) in block.insts.iter().enumerate() {
                 for &(_, v) in &at.reads {
                     r.insts.entry(v).or_default().push((b, i));
+                }
+                for &(_, w) in &at.writes {
+                    r.defs.insert(w, (b, Some(i)));
                 }
             }
         }
@@ -365,6 +373,9 @@ struct Lower<'a> {
     /// exit. A descriptor joined where a predecessor is not such a block can differ between
     /// lanes ([`Self::joined_alike`]).
     whole_blocks: Option<Vec<bool>>,
+    /// Per IR block its place in reverse postorder (`usize::MAX`: not reached) and its
+    /// immediate dominator, made when [`Self::between`] first asks.
+    doms: std::cell::OnceCell<(Vec<usize>, Vec<usize>)>,
     /// With `exchange` and `by_hash::ALIKE`: what every lane of the console wave holds
     /// alike and where the wave stands together ([`super::alike`]), instead of `uniform`.
     alike: Option<super::alike::Alike>,
@@ -2082,9 +2093,10 @@ fn fast_mul_plain() -> bool {
 }
 
 /// `WHISKEY_CLAMP_HDR=1`, off unless asked for: a pixel program's colour exports and the float
-/// image stores lose their NaNs (made 0), and the colour exports and the 16-bit float image
-/// stores are clamped to -60000..60000, inside a 16-bit float's range
-/// ([`Lower::sanitize_hdr`]). Not what the console does: it writes the values the program
+/// image stores lose their NaNs (made 0), and the colour exports to targets of a float format
+/// narrower than 32 bits ([`Lower::sanitize_colour`]) and the 16-bit float image stores are
+/// clamped to -60000..60000, inside a 16-bit float's range ([`Lower::sanitize_hdr`]); a
+/// 32-bit float target keeps its range. Not what the console does: it writes the values the program
 /// computed, NaNs and infinities too, and a later pass may count on them; the switch is for a
 /// run that shows specks or blocks that such values spread into. Off, nothing is emitted for
 /// it. Part of a kept translation's key only when on (`crate::OPT_IN_SWITCHES`), so a player
@@ -2098,6 +2110,17 @@ fn clamp_hdr() -> bool {
     *ON.get_or_init(|| crate::opt_in_on("WHISKEY_CLAMP_HDR", std::env::var_os("WHISKEY_CLAMP_HDR").as_deref()))
 }
 
+/// Where [`Lower::sanitize_hdr`] clamps to a 16-bit float's range.
+#[derive(Clone, Copy)]
+enum Clamp {
+    /// Nowhere, and only an arithmetic NaN is replaced (a 32-bit float image store).
+    Never,
+    /// Always (a 16-bit float image store).
+    Always,
+    /// Where this boolean is set (a colour export, by its target's format).
+    Where(V),
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`clamp_hdr`], for its thread only.
@@ -2107,7 +2130,8 @@ thread_local! {
 }
 
 /// `WHISKEY_DESCRIPTOR_JOINS=0`, the way back: a scalar descriptor joined where the lanes of
-/// a per-lane branch meet again is taken as the wave's, one uniform handle, as before
+/// a per-lane branch meet again, or loaded at an address made of a scalar joined there, is
+/// taken as the wave's, one uniform handle, as before
 /// [`Lower::split_join`] looked at such joins (no branch taken wave-wide for it, no
 /// `NonUniformResourceIndex`). With it a lane may read the descriptor another lane's path
 /// brought, unlike the console; it is for a run that the change costs more than it gives.
@@ -2879,6 +2903,7 @@ impl<'a> Lower<'a> {
                 _ => HashSet::new(),
             },
             whole_blocks: all_lane_blocks(x.st),
+            doms: std::cell::OnceCell::new(),
             alike: if exchange.as_ref().is_some_and(|e| !e.1) && !LOCAL_WAVES.get() { alike } else { None },
             batch_slots: if LOCAL_WAVES.get() { None } else { batch_slots },
             lane_batch: HashMap::new(),
@@ -5111,18 +5136,18 @@ impl<'a> Lower<'a> {
         self.s.m.cmp(c, pred::IUGT, abs, inf)
     }
 
-    /// With [`clamp_hdr`]: `x` without a NaN (made 0) and, with `clamp`, inside
+    /// With [`clamp_hdr`]: `x` without a NaN (made 0) and, as `clamp` says, inside
     /// -60000..60000 (a 16-bit float's range, so a 16-bit or 11/10-bit float target never takes
-    /// an infinity from it); else `x` as it is, with nothing emitted. Without `clamp` only an
-    /// arithmetic NaN is replaced: the bits of `0xFFFFFFFF` and `0x7FFFFFFF`, integer markers a
-    /// program may store through a float view, are kept.
-    fn sanitize_hdr(&mut self, x: V, clamp: bool) -> V {
+    /// an infinity from it); else `x` as it is, with nothing emitted. With [`Clamp::Never`]
+    /// only an arithmetic NaN is replaced: the bits of `0xFFFFFFFF` and `0x7FFFFFFF`, integer
+    /// markers a program may store through a float view, are kept.
+    fn sanitize_hdr(&mut self, x: V, clamp: Clamp) -> V {
         if !clamp_hdr() {
             return x;
         }
         let c = self.cur;
         let nan = self.is_nan_f32(x);
-        let nan = if clamp {
+        let nan = if !matches!(clamp, Clamp::Never) {
             nan
         } else {
             let bits = self.as_int(x);
@@ -5134,15 +5159,38 @@ impl<'a> Lower<'a> {
             self.s.m.bin(c, Bin::And, nan, not_marker)
         };
         let zero = self.s.m.f32(0);
-        let mut x = self.s.m.select(c, nan, zero, x);
-        if clamp {
-            let (lo, hi) = (self.s.m.f32((-60000.0f32).to_bits()), self.s.m.f32(60000.0f32.to_bits()));
-            let under = self.s.m.cmp(c, pred::OLT, x, lo);
-            x = self.s.m.select(c, under, lo, x);
-            let over = self.s.m.cmp(c, pred::OGT, x, hi);
-            x = self.s.m.select(c, over, hi, x);
+        let x = self.s.m.select(c, nan, zero, x);
+        if matches!(clamp, Clamp::Never) {
+            return x;
         }
-        x
+        let (lo, hi) = (self.s.m.f32((-60000.0f32).to_bits()), self.s.m.f32(60000.0f32.to_bits()));
+        let under = self.s.m.cmp(c, pred::OLT, x, lo);
+        let mut kept = self.s.m.select(c, under, lo, x);
+        let over = self.s.m.cmp(c, pred::OGT, kept, hi);
+        kept = self.s.m.select(c, over, hi, kept);
+        match clamp {
+            Clamp::Where(narrow) => self.s.m.select(c, narrow, kept, x),
+            _ => kept,
+        }
+    }
+
+    /// [`Self::sanitize_hdr`] of the float `x` exported to colour target `target`: its NaN
+    /// made 0, and the clamp where the draw's target `target` is a float narrower than 32 bits
+    /// ([`super::shader::USER_HALF_TARGETS`], which the host sets from the pipeline's
+    /// formats). A 32-bit float target (a linear depth, a position) keeps what the program
+    /// computed past a 16-bit float's range. Off, nothing is emitted and nothing is asked of
+    /// the host.
+    fn sanitize_colour(&mut self, x: V, target: u8) -> V {
+        if !clamp_hdr() {
+            return x;
+        }
+        let word = self.host_word(RootType::Other(super::shader::USER_HALF_TARGETS), 0, 0);
+        let c = self.cur;
+        let bit = self.s.m.i32(1u32 << (target & 7));
+        let bit = self.s.m.bin(c, Bin::And, word, bit);
+        let zero = self.s.m.i32(0);
+        let narrow = self.s.m.cmp(c, pred::NE, bit, zero);
+        self.sanitize_hdr(x, Clamp::Where(narrow))
     }
 
     /// The median of three. With a NaN among them the hardware gives the
@@ -8877,11 +8925,13 @@ impl<'a> Lower<'a> {
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);
                 }
+                // A waterfall loop's load at the first lane's offset reads
+                // each lane's own entry (see `resource::Waterfall`); a load at
+                // an address joined after a per-lane branch, the entry each
+                // lane's own path brought ([`Self::split_join`]).
+                let per_lane = self.x.res.waterfall.loads.contains(load) || self.split_join(src)?;
                 let index = self.heap_index(*load, *first, sampler)?;
                 let index = self.listed(src, index, sampler, props);
-                // A waterfall loop's load at the first lane's offset reads
-                // each lane's own entry (see `resource::Waterfall`).
-                let per_lane = self.x.res.waterfall.loads.contains(load);
                 let h = self
                     .s
                     .heap_handle(self.cur, index, sampler, per_lane, props);
@@ -9005,41 +9055,265 @@ impl<'a> Lower<'a> {
         if !widenable || SPLIT_JOINS.get() {
             return Ok(true);
         }
-        fn split_preds(p: &Program, whole: Option<&[bool]>, src: &Source, out: &mut Vec<usize>) {
-            match src {
-                Source::Phi { block, args } => {
-                    for &q in &p.blocks[*block].preds {
-                        if !whole.is_some_and(|w| w.get(q).copied().unwrap_or(false)) {
-                            out.push(q);
-                        }
-                    }
-                    args.iter().for_each(|a| split_preds(p, whole, a, out));
-                }
-                Source::Select { args, .. } => args.iter().for_each(|a| split_preds(p, whole, a, out)),
-                _ => {}
-            }
-        }
         let mut preds = Vec::new();
-        split_preds(self.x.p, self.whole_blocks.as_deref(), src, &mut preds);
+        self.split_preds(src, &mut preds);
         preds.into_iter().for_each(need);
         Err(LANE_MASK)
+    }
+
+    /// The predecessors, not blocks all lanes run, of the joins that can make the scalar
+    /// descriptor `src` differ between lanes: those of its own joins, and those of the joins of
+    /// the scalars its loads take their addresses from ([`Self::address_splits`]).
+    fn split_preds(&self, src: &Source, out: &mut Vec<usize>) {
+        match src {
+            Source::Phi { block, args } => {
+                if self.join_parts(*block, &mut Vec::new(), out) {
+                    out.extend(self.x.p.blocks[*block].preds.iter().copied().filter(|&q| !self.whole(q)));
+                }
+                args.iter().for_each(|a| self.split_preds(a, out));
+            }
+            Source::Select { scc, args } => {
+                self.scalar_split(*scc, &mut HashSet::new(), &mut Vec::new(), out);
+                args.iter().for_each(|a| self.split_preds(a, out));
+            }
+            Source::Loaded { load, .. } => _ = self.address_splits(*load, out),
+            _ => {}
+        }
+    }
+
+    /// Whether lanes can come into the join `b` by different edges, so that what its phis pick
+    /// differs between lanes. A predecessor that not every lane runs says so
+    /// ([`all_lane_blocks`]), unless every way from the join's immediate dominator to it goes
+    /// by jumps and by branches every lane takes alike: those the wave takes together
+    /// ([`Structured::wide`]) and those on scalars ([`Atom::Uniform`]) that every lane holds
+    /// the same ([`Self::scalar_split`]); the lanes that reach the dominator together then
+    /// reach the join by one edge. Structurisation takes every branch on a scalar as the
+    /// wave's, but here each lane tests its own copy: one on a scalar that lanes brought from
+    /// different edges parts them, even where every predecessor is a block all lanes run.
+    /// `joins`: those being looked at (one met again counts as parting); `out` takes the
+    /// predecessors of the joins that split such a scalar ([`Self::scalar_split`]).
+    fn join_parts(&self, b: usize, joins: &mut Vec<usize>, out: &mut Vec<usize>) -> bool {
+        let whole = self.x.p.blocks[b].preds.iter().all(|&q| self.whole(q));
+        if self.whole_blocks.is_none() || joins.contains(&b) || joins.len() >= 8 {
+            return true;
+        }
+        // (a loop's header: lanes may come into it from different rounds)
+        let Some(between) = self.between(b) else {
+            return !whole;
+        };
+        joins.push(b);
+        let st = self.x.st;
+        let mut parts = false;
+        for x in between {
+            let LaneExit::Branch { when, .. } = st.exits[x] else { continue };
+            if st.wide.contains(&x) {
+                continue;
+            }
+            for atom in st.bools.support(when) {
+                parts |= match atom {
+                    Atom::Uniform(v) => self.scalar_split(v, &mut HashSet::new(), joins, out),
+                    // a per-lane branch: the lanes may have met again before the join, which
+                    // `whole` says
+                    _ => !whole,
+                };
+            }
+        }
+        joins.pop();
+        parts
+    }
+
+    /// The blocks between the join `b` and its immediate dominator ([`Self::join_parts`]),
+    /// the dominator included: reached from it without passing `b`, and reaching `b` without
+    /// passing it. None for a loop's header or a block not reached.
+    fn between(&self, b: usize) -> Option<Vec<usize>> {
+        let (p, st) = (self.x.p, self.x.st);
+        let n = p.blocks.len();
+        let (index, idom) = self.doms.get_or_init(|| {
+            let order = crate::ir::reverse_postorder(&p.blocks);
+            let mut index = vec![usize::MAX; n];
+            for (k, &x) in order.iter().enumerate() {
+                index[x] = k;
+            }
+            let idom = crate::ir::idoms(&p.blocks, &order, &index);
+            (index, idom)
+        });
+        let d = idom[b];
+        let dominated_by_b = |mut x: usize| loop {
+            match idom[x] {
+                _ if x == b => break true,
+                i if i == x || i == usize::MAX => break false,
+                i => x = i,
+            }
+        };
+        if d == usize::MAX || d == b || p.blocks[b].preds.iter().any(|&q| index[q] != usize::MAX && dominated_by_b(q)) {
+            return None;
+        }
+        let mut fwd = vec![false; n];
+        let mut work = vec![d];
+        while let Some(x) = work.pop() {
+            if x == b || std::mem::replace(&mut fwd[x], true) {
+                continue;
+            }
+            match st.exits[x] {
+                LaneExit::Jump(t) => work.push(t),
+                LaneExit::Branch { taken, not_taken, .. } => work.extend([taken, not_taken]),
+                LaneExit::End | LaneExit::Indirect => {}
+            }
+        }
+        let mut back = vec![false; n];
+        let mut work = p.blocks[b].preds.clone();
+        while let Some(x) = work.pop() {
+            if index[x] == usize::MAX || std::mem::replace(&mut back[x], true) || x == d {
+                continue;
+            }
+            work.extend(p.blocks[x].preds.iter().copied());
+        }
+        Some((0..n).filter(|&x| fwd[x] && back[x]).collect())
+    }
+
+    /// Whether every lane runs IR block `b` ([`all_lane_blocks`]; none is known to with an
+    /// indirect exit).
+    fn whole(&self, b: usize) -> bool {
+        self.whole_blocks.as_ref().is_some_and(|w| w.get(b).copied().unwrap_or(false))
     }
 
     /// Whether every lane that reaches a use of the scalar descriptor `src` holds the same
     /// one. The console keeps it in SGPRs, one for the wave, but a branch on a lane mask
     /// (`s_cbranch_execz`, `vccz`) is the lane's own branch here ([`crate::structure`]), so a
     /// descriptor joined where such a branch's lanes meet again is the one each lane's own
-    /// path brought: that join counts only where every predecessor is a block all lanes run
-    /// (as for [`lane_uniform`]). The choice of a select is SCC, the same in every lane.
+    /// path brought ([`Self::join_parts`]). So does a descriptor loaded at an address made of
+    /// a scalar joined there ([`Self::address_splits`]), and the choice of a select on an SCC
+    /// made of one; any other SCC is the same in every lane.
     fn joined_alike(&self, src: &Source) -> bool {
         match src {
             Source::Phi { block, args } => {
-                let whole = |q: &usize| self.whole_blocks.as_ref().is_some_and(|w| w.get(*q).copied().unwrap_or(false));
-                self.x.p.blocks[*block].preds.iter().all(whole) && args.iter().all(|a| self.joined_alike(a))
+                !self.join_parts(*block, &mut Vec::new(), &mut Vec::new()) && args.iter().all(|a| self.joined_alike(a))
             }
-            Source::Select { args, .. } => args.iter().all(|a| self.joined_alike(a)),
+            Source::Select { scc, args } => {
+                !self.scalar_split(*scc, &mut HashSet::new(), &mut Vec::new(), &mut Vec::new())
+                    && args.iter().all(|a| self.joined_alike(a))
+            }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => false,
-            Source::Loaded { .. } | Source::Built { .. } | Source::Constant(_) => true,
+            Source::Loaded { load, .. } => !self.address_splits(*load, &mut Vec::new()),
+            Source::Built { .. } | Source::Constant(_) => true,
+        }
+    }
+
+    /// Whether a scalar the address of the scalar descriptor load `load` is made of can differ
+    /// between the lanes that run it (its base's low dword and `soffset`, which name the slot;
+    /// the high dword names none), with the predecessors, not blocks all lanes run, of the
+    /// joins that make it so in `out`.
+    ///
+    /// On the console a scalar is the wave's: a branch on a lane mask runs its region's
+    /// scalar code for the whole wave or for none of it. Here each lane runs its own path, so
+    /// behind the join a scalar the region writes is what the lane's own path brought, as a
+    /// descriptor joined there is, and so is all that is computed from it: an offset set in a
+    /// region that lanes skip on their own gives each lane its own slot.
+    fn address_splits(&self, load: Site, out: &mut Vec<usize>) -> bool {
+        let li = &self.x.p.blocks[load.0].insts[load.1];
+        let Fields::Smem { base, soffset, .. } = &li.fields else {
+            return false;
+        };
+        let mut seen = HashSet::new();
+        let mut split = false;
+        for op in [base, soffset] {
+            if let Operand::Scalar { code, .. } = *op
+                && code != NULL
+                && let Some(v) = li.read(Reg::S(code))
+            {
+                split |= self.scalar_split(v, &mut seen, &mut Vec::new(), out);
+            }
+        }
+        split
+    }
+
+    /// [`Self::address_splits`] for the scalar `v`, through the instructions and the joins
+    /// that make it. What every lane computes from values alike in every lane is alike, and so
+    /// is a join that lanes come into by one edge ([`Self::join_parts`]; `joins` are those
+    /// being looked at), or whose incoming values are all one ([`Self::copied_from`]: a
+    /// register carried unchanged around a loop). A program input is the wave's. What a lane
+    /// mask gives a scalar is a ballot taken where the mask is written, and a first-lane read
+    /// gives the lanes that run it one value: both are alike where they are made (behind a
+    /// join they come through it).
+    fn scalar_split(&self, v: Value, seen: &mut HashSet<Value>, joins: &mut Vec<usize>, out: &mut Vec<usize>) -> bool {
+        if !seen.insert(v) {
+            return false;
+        }
+        let Some(&(b, at)) = self.readers.defs.get(&v) else {
+            return false;
+        };
+        let st = self.x.st;
+        let block = &self.x.p.blocks[b];
+        let mut split = false;
+        match at {
+            None => {
+                let Some(phi) = block.phis.iter().find(|phi| phi.value == v) else {
+                    return false;
+                };
+                let mut sources = HashSet::new();
+                self.copied_from(v, &mut HashSet::new(), &mut sources);
+                if sources.len() > 1 && self.join_parts(b, joins, out) {
+                    out.extend(block.preds.iter().copied().filter(|&q| !self.whole(q)));
+                    split = true;
+                }
+                for &a in &phi.args {
+                    split |= self.scalar_split(a, seen, joins, out);
+                }
+            }
+            Some(i) => {
+                let inst = &block.insts[i];
+                let is_mask = |x: Value| st.masks.contains_key(&x) || st.highs.contains_key(&x);
+                for &(r, x) in &inst.reads {
+                    let number = match r {
+                        Reg::S(c) => c != EXEC && c != EXEC + 1 && !is_mask(x),
+                        Reg::Scc => !st.scc_some.contains_key(&x),
+                        _ => false,
+                    };
+                    if number {
+                        split |= self.scalar_split(x, seen, joins, out);
+                    }
+                }
+            }
+        }
+        split
+    }
+
+    /// What the scalar `v` is a copy of, through joins and `s_mov` copies: the values (or
+    /// constants) that are not themselves such. One for a join of one value on every edge.
+    fn copied_from(&self, v: Value, visiting: &mut HashSet<Value>, sources: &mut HashSet<(bool, u32)>) {
+        if !visiting.insert(v) {
+            return;
+        }
+        let p = self.x.p;
+        match self.readers.defs.get(&v) {
+            Some(&(b, None)) => {
+                if let Some(phi) = p.blocks[b].phis.iter().find(|phi| phi.value == v) {
+                    for &a in &phi.args {
+                        self.copied_from(a, visiting, sources);
+                    }
+                }
+            }
+            Some(&(b, Some(i))) => {
+                let inst = &p.blocks[b].insts[i];
+                let k = inst.writes.iter().position(|w| w.1 == v).unwrap_or(0) as u8;
+                let src = match &inst.fields {
+                    Fields::Sop { src, .. } if matches!(inst.name(), "s_mov_b32" | "s_mov_b64") => src.first().copied(),
+                    _ => None,
+                };
+                match src {
+                    Some(Operand::Scalar { code, .. }) if code != NULL => match inst.read(Reg::S(code + k)) {
+                        Some(x) => self.copied_from(x, visiting, sources),
+                        None => _ = sources.insert((true, v.0)),
+                    },
+                    Some(Operand::Const(c)) if inst.name() == "s_mov_b32" => match crate::resource::inline(c) {
+                        Some(x) => _ = sources.insert((false, x)),
+                        None => _ = sources.insert((true, v.0)),
+                    },
+                    Some(Operand::Literal(x)) if inst.name() == "s_mov_b32" => _ = sources.insert((false, x)),
+                    _ => _ = sources.insert((true, v.0)),
+                }
+            }
+            None => _ = sources.insert((true, v.0)),
         }
     }
 
@@ -9198,10 +9472,11 @@ impl<'a> Lower<'a> {
                 if let Some(&found) = self.constants.get(&key) {
                     return Ok(Some(found));
                 }
-                let entry = self.heap_index(*load, *first, false)?;
                 // A waterfall loop's load at the first lane's offset reads
-                // each lane's own entry (see `resource::Waterfall`).
-                (entry, self.x.res.waterfall.loads.contains(load))
+                // each lane's own entry (see `resource::Waterfall`), as does
+                // one at a joined address ([`Self::split_join`]).
+                let per_lane = self.x.res.waterfall.loads.contains(load) || self.split_join(src)?;
+                (self.heap_index(*load, *first, false)?, per_lane)
             }
             Source::Phi { block, args } => {
                 let per_lane = self.split_join(src)?;
@@ -12774,12 +13049,12 @@ impl<'a> Lower<'a> {
                     let f = self
                         .s
                         .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
-                    self.sanitize_hdr(f, true)
+                    self.sanitize_hdr(f, Clamp::Always)
                 } else if self.floats.contains_key(&v) {
                     // (a value the program computed as a float; integer data is stored as
                     // it is)
                     let f = self.float_of(v)?;
-                    self.sanitize_hdr(f, false)
+                    self.sanitize_hdr(f, Clamp::Never)
                 } else {
                     self.float_of(v)?
                 });
@@ -14101,7 +14376,10 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
-        let color = self.s.pixel && matches!(e.target, Target::Color(_));
+        let color = match e.target {
+            Target::Color(n) if self.s.pixel => Some(n),
+            _ => None,
+        };
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -14125,7 +14403,10 @@ impl<'a> Lower<'a> {
                         Some(&f) if half.is_none() => f,
                         _ => self.as_float(x),
                     };
-                    (".f32", if color { self.sanitize_hdr(f, true) } else { f })
+                    (".f32", match color {
+                        Some(n) => self.sanitize_colour(f, n),
+                        None => f,
+                    })
                 }
                 _ => (".i32", x),
             };
@@ -15207,6 +15488,11 @@ mod translation_tests {
     /// centre, i and j in v0 and v1) into a half of v3, whose old value is v1's, and writes v3
     /// to its target. `opsel`, `clamp` and `omod` are the `v_interp_p2_f16`'s VOP3 fields.
     fn interp_f16_ps(opsel: u8, clamp: bool, omod: u8) -> Vec<u8> {
+        interp_f16_lowered(opsel, clamp, omod).dxil
+    }
+
+    /// [`interp_f16_ps`], all that the lowering gives.
+    fn interp_f16_lowered(opsel: u8, clamp: bool, omod: u8) -> super::Lowered {
         // v_mov_b32 v3, v1
         // v_interp_p1ll_f16 v2, v0, attr0.x
         // v_interp_p2_f16 v3, v1, attr0.x, v2
@@ -15270,7 +15556,6 @@ mod translation_tests {
             mesh_stride: 0,
         })
         .expect("lower")
-        .dxil
     }
 
     /// SOP1 `s_mov_b32 s<sdst>, src0`.
@@ -15628,6 +15913,159 @@ mod translation_tests {
             assert!(all_uniform(&handles), "{handles:?}");
         }
 
+        /// SMEM `s_load_dwordx4 s[dst:dst+3], s[base:base+1], s<soffset>`.
+        const fn s_load_dwordx4_at(dst: u8, base: u8, soffset: u8) -> [u32; 2] {
+            [0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1), (soffset as u32) << 25]
+        }
+
+        /// The descriptor loaded after the join of a region that lanes skip on their own, at
+        /// an offset (s20) the region writes: one descriptor for the wave on the console, which
+        /// runs the region's scalar write for the whole wave or for none of it.
+        fn offset_set_in_a_per_lane_skip() -> Vec<u32> {
+            // s20 = 0; lane 0 alone enters the region, which sets s20 = 32
+            let mut body = vec![s_mov_b32(20, 128), v_cmp_eq_v0(0), s_and_saveexec_vcc(21), s_cbranch_execz(1)];
+            body.extend([s_mov_b32(20, 160), s_or_exec(21)]);
+            body.extend_from_slice(&s_load_dwordx4_at(8, 4, 20));
+            body
+        }
+
+        #[test]
+        fn a_descriptor_loaded_at_an_offset_joined_after_a_per_lane_skip_takes_the_skip_wave_wide() {
+            // Here each lane keeps the offset its own path brought (32 in lane 0, 0 elsewhere),
+            // and the handle made from it was uniform: lanes with different heap slots behind
+            // one uniform handle. As with a joined descriptor, the skip is taken wave-wide.
+            let (handles, widened) = handles_of(&offset_set_in_a_per_lane_skip());
+            assert_eq!(widened, 1, "{handles:?}");
+            assert!(all_uniform(&handles), "{handles:?}");
+        }
+
+        #[test]
+        fn a_descriptor_loaded_at_a_joined_offset_in_a_group_of_several_waves_is_non_uniform() {
+            for host_wave32 in [true, false] {
+                let (handles, widened) = translated(&offset_set_in_a_per_lane_skip(), 128, false, host_wave32);
+                assert_eq!(widened, 0, "wave32 host {host_wave32}: {handles:?}");
+                assert!(all_non_uniform(&handles), "wave32 host {host_wave32}: {handles:?}");
+            }
+        }
+
+        #[test]
+        fn the_way_back_takes_a_descriptor_at_a_joined_offset_as_the_waves_again() {
+            for threads in [32, 128] {
+                let (handles, widened) = crate::with_flag(&super::super::TEST_JOINS_AS_BEFORE, Some(true), || {
+                    translated(&offset_set_in_a_per_lane_skip(), threads, false, false)
+                });
+                assert_eq!(widened, 0, "{threads} threads: {handles:?}");
+                assert!(all_uniform(&handles), "{threads} threads: {handles:?}");
+            }
+        }
+
+        /// One of two descriptors picked by `s_cselect_b64` on SCC of `s_cmp_eq_u32 s20, 0`,
+        /// after [`offset_set_in_a_per_lane_skip`]'s region sets s20 (`joined`) or with s20 set
+        /// before the branch.
+        fn picked_by_a_compare_of_s20(joined: bool) -> Vec<u32> {
+            let mut body = if joined {
+                vec![s_mov_b32(20, 128), v_cmp_eq_v0(0), s_and_saveexec_vcc(21), s_cbranch_execz(1), s_mov_b32(20, 160)]
+            } else {
+                vec![s_mov_b32(20, 160), v_cmp_eq_v0(0), s_and_saveexec_vcc(21), s_cbranch_execz(1), vop1(0x001, 5, 256)]
+            };
+            body.push(s_or_exec(21));
+            body.extend_from_slice(&s_load_dwordx4(12, 4));
+            body.extend_from_slice(&s_load_dwordx4(16, 4));
+            // s_cmp_eq_u32 s20, 0
+            body.push(0xBF00_0000 | 0x06 << 16 | 128 << 8 | 20);
+            // s_cselect_b64 s[8:9], s[12:13], s[16:17]; s_cselect_b64 s[10:11], s[14:15], s[18:19]
+            body.extend([0x8000_0000 | 0x0B << 23 | 8 << 16 | 16 << 8 | 12, 0x8000_0000 | 0x0B << 23 | 10 << 16 | 18 << 8 | 14]);
+            body
+        }
+
+        #[test]
+        fn a_descriptor_picked_by_a_compare_of_a_joined_scalar_is_the_waves_only_once_the_skip_is() {
+            // SCC of a compare of s20 is each lane's own behind the join, and so is the pick.
+            // (The loads' dwords are read as numbers too, by the selects, through handles of
+            // their own that are non-uniform anyway: the store's handle is the last one made.)
+            let store = |handles: &[(bool, bool)]| handles.last().expect("a handle").1;
+            let (handles, widened) = handles_of(&picked_by_a_compare_of_s20(true));
+            assert_eq!(widened, 1, "{handles:?}");
+            assert!(!store(&handles), "{handles:?}");
+            let (handles, widened) = translated(&picked_by_a_compare_of_s20(true), 128, false, false);
+            assert_eq!(widened, 0, "{handles:?}");
+            assert!(store(&handles), "{handles:?}");
+            // s20 set before the branch: one SCC for every lane.
+            let (handles, widened) = translated(&picked_by_a_compare_of_s20(false), 128, false, false);
+            assert_eq!(widened, 0, "{handles:?}");
+            assert!(!store(&handles), "{handles:?}");
+        }
+
+        /// A descriptor in s[12:15] picked by a branch on SCC of `s_cmp_eq_u32 s<sreg>, 0`
+        /// (reloaded where SCC is set), and stored through at once: inside a region lanes skip
+        /// on their own (`in_region`, lane 0 alone), or not. With `s20_joined` s20 is first set
+        /// in a region of its own (lane 1 alone), so that lanes hold different s20 after it.
+        fn picked_by_a_scalar_branch(sreg: u32, in_region: bool, s20_joined: bool) -> Vec<u32> {
+            let mut body = vec![s_mov_b32(20, 128)];
+            if s20_joined {
+                body.extend([v_cmp_eq_v0(1), s_and_saveexec_vcc(22), s_cbranch_execz(1), s_mov_b32(20, 160), s_or_exec(22)]);
+            }
+            body.extend_from_slice(&s_load_dwordx4(12, 4));
+            if in_region {
+                body.extend([v_cmp_eq_v0(0), s_and_saveexec_vcc(21), s_cbranch_execz(6)]);
+            }
+            // s_cmp_eq_u32 s<sreg>, 0; s_cbranch_scc0 over the load
+            body.extend([0xBF00_0000 | 0x06 << 16 | 128 << 8 | sreg, 0xBF80_0000 | 4 << 16 | 2]);
+            body.extend_from_slice(&s_load_dwordx4(12, 4));
+            body.extend_from_slice(&buffer_store_dword(0, 12, 0));
+            if in_region {
+                body.push(s_or_exec(21));
+            }
+            body
+        }
+
+        #[test]
+        fn a_descriptor_picked_by_a_scalar_branch_inside_a_per_lane_region_stays_uniform() {
+            // The lanes in the region all take the branch on s0 one way: the join's
+            // predecessors are not blocks every lane runs, but every lane that reaches it came
+            // by the same edge. It was taken wave-wide or made non-uniform for nothing.
+            for threads in [32, 128] {
+                let (handles, widened) = translated(&picked_by_a_scalar_branch(0, true, false), threads, false, false);
+                assert_eq!(widened, 0, "{threads} threads: {handles:?}");
+                assert!(all_uniform(&handles), "{threads} threads: {handles:?}");
+            }
+        }
+
+        #[test]
+        fn a_descriptor_picked_by_a_branch_on_a_joined_scalar_inside_a_region_is_non_uniform() {
+            // The branch tests s20, which lanes brought from different edges: they part there.
+            let (handles, widened) = translated(&picked_by_a_scalar_branch(20, true, true), 128, false, false);
+            assert_eq!(widened, 0, "{handles:?}");
+            // (the inner store's handle; the last is `cs`'s descriptor, loaded before it all)
+            assert!(handles[0].1 && !handles[1].1, "{handles:?}");
+        }
+
+        #[test]
+        fn a_descriptor_picked_by_a_branch_on_a_joined_scalar_is_non_uniform_where_every_lane_runs() {
+            // Every predecessor of the join is a block all lanes run, but the branch tests
+            // each lane's own s20: before, one uniform handle for lanes that picked either.
+            let (handles, widened) = translated(&picked_by_a_scalar_branch(20, false, true), 128, false, false);
+            assert_eq!(widened, 0, "{handles:?}");
+            assert!(handles[0].1 && !handles[1].1, "{handles:?}");
+            // In a group of one wave the region that sets s20 is taken wave-wide, as on the
+            // console, and s20 is then the wave's.
+            let (handles, widened) = handles_of(&picked_by_a_scalar_branch(20, false, true));
+            assert_eq!(widened, 1, "{handles:?}");
+            assert!(all_uniform(&handles), "{handles:?}");
+        }
+
+        #[test]
+        fn a_descriptor_loaded_at_an_offset_set_before_a_per_lane_skip_stays_uniform() {
+            // The offset is written before the branch and not in the region: every lane holds
+            // the same one after the join.
+            let mut body = vec![s_mov_b32(20, 160), v_cmp_eq_v0(0), s_and_saveexec_vcc(21), s_cbranch_execz(1)];
+            body.extend([vop1(0x001, 5, 256), s_or_exec(21)]);
+            body.extend_from_slice(&s_load_dwordx4_at(8, 4, 20));
+            let (handles, widened) = handles_of(&body);
+            assert_eq!(widened, 0, "{handles:?}");
+            assert!(all_uniform(&handles), "{handles:?}");
+        }
+
         #[test]
         fn a_panic_inside_with_split_joins_puts_the_setting_back() {
             let caught = std::panic::catch_unwind(|| super::super::with_split_joins(|| panic!("a lowering that panics")));
@@ -15675,6 +16113,32 @@ mod translation_tests {
         assert!(!has_float(&off, 60000.0) && !has_float(&off, -60000.0));
         assert!(has_float(&on, 60000.0) && has_float(&on, -60000.0));
         validated(&on);
+    }
+
+    #[test]
+    fn the_hdr_clamp_of_a_colour_export_is_taken_only_for_a_target_the_host_names_narrow() {
+        // The clamp to a 16-bit float's range was put on every colour export, R32_FLOAT
+        // targets too (linear depths, positions past 60000 cut). Now the host names the
+        // targets of a float narrower than 32 bits (`USER_HALF_TARGETS`, from the pipeline's
+        // formats) and the clamped value is picked by target 0's bit of it.
+        use crate::emit::shader::USER_HALF_TARGETS;
+        use crate::native::RootType;
+        let asks = |l: &super::Lowered| l.user_data.iter().any(|u| u.root == RootType::Other(USER_HALF_TARGETS));
+        let selects = |dxil: &[u8]| {
+            let mut n = 0;
+            dxil_records(dxil, |blk, code, _| n += usize::from(blk == Some(12) && code == 29));
+            n
+        };
+        let off = crate::with_flag(&super::TEST_CLAMP_HDR, Some(false), || interp_f16_lowered(0, false, 0));
+        let on = crate::with_flag(&super::TEST_CLAMP_HDR, Some(true), || interp_f16_lowered(0, false, 0));
+        // Off, nothing is asked of the host.
+        assert!(!asks(&off));
+        assert!(asks(&on));
+        // On, for the exported value (the four channels are one value here, made once): the
+        // NaN made 0, the two bounds, and the pick by the target's format (three before, the
+        // clamp taken whatever the format).
+        assert_eq!(selects(&on.dxil), selects(&off.dxil) + 4);
+        validated(&on.dxil);
     }
 
     #[test]
