@@ -265,7 +265,7 @@ pub fn driver_crashed(l: &Layout) -> bool {
 /// (`WHISKEY_SECONDARY_BIAS`, `0` as before), and the three that cost and are off: the shared
 /// bytes kept (`WHISKEY_ALIAS_BYTES`), the pool cleared (`WHISKEY_POOL_ZEROS`), and DLSS's
 /// reactive mask (`WHISKEY_DLSS_REACTIVE`).
-const MEASURES: [&str; 36] = [
+const MEASURES: [&str; 42] = [
     "WHISKEY_CARD_TIMES",
     "WHISKEY_LOG",
     "WHISKEY_PERF_OVERLAY",
@@ -302,6 +302,12 @@ const MEASURES: [&str; 36] = [
     "WHISKEY_ALIAS_BYTES",
     "WHISKEY_POOL_ZEROS",
     "WHISKEY_DLSS_REACTIVE",
+    "WHISKEY_TITLE_PRIORITY_MAX",
+    "WHISKEY_RECORD_PRIORITY",
+    "WHISKEY_DSTORAGE_PRIORITY",
+    "WHISKEY_DSTORAGE_YIELD_MS",
+    "WHISKEY_MAKE_OUTSIDE_LOCKS",
+    "WHISKEY_CARD_LOOK_ASIDE",
 ];
 
 /// The names of the layer's variables a start gives the game: the launcher's own switches

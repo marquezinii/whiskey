@@ -66,6 +66,15 @@ publishes that version's section as the release's notes. The format follows
 
 ### Frame times
 
+- A window of the game's memory is made, and a reserved buffer's pieces taken and given back,
+  outside the tables other threads look in, so those threads no longer wait behind the driver
+  (`WHISKEY_MAKE_OUTSIDE_LOCKS=0` goes back). The card's memory figures are asked by a thread of
+  their own instead of the one placing textures (`WHISKEY_CARD_LOOK_ASIDE=0` goes back).
+- For A/B runs, all off unless asked: `WHISKEY_TITLE_PRIORITY_MAX` (`1` or `ab`) keeps the
+  game's threads at above normal at most on CPUs of 12 threads or fewer, where they crowd out the
+  layer's own; `WHISKEY_DSTORAGE_PRIORITY=above` and `WHISKEY_DSTORAGE_YIELD_MS=N` for late
+  textures and roads. Ideas from victory-bogdy (V1.6, V2.3, V2.4) and MiniXS (501), written here
+  anew. Not run in the game.
 - The log's line every five seconds gives the slowest 1% and 0.1% of frames, the longest one and
   how many went past twice the median, with the run's lows so far; the F9 panel's detailed view
   too. Pauses of two seconds or more are left out.
