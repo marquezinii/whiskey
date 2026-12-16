@@ -322,6 +322,8 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     whiskey_gpu::pipeline::save_pipeline_cache();
+    // The save a suspended title made may still be being written (a hard disk).
+    super::xgamesave::flush_saves();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
