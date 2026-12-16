@@ -343,6 +343,7 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        crate::record::note(crate::record::FRAME, frame, 0, 0);
         // The title's frame as it begins one: the origin event's new token.
         whiskey_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();

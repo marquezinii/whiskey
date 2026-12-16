@@ -394,4 +394,5 @@ pub(crate) fn say(why: &str) {
     for line in lines.iter().chain(&queues) {
         tracing::warn!("  stall: {line}");
     }
+    crate::record::write(&head);
 }
