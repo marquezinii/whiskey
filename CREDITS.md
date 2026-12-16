@@ -70,19 +70,23 @@ Each ported file says where it came from, at its top.
   system, deferred work run, the memory look on a thread of its own, the D3D12 debug layer's
   switches, DLSS's history reset after a missed evaluation, pipelines on a lost device, the draw
   state not cleared twice (pull requests 1415 to 1438), the sampler heap's spare slots and valid
-  fields (1365), and the idea of the frame-time lows in the log (1439).
+  fields (1365), the idea of the frame-time lows in the log (1439), and that of a geometry with no
+  index buffer read safely (1403).
 - **[Palmline](https://github.com/DismalWraps/Palmline)** by DismalWraps (GPL-3.0-or-later):
   ray tracing's top level keeping its bottom levels until the rebuild has run (7ad8a13), view
   heaps let go only once the card is done with them (0c811d1 and 7ad8a13; on Intel there from
   MaxiMaster3557's cnf-palmline-arc-b580 1474ba18), the translator's and the pipelines' panics
-  caught, the order of a fence's two looks and the DirectStorage submit's wake (4a19e63).
+  caught, the order of a fence's two looks and the DirectStorage submit's wake (4a19e63), a geometry
+  chunk's unmapping waited for by the copy queue (47b8ec9), and ray tracing's idle chunks kept mapped
+  while their buffer lives (c4a53e6, from JLVI's f2c707c, GPL-3.0-or-later).
 - **[Kestrel-Next](https://github.com/niansi12580/kestrel-next)** by niansi12580
   (GPL-3.0-or-later): heaps left wholly free given back under pressure (v0.20.2, 1ac5261), upload
   arenas let go after idling (7ec5c04), and a placed buffer without private data giving its
-  piece back (620e832, there adapted from LarpCity).
+  piece back (620e832, there adapted from LarpCity), and the newer resource descriptions read 64
+  bytes apart (the idea of ef166ce).
 - **[vodka-rdna](https://github.com/VGLALALA/vodka-rdna)** by VGLALALA (GPL-3.0): empty card
-  heaps trimmed past the budget (9cd83d0) and the ray query's result read only after a hit (pull
-  request 13).
+  heaps trimmed past the budget (9cd83d0), the ray query's result read only after a hit (pull
+  request 13), and a DirectStorage read refused for want of a resource tried again (pull request 26).
 - **[clancy-larp](https://github.com/ka1qux/clancy-larp)** by ka1qux (GPL-3.0-or-later): the
   barriers' subresources and kept textures (f903b8d, df5c08d), a full card heap refused at once
   (8ae3a24, 36f87af), title memory asks across the pieces' range (cfb21b3), XMA's copy by bytes
@@ -92,7 +96,9 @@ Each ported file says where it came from, at its top.
   cleaned on request (a6bc3e5, 086493f), ray tracing's frame stability (14b3133, fda86e8,
   520ef39), the rectangle's f16 vertex (2554a87, from larp d7af456), the alias pool's own memory,
   start, shared bytes and clear (4a46881, adae0ed, 6944a2d, 848fdc1, af2b98c, 524e4fe), and the
-  index of the title's reservations (1e7e961).
+  index of the title's reservations (1e7e961), unfilled indirect records run empty and the mesh
+  dispatch's limit (2ad6d02), the low cushion taken first (ae68371), a loaded texture's rows read as
+  placed (9149bb6), and the chunk's unmapping (0149d09).
 - **[smoothlarp](https://github.com/a76374915-coder/smoothlarp)** by a76374915-coder
   (GPL-3.0-or-later): the loader lock let go after a panic (2b22ff2), a destroyed heap's picks
   forgotten (3b064ae, from Bad3r's 155d0eb8), XMA's end-of-packet sentinel (4869b47, after

@@ -116,6 +116,18 @@ publishes that version's section as the release's notes. The format follows
   translator or in a pipeline's making is caught instead of ending the game; the audio heap stays
   allocated while the decoder reads it.
 - The decoded-data cache of DirectStorage is marked as Whiskey's and made again once.
+- Crashes the forks found and fixed, ported or written anew: a streamed geometry chunk is
+  unmapped only after the copies in flight (a page fault); the newer resource descriptions are
+  read 64 bytes apart, as the game lays them out; the low 4 GiB cushion is taken before mods and
+  libraries load (out of memory at the first frame); a ray-tracing geometry with no index buffer
+  no longer reads address 8; indirect records the game has not filled run empty and a mesh
+  dispatch keeps to the card's 65,535 groups (`WHISKEY_INDIRECT_UNFILLED=0` goes back); a
+  DirectStorage read Windows refuses for want of a resource is tried again for 1.5 s; ray
+  tracing's idle chunks stay mapped while their buffer lives, a device removed measured in
+  Palmline, at up to some hundreds of MB of video memory (`WHISKEY_RT_DEFER_UNMAP=0` goes back);
+  a panic while recording one of the game's lists leaves that call out instead of ending the
+  game (`WHISKEY_CATCH_PANICS=0` goes back); two waits on the card notice a lost device; a loaded
+  texture the layer cannot rebuild is read as placed instead of stopping the game.
 - After Porto's notes, written anew: a range of ray tracing's memory the game frees is given
   back only once the card has run what may still use it (`WHISKEY_RT_HOLD_FREES=0` goes back); a
   record of the last work sent to the card, numbers only, is written as `failure-record.txt`
