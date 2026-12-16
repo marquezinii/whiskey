@@ -63,6 +63,24 @@
 //! tier 2, where "writes to NULL mappings are discarded" and reads of them give zeros (a read
 //! rounded up past a piece's end may reach a chunk with no memory).
 //!
+//! `WHISKEY_RT_DEFER_UNMAP` ([`Defer`], default [`DEFER_DEFAULT`]: `never`): when the chunks
+//! of ray tracing's buffers (the structure memory and the positions' pool) are mapped to NULL.
+//! With `never`, an idle chunk of theirs stays mapped while its buffer lives, as the console's
+//! memory stays, and a buffer that ended maps its chunks to NULL only once every submission
+//! started when it ended has finished and [`DEFER_FRAMES`] frames have begun since: no tile is
+//! taken out of a structure while the title plays. Palmline's capture (DismalWraps/Palmline
+//! c4a53e6, from JLVI f2c707c, GPL-3.0-or-later; this is its design, ported by hand): tiles of
+//! ray tracing's buffers mapped to NULL while the card still read them lost the device in about
+//! one start in two (20 chunks of the structure memory mapped to NULL 25 ms before the device
+//! was found removed); unmapping them later, after the fence and some frames, still lost it at
+//! the first batch of unmappings, so it is the unmapping itself and not its moment; with no
+//! unmapping in play, ten starts of ten and half-hour sessions ran clean. The cost is card
+//! memory: each of these buffers keeps the most it held mapped while it lives. With `after` (or
+//! a number of frames from 2) an idle chunk is unmapped after [`IDLE_US`] as before, but also
+//! only after that fence and those frames, and an ended buffer waits the same; `0` (`off`,
+//! `false`) is the behaviour before; any other value (`1`, `on`) is `never`. The pieces' buffers
+//! are not concerned.
+//!
 //! Lock order: [`SPARSE`] is taken under any of `crate::rt`'s locks (a span dropped with a
 //! structure's record, a range of the positions' pool, what a top level holds or what a heap
 //! slot shows, under the lock of what held it) and under `crate::pieces`' state (a piece's
@@ -118,7 +136,106 @@ impl Class {
             Class::Geometry => D3D12_TILED_RESOURCES_TIER_2.0,
         }
     }
+
+    /// Ray tracing's: what `WHISKEY_RT_DEFER_UNMAP` holds ([`Defer`]).
+    fn rt(self) -> bool {
+        matches!(self, Class::Positions | Class::Structures)
+    }
 }
+
+/// `WHISKEY_RT_DEFER_UNMAP` (module comment): when a chunk of ray tracing's buffers is mapped
+/// to NULL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Defer {
+    /// `0`, `off` or `false`: idle for [`IDLE_US`]; an ended buffer's at the next [`send`].
+    Off,
+    /// `after` (or a number of frames from 2): besides that, once every submission started when
+    /// the chunk's last user went (or its buffer ended) has finished, and `frames` frames later.
+    After { frames: u64 },
+    /// Unset, blank, `never` or any other on word (`1`, `on`, `true`): an idle chunk stays mapped
+    /// while its buffer lives; an ended buffer's chunks go as with `after`.
+    Never,
+}
+
+/// The frames a chunk of ray tracing's buffers waits besides the fence ([`Defer::After`] with
+/// `after`, and an ended buffer with [`Defer::Never`]).
+const DEFER_FRAMES: u64 = 4;
+
+/// `WHISKEY_RT_DEFER_UNMAP` unset or blank.
+const DEFER_DEFAULT: Defer = Defer::Never;
+
+/// [`Defer`] of the switch's value; `None` where it chooses nothing (unset, or blank):
+/// [`DEFER_DEFAULT`] then. The off words are the other switches' (`crate::perf_flags`
+/// `switch_on`), and any other value is on: the fix whole, so that a `1` written for on never
+/// takes the middle mode, which still lost the device in Palmline's runs.
+fn defer_of(value: Option<&str>) -> Option<Defer> {
+    let value = value.map(|v| v.trim().trim_matches('"').trim().to_ascii_lowercase());
+    match value.as_deref() {
+        None | Some("") => None,
+        Some(v) if !crate::perf_flags::switch_on(v) => Some(Defer::Off),
+        Some("after") => Some(Defer::After { frames: DEFER_FRAMES }),
+        Some(v) => Some(match v.parse::<u64>() {
+            Ok(frames) if frames >= 2 => Defer::After { frames },
+            _ => Defer::Never,
+        }),
+    }
+}
+
+/// `WHISKEY_RT_DEFER_UNMAP`, read once: the mode, and whether the variable chose it.
+fn defer_read() -> (Defer, bool) {
+    static MODE: std::sync::OnceLock<(Defer, bool)> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match defer_of(std::env::var("WHISKEY_RT_DEFER_UNMAP").ok().as_deref()) {
+        Some(mode) => (mode, true),
+        None => (DEFER_DEFAULT, false),
+    })
+}
+
+/// [`defer_read`]'s mode.
+fn defer() -> Defer {
+    defer_read().0
+}
+
+/// Says `WHISKEY_RT_DEFER_UNMAP`'s mode once, at ray tracing's first reserved buffer.
+fn say_defer() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        let (mode, set) = defer_read();
+        let what = match mode {
+            Defer::Off => format!("unmapped after {} ms with no user", IDLE_US / 1000),
+            Defer::After { frames } => format!(
+                "unmapped after {} ms with no user, once the submissions started then have finished and {frames} frames later",
+                IDLE_US / 1000
+            ),
+            Defer::Never => format!(
+                "kept mapped while their buffer lives; an ended buffer's unmapped once its submissions have finished and \
+                 {DEFER_FRAMES} frames later"
+            ),
+        };
+        tracing::info!(
+            mode = ?mode,
+            from = if set { "WHISKEY_RT_DEFER_UNMAP" } else { "default" },
+            "ray tracing: idle chunks of the structure memory and the positions' pool are {what}"
+        );
+    });
+}
+
+impl Defer {
+    /// Whether a ray-tracing chunk whose last user went (or whose buffer ended) when `started`
+    /// submissions had started, at frame `frame`, may be mapped to NULL now that `finished`
+    /// have finished, at frame `now`.
+    fn ready(self, (started, frame): (u64, u64), finished: u64, now: u64) -> bool {
+        let frames = match self {
+            Defer::Off => return true,
+            Defer::After { frames } => frames,
+            Defer::Never => DEFER_FRAMES,
+        };
+        finished >= started && now >= frame.saturating_add(frames)
+    }
+}
+
+/// Unmappings of ray tracing's chunks `WHISKEY_RT_DEFER_UNMAP` held back at a [`send`], since
+/// the start.
+static DEFERRED: AtomicU64 = AtomicU64::new(0);
 
 /// A reserved buffer, mapped where it is used. Its memory is let go when the last holder drops
 /// it: the owner and every [`Span`] of it.
@@ -151,6 +268,9 @@ struct Chunk {
     tiles: crate::heaps::Tiles,
     mapped: bool,
     idle_at: Option<u64>,
+    /// (`WHISKEY_RT_DEFER_UNMAP`) When its last user went: the submissions started then
+    /// ([`crate::host::started`]) and the frame ([`crate::frame::current`]).
+    released: (u64, u64),
 }
 
 /// A buffer alive, by its id: its chunks with memory, by index. `dead`: its owner and spans are
@@ -162,6 +282,8 @@ struct Entry {
     class: Class,
     chunks: BTreeMap<u32, Chunk>,
     dead: bool,
+    /// (`WHISKEY_RT_DEFER_UNMAP`) When it ended, as [`Chunk::released`].
+    dead_at: (u64, u64),
 }
 
 /// The buffers alive and the work for the next [`send`]: chunks taken (to be mapped), chunks
@@ -258,7 +380,11 @@ impl Sparse {
     /// whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
-        if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
+        let tier = tier(&host.device);
+        if class.rt() && tier >= class.tier() {
+            say_defer();
+        }
+        if tier < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
         }
         let width = size.max(1).next_multiple_of(chunk);
@@ -292,7 +418,15 @@ impl Sparse {
             r.next += 1;
             r.buffers.insert(
                 id,
-                Entry { resource: resource.clone(), chunk, width, class, chunks: BTreeMap::new(), dead: false },
+                Entry {
+                    resource: resource.clone(),
+                    chunk,
+                    width,
+                    class,
+                    chunks: BTreeMap::new(),
+                    dead: false,
+                    dead_at: (0, 0),
+                },
             );
             id
         };
@@ -328,7 +462,7 @@ impl Sparse {
             }
             match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
                 Some(tiles) => {
-                    entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
+                    entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None, released: (0, 0) });
                     to_map.insert((self.id, c));
                     HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
                 }
@@ -374,6 +508,7 @@ impl Drop for Sparse {
                 r.buffers.remove(&self.id).map(|e| e.resource)
             } else {
                 entry.dead = true;
+                entry.dead_at = (crate::host::started(), crate::frame::current());
                 r.dead.push(self.id);
                 PENDING.store(true, Ordering::Release);
                 None
@@ -406,6 +541,8 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
     let Registry { buffers, to_map, idle, .. } = r;
     let Some(entry) = buffers.get_mut(&id) else { return };
     let now = crate::host::now_us();
+    // (`WHISKEY_RT_DEFER_UNMAP=never`: a ray-tracing chunk with no user stays mapped)
+    let keep_mapped = entry.class.rt() && defer() == Defer::Never;
     for c in first..=last {
         let Some(k) = entry.chunks.get_mut(&c) else { continue };
         k.users = k.users.saturating_sub(1);
@@ -414,6 +551,10 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
         }
         if k.mapped {
             k.idle_at = Some(now);
+            if keep_mapped {
+                continue;
+            }
+            k.released = (crate::host::started(), crate::frame::current());
             idle.push_back((now, id, c));
             PENDING.store(true, Ordering::Release);
         } else {
@@ -449,6 +590,11 @@ pub(crate) fn send(host: &crate::host::Host) {
     let mut geometry = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
+    // (`WHISKEY_RT_DEFER_UNMAP`) The mode, the submissions finished and the frame now, and the
+    // unmappings of ray tracing's chunks held back here.
+    let mode = defer();
+    let (finished, frame) = (crate::host::finished(), crate::frame::current());
+    let mut held_back = 0u64;
     {
         let mut r = registry();
         let Registry { buffers, to_map, idle, dead, .. } = &mut *r;
@@ -470,6 +616,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
+        // (ray tracing's chunks not due yet, `WHISKEY_RT_DEFER_UNMAP`: back at the queue's front,
+        // in their order, so that the pieces' chunks behind them are not held)
+        let mut later: Vec<(u64, u64, u32)> = Vec::new();
         while let Some(&(at, id, c)) = idle.front() {
             if at + IDLE_US > now {
                 break;
@@ -477,6 +626,11 @@ pub(crate) fn send(host: &crate::host::Host) {
             idle.pop_front();
             let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
             if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
+                continue;
+            }
+            if e.class.rt() && e.chunks.get(&c).is_some_and(|k| !mode.ready(k.released, finished, frame)) {
+                later.push((at, id, c));
+                held_back += 1;
                 continue;
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
@@ -489,7 +643,17 @@ pub(crate) fn send(host: &crate::host::Host) {
             UNMAPS[class].fetch_add(1, Ordering::Relaxed);
             HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
         }
+        for entry in later.into_iter().rev() {
+            idle.push_front(entry);
+        }
+        // (`WHISKEY_RT_DEFER_UNMAP`: an ended ray-tracing buffer waits as an idle chunk does)
+        let mut later_dead: Vec<u64> = Vec::new();
         for id in std::mem::take(dead) {
+            if buffers.get(&id).is_some_and(|e| e.class.rt() && !mode.ready(e.dead_at, finished, frame)) {
+                later_dead.push(id);
+                held_back += 1;
+                continue;
+            }
             let Some(e) = buffers.remove(&id) else { continue };
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             for (c, k) in e.chunks {
@@ -503,7 +667,19 @@ pub(crate) fn send(host: &crate::host::Host) {
             BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
             ended.push(e.resource);
         }
+        dead.extend(later_dead);
         PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
+    }
+    if held_back > 0 && DEFERRED.fetch_add(held_back, Ordering::Relaxed) == 0 {
+        tracing::info!(
+            mode = ?mode,
+            held_back,
+            finished,
+            started = crate::host::started(),
+            frame,
+            "ray tracing: unmappings of idle or ended chunks held back until their submissions have finished and \
+             frames have passed (WHISKEY_RT_DEFER_UNMAP; the first time)"
+        );
     }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
@@ -590,5 +766,53 @@ pub(crate) fn counts(class: Class) -> Counts {
         refused: get(&REFUSED),
         maps: MAPS[i].swap(0, Ordering::Relaxed),
         unmaps: UNMAPS[i].swap(0, Ordering::Relaxed),
+    }
+}
+
+#[cfg(test)]
+mod defer_tests {
+    use super::{Class, DEFER_DEFAULT, DEFER_FRAMES, Defer, defer_of};
+
+    #[test]
+    fn the_rt_defer_switch_reads_its_words() {
+        assert_eq!(defer_of(None), None);
+        assert_eq!(defer_of(Some("")), None);
+        assert_eq!(defer_of(Some("  ")), None);
+        assert_eq!(DEFER_DEFAULT, Defer::Never);
+        for off in ["0", "off", " OFF ", "false", "False", "0 ", "\"0\""] {
+            assert_eq!(defer_of(Some(off)), Some(Defer::Off), "{off:?}");
+        }
+        // On, written any way, is the fix whole, never the middle mode.
+        for on in ["never", " Never ", "1", "on", "true", "yes"] {
+            assert_eq!(defer_of(Some(on)), Some(Defer::Never), "{on:?}");
+        }
+        assert_eq!(defer_of(Some("after")), Some(Defer::After { frames: DEFER_FRAMES }));
+        assert_eq!(defer_of(Some("8")), Some(Defer::After { frames: 8 }));
+    }
+
+    #[test]
+    fn a_ray_tracing_chunk_waits_for_its_submissions_and_frames() {
+        // Off: at once, whatever the card has finished.
+        assert!(Defer::Off.ready((10, 100), 0, 100));
+        // After 4 frames: not before the submissions started at the release have finished...
+        let after = Defer::After { frames: 4 };
+        assert!(!after.ready((10, 100), 9, 200));
+        // ...nor before 4 frames have begun since.
+        assert!(!after.ready((10, 100), 10, 103));
+        assert!(after.ready((10, 100), 10, 104));
+        assert!(after.ready((10, 100), 11, 500));
+        // Never (an ended buffer): as `1`.
+        assert!(!Defer::Never.ready((10, 100), 10, 103));
+        assert!(Defer::Never.ready((10, 100), 10, 100 + DEFER_FRAMES));
+        // No overflow at the end of the frame count.
+        assert!(!after.ready((0, u64::MAX), 0, u64::MAX - 1));
+        assert!(after.ready((0, u64::MAX), 0, u64::MAX));
+    }
+
+    #[test]
+    fn only_ray_tracings_buffers_are_held_mapped() {
+        assert!(Class::Positions.rt());
+        assert!(Class::Structures.rt());
+        assert!(!Class::Geometry.rt());
     }
 }
