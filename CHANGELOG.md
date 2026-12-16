@@ -77,6 +77,15 @@ publishes that version's section as the release's notes. The format follows
 
 ### Frame times
 
+- Less of the processor for each of the 10,000 and more draws a frame: the draw counts every
+  recording thread kept in one shared place are spread one place a thread, a find in the fed heap
+  lends its copy instead of counting it, and a root view in a list's block is found without a
+  count on its buffer. The same calls go to the card. Measured on synthetic benchmarks only, with
+  six threads recording (some tens of nanoseconds a draw); not in the game.
+- The log's line every five seconds says how the game's draws fall into runs an indirect
+  execution could record (same pipeline, targets and root signature, nothing between), and what
+  changes inside them: whether recording runs of draws on the card would pay is read from a
+  player's run (`WHISKEY_DRAW_RUNS=0` leaves it out; some nanoseconds a draw).
 - A window of the game's memory is made, and a reserved buffer's pieces taken and given back,
   outside the tables other threads look in, so those threads no longer wait behind the driver
   (`WHISKEY_MAKE_OUTSIDE_LOCKS=0` goes back). The card's memory figures are asked by a thread of
