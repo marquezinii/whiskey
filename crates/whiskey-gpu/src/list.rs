@@ -253,16 +253,89 @@ mod cell {
 }
 
 /// Runs `f` with the host list and the draw state's cell of a title list,
-/// if there is a host GPU.
+/// if there is a host GPU. A panic of ours in `f` leaves that call out of
+/// the list ([`caught`]) instead of ending the process.
 fn with_cell(this: This, f: impl FnOnce(&crate::host::HostList, &cell::StateCell)) {
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, state);
+    caught(|| f(list, state));
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
+}
+
+/// Panics caught in the recording of title calls ([`caught`]), since the start.
+static CAUGHT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Runs `record`, a title call being recorded into a list; whether it ran
+/// to its end. The title calls these methods through `extern "system"`
+/// functions, which cannot unwind: a panic of ours anywhere under one (an
+/// index past a table, an `expect` on a state the title should not reach)
+/// ended the process. Caught here, the call is left out of the list (a draw
+/// or a state change that does not happen) and the title goes on; the
+/// panic hook has written the panic to the crash log already, and the
+/// count is said. The draw state's lock takes a poisoned state as it is
+/// (`cell::StateCell::lock`), so the next call records again. Submissions
+/// and presents are not caught: one cut short would leave a fence the
+/// title waits for unsignalled, a hang in place of a crash.
+///
+/// `WHISKEY_CATCH_PANICS=0` (`off`, `false`) catches nothing: a panic ends
+/// the process as before, with its stack, for whoever looks for its cause.
+fn caught(record: impl FnOnce()) -> bool {
+    use std::sync::atomic::Ordering;
+    static CATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let catch = *CATCH.get_or_init(|| catch_by(std::env::var("WHISKEY_CATCH_PANICS").ok().as_deref()));
+    if !catch {
+        record();
+        return true;
+    }
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(record)).is_ok() {
+        return true;
+    }
+    let n = CAUGHT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n.is_power_of_two() {
+        tracing::error!(
+            caught = n,
+            "a panic in the recording of a title list was caught: that call is left out of the list (the crash log \
+             has the panic)"
+        );
+    }
+    false
+}
+
+/// Whether [`caught`] catches, for `WHISKEY_CATCH_PANICS`'s value: on unless
+/// it says off; a blank is taken as unset.
+fn catch_by(asked: Option<&str>) -> bool {
+    asked.map(str::trim).filter(|v| !v.is_empty()).is_none_or(crate::perf_flags::switch_on)
+}
+
+#[cfg(test)]
+#[test]
+fn panics_are_caught_unless_the_switch_says_off() {
+    for v in [None, Some(""), Some(" "), Some("1"), Some("on")] {
+        assert!(catch_by(v), "{v:?}");
+    }
+    for v in ["0", " off ", "False"] {
+        assert!(!catch_by(Some(v)), "{v}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_recording_that_panics_is_left_out_and_the_next_one_runs() {
+    let ran = std::cell::Cell::new(0);
+    assert!(!caught(|| panic!("a recording that panics")));
+    assert!(caught(|| ran.set(ran.get() + 1)));
+    assert_eq!(ran.get(), 1);
+    // The state's lock, poisoned by a panic while held, is taken again.
+    let cell = cell::StateCell::new(crate::draw::State::default());
+    assert!(!caught(|| {
+        let _state = cell.lock();
+        panic!("a recording that panics with the state held")
+    }));
+    assert!(caught(|| drop(cell.lock())));
 }
 
 /// Runs `f` with the host list and draw state of a title list, if there
