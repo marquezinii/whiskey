@@ -887,14 +887,59 @@ pub(crate) extern "system" fn allocation_info(
     out
 }
 
-/// The newer description: the plain one, then a sampler feedback mip
-/// region (width, height, depth).
+/// The newer description (`D3D12_RESOURCE_DESC1`): the plain one's fields,
+/// then a sampler feedback mip region (width, height, depth) right after
+/// its flags, at 52, where the plain one ends in 4 bytes of padding: 64
+/// bytes, not the 72 a plain description and the region after it would
+/// take. Read as 72, every description after the first was read 8 bytes
+/// further on each time, and the last ran past what the title passed.
+/// (Kestrel-Next ef166ce and larp's d165fd6 found it.)
 #[repr(C)]
 pub(crate) struct ResourceDesc1 {
-    desc: ResourceDesc,
+    // (Read through `desc`, never by name: they are here for the layout.)
+    #[allow(dead_code)]
+    fields: [u64; 6],
+    #[allow(dead_code)]
+    flags: u32,
+    #[allow(dead_code)]
     mip_region: [u32; 3],
 }
-const _: () = assert!(size_of::<ResourceDesc1>() == 72);
+const _: () = assert!(size_of::<ResourceDesc1>() == 64);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc1, mip_region) == 52);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc, flags) == std::mem::offset_of!(ResourceDesc1, flags));
+const _: () = assert!(align_of::<ResourceDesc1>() == align_of::<ResourceDesc>());
+
+impl ResourceDesc1 {
+    /// Its plain description.
+    fn desc(&self) -> &ResourceDesc {
+        // SAFETY: the fields of a plain description are its first 52 bytes,
+        // in the same layout (asserted above), and the 4 bytes of padding a
+        // plain one ends with lie inside it (the mip region's width), so a
+        // plain description's 56 bytes at its start are its own, at the same
+        // alignment.
+        unsafe { &*(self as *const ResourceDesc1).cast::<ResourceDesc>() }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn newer_descriptions_are_read_64_bytes_apart() {
+    // Two descriptions as the title lays them out: words of 4 bytes, the
+    // width at 16, the flags at 48 and the mip region from 52.
+    let mut words = [0u32; 32];
+    for (i, width) in [(0, 4096u32), (16, 256)] {
+        words[i] = 1; // a buffer
+        words[i + 4] = width;
+        words[i + 12] = 0x4; // unordered access
+        words[i + 13] = 0xdead;
+    }
+    // SAFETY: 128 bytes, 8-aligned below, are two descriptions of 64.
+    let aligned: [u64; 16] = unsafe { std::mem::transmute(words) };
+    // SAFETY: as above.
+    let descs = unsafe { std::slice::from_raw_parts(aligned.as_ptr().cast::<ResourceDesc1>(), 2) };
+    let read: Vec<(u64, u32)> = descs.iter().map(|d| (d.desc().width, d.desc().flags())).collect();
+    assert_eq!(read, [(4096, 0x4), (256, 0x4)]);
+}
 
 /// Where one resource goes in [`allocation_info2`]'s placement.
 #[repr(C)]
@@ -920,7 +965,7 @@ pub(crate) extern "system" fn allocation_info2(
         // SAFETY: the title passes `count` descriptions.
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
-    let total = place(descs.iter().map(|d| &d.desc), |i, info| {
+    let total = place(descs.iter().map(ResourceDesc1::desc), |i, info| {
         if !each.is_null() {
             // SAFETY: the title passes room for `count` entries.
             unsafe { each.add(i).write(info) };
