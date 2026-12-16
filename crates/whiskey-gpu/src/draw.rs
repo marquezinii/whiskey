@@ -468,6 +468,9 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, FoundCopy, u64, u64)>,
+    /// The list's draws as runs that one indirect execution could record
+    /// (diagnostics of the 5-second line, `crate::drawruns`).
+    runs: crate::drawruns::Runs,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -807,6 +810,7 @@ impl Drop for State {
         for &(heap, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
         }
+        crate::drawruns::forget(&mut self.runs);
     }
 }
 
@@ -2142,6 +2146,9 @@ struct Had {
 #[derive(Default)]
 struct Sent {
     had: [Vec<Had>; 2],
+    /// What the graphics arguments sent since the last draw changed
+    /// (`crate::drawruns`' bits; taken at each draw, `State::run_drawn`).
+    changed: u8,
 }
 
 impl Sent {
@@ -2182,6 +2189,9 @@ impl Sent {
         }
         (had.kind, had.value) = (kind as u8, value);
         add(if table { N::RootTables } else { N::RootViews }, 1);
+        if !compute {
+            self.changed |= if table { crate::drawruns::TABLES } else { crate::drawruns::VIEWS };
+        }
         let l = &list.list;
         // SAFETY: the caller's.
         unsafe {
@@ -2216,6 +2226,9 @@ impl Sent {
         had.words.clear();
         had.words.extend_from_slice(values);
         add(N::RootConstants, 1);
+        if !compute {
+            self.changed |= crate::drawruns::CONSTANTS;
+        }
         let (l, count) = (&list.list, values.len() as u32);
         // SAFETY: the caller's.
         unsafe {
@@ -2319,10 +2332,12 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            runs,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
+        crate::drawruns::forget(runs);
         *pipeline = 0;
         *heaps = [0; 2];
         graphics.reuse();
@@ -2429,6 +2444,9 @@ impl State {
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+        if self.topology != topology || !self.topology_set {
+            self.runs.changed(crate::drawruns::OTHER);
+        }
         self.topology = topology;
         self.topology_set = true;
         let host = match topology {
@@ -2757,29 +2775,46 @@ impl State {
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
     /// on the host list at once, and kept for [`State::replay`].
+    /// (Each notes for `crate::drawruns` a value other than the one it
+    /// replaces: state no command signature sets.)
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+        if self.viewports != viewports {
+            self.runs.changed(crate::drawruns::OTHER);
+        }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         crate::draw::viewports(list, viewports);
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        if self.scissors != rects {
+            self.runs.changed(crate::drawruns::OTHER);
+        }
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         crate::draw::scissors(list, rects);
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+        if self.blend.as_ref() != factor {
+            self.runs.changed(crate::drawruns::OTHER);
+        }
         self.blend = factor.copied();
         crate::draw::blend_factor(list, factor);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        if self.stencil != Some(reference) {
+            self.runs.changed(crate::drawruns::OTHER);
+        }
         self.stencil = Some(reference);
         crate::draw::stencil_ref(list, reference);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+        if self.depth_bounds != Some([min, max]) {
+            self.runs.changed(crate::drawruns::OTHER);
+        }
         self.depth_bounds = Some([min, max]);
         crate::draw::depth_bounds(list, min, max);
     }
@@ -2787,6 +2822,8 @@ impl State {
     /// Work of the layer's recorded on the host list set its own compute root signature and
     /// pipeline (`crate::rt`): the next dispatch sets the title's again.
     pub(crate) fn host_compute_lost(&mut self) {
+        // (No indirect execution of the title's draws spans that work.)
+        crate::drawruns::end(&mut self.runs);
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
     }
@@ -2820,6 +2857,9 @@ impl State {
     /// The host list has none of the state the title set: the pipeline, root
     /// signatures and heaps are set by the next bind, the rest here.
     fn set_again(&mut self, list: &HostList) {
+        // (Another host list, or work not of the title's between two draws:
+        // no indirect execution spans it.)
+        crate::drawruns::end(&mut self.runs);
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -3098,6 +3138,7 @@ impl State {
             unsafe {
                 if count > 0 {
                     l.IASetVertexBuffers(0, Some(&views[..count]));
+                    self.runs.changed(crate::drawruns::INPUTS);
                 }
             }
             if whole {
@@ -3119,6 +3160,7 @@ impl State {
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
+            self.runs.changed(crate::drawruns::INPUTS);
             self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
             self.input_index = Some(index_key);
         }
@@ -3225,6 +3267,7 @@ impl State {
             unsafe { l.SetDescriptorHeaps(&heaps) };
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
+            self.runs.changed(crate::drawruns::OTHER);
         }
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
@@ -5039,6 +5082,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.add(1);
+            self.run_drawn();
             true
         };
         self.queried(list, ran);
@@ -6364,6 +6408,7 @@ impl State {
         if rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
+            self.runs.changed(crate::drawruns::INPUTS);
         }
         if ran {
             // Rectangles were expanded into their own vertex buffers.
@@ -6395,6 +6440,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.add(1);
+            self.run_drawn();
         }
         self.queried(list, ran);
         if !ran {
@@ -6402,6 +6448,14 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// A draw was recorded on the host list with what the bind left set: it
+    /// joins the list's run or begins one (`crate::drawruns`), with what
+    /// changed since the draw before.
+    fn run_drawn(&mut self) {
+        self.runs.changed(std::mem::take(&mut self.sent.changed));
+        crate::drawruns::drawn(&mut self.runs, (self.host_pipeline, self.host_roots[0], self.targets_key));
     }
 
     /// A title draw on `list`, recorded on the host if `ran`: the title's
@@ -6569,6 +6623,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.add(1);
+            self.run_drawn();
         }
         self.queried(list, ran);
         if !ran {

@@ -13602,6 +13602,7 @@ impl Meter {
                 busy = f64::from_bits(CARD_BUSY.load(Ordering::Relaxed)),
             );
             crate::cardzones::report();
+            crate::drawruns::report(frames);
             // `WHISKEY_RECORD_PRIORITY=ab` turns the raise on and off at each report, so two
             // stretches of the same scene can be told apart in the log.
             crate::list::record_priority_line();

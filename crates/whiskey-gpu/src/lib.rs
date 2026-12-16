@@ -68,6 +68,7 @@ mod copystat;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod drawruns;
 mod driverthreads;
 mod emptywork;
 pub mod dxgi;

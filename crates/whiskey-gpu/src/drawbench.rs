@@ -96,6 +96,28 @@ fn bench_a_shared_count_taken_at_each_find() {
     println!("bench: the copy lent at a find: {alone:.1} ns on one thread, {six:.1} ns on each of six");
 }
 
+/// What counting a draw into its run costs (`crate::drawruns`, on by
+/// default): a list's draws with a key that changes every eighth draw and
+/// some state changed between, one thread alone and six at once.
+#[test]
+#[ignore = "benchmark: run by hand in release"]
+fn bench_counting_a_draw_into_its_run() {
+    let lists = |_: u64| {
+        let mut runs = crate::drawruns::Runs::default();
+        let mut n = 0u64;
+        per_call(10_000_000, 5, move |_| {
+            n += 1;
+            runs.changed(black_box(crate::drawruns::CONSTANTS));
+            crate::drawruns::drawn(&mut runs, black_box((1, 2, n / 8)));
+        })
+    };
+    let alone = lists(0);
+    let threads: Vec<_> = (0..6).map(|i| std::thread::spawn(move || lists(i))).collect();
+    let six: Vec<f64> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    let six = six.iter().sum::<f64>() / six.len() as f64;
+    println!("bench: counting a draw into its run: {alone:.1} ns a draw on one thread, {six:.1} ns on each of six");
+}
+
 /// A host copy over a test buffer of the host GPU, of `len` bytes of
 /// made-up title memory at `start`.
 fn test_copy(len: u64, start: u64) -> std::sync::Arc<crate::shadow::Shadow> {
