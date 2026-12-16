@@ -39,14 +39,60 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
     if LOG.set(file).is_ok() {
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            // A panic the layer catches (a title list's recording) may come
+            // again at every draw: each place's first three are written,
+            // then one in a thousand with its count, so the log neither
+            // floods nor stalls the frame. A panic that ends the process is
+            // still said: the unwinding stopped at a function that cannot
+            // unwind panics again, at a place of the core library's of its
+            // own, and the place of the first is among those written before.
+            let times = info.location().map_or(1, |at| panics_at(at.file(), at.line()));
+            if !written(times) {
+                return;
+            }
             print(info);
+            let again = if times > 1 { format!(" (panic number {times} here)") } else { String::new() };
             append_to_log(&format!(
-                "whiskey: panic on thread {:?}: {info}\n{}",
+                "whiskey: panic on thread {:?}{again}: {info}\n{}",
                 std::thread::current().name().unwrap_or("?"),
                 title_output()
             ));
         }));
     }
+}
+
+/// Panics by place (file and line), with how many times each came.
+static PANICS: std::sync::Mutex<Vec<(String, u32, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Counts a panic at `file`:`line`: the times it has come there, this one
+/// included (1 if the count is held by another thread).
+fn panics_at(file: &str, line: u32) -> u64 {
+    let Ok(mut panics) = PANICS.try_lock() else { return 1 };
+    if let Some(entry) = panics.iter_mut().find(|(f, l, _)| f == file && *l == line) {
+        entry.2 += 1;
+        return entry.2;
+    }
+    panics.push((file.to_owned(), line, 1));
+    1
+}
+
+/// Whether the `times`th panic at a place is written: its first three, then
+/// every thousandth.
+fn written(times: u64) -> bool {
+    times <= 3 || times.is_multiple_of(1000)
+}
+
+#[cfg(test)]
+#[test]
+fn a_panic_that_comes_again_is_written_its_first_times_then_one_in_a_thousand() {
+    let at = |n: u64| (1..=n).map(|_| panics_at("a.rs", 7)).last().unwrap_or(0);
+    assert_eq!(at(3), 3);
+    assert!((1..=3).all(written));
+    assert!(!written(4) && !written(999) && written(1000) && !written(1001) && written(2000));
+    // Another place counts on its own.
+    assert_eq!(panics_at("a.rs", 8), 1);
+    assert_eq!(panics_at("b.rs", 7), 1);
+    assert_eq!(at(1), 4);
 }
 
 /// What other parts of the layer add to every crash report: their state,

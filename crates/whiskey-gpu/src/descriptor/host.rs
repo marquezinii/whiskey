@@ -590,9 +590,10 @@ impl HostHeap {
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
         // used-resource entry names) read a wild address. Every slot starts
-        // null instead.
+        // null instead, but for a sampler heap's past the title's: they keep
+        // the plain samplers written above ([`null_fill_count`]).
         let started = std::time::Instant::now();
-        if let Err(e) = h.fill_null(kind, size) {
+        if let Err(e) = h.fill_null(kind, null_fill_count(sampler, count, size)) {
             tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
@@ -610,14 +611,17 @@ impl HostHeap {
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
     /// doubled by copies to a block, the block copied over the heap.
     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
-        const BLOCK: u32 = 1 << 16;
+        let block_size = null_fill_block_size(total);
+        if block_size == 0 {
+            return Ok(());
+        }
         let Some(host) = host() else { return Ok(()) };
         // SAFETY: plain heap creation and copies inside live heaps.
         unsafe {
             let block: ID3D12DescriptorHeap =
                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
-                    NumDescriptors: BLOCK,
+                    NumDescriptors: block_size,
                     ..Default::default()
                 })?;
             let start = block.GetCPUDescriptorHandleForHeapStart();
@@ -630,14 +634,14 @@ impl HostHeap {
                 null_view(start);
             }
             let mut filled = 1;
-            while filled < BLOCK {
-                let n = filled.min(BLOCK - filled);
+            while filled < block_size {
+                let n = filled.min(block_size - filled);
                 host.device.CopyDescriptorsSimple(n, at(filled), start, kind);
                 filled += n;
             }
             let mut done = 0;
             while done < total {
-                let n = BLOCK.min(total - done);
+                let n = block_size.min(total - done);
                 host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
                 done += n;
             }
@@ -650,6 +654,22 @@ impl HostHeap {
     fn null_sampler(&self, index: u32) {
         null_sampler(self.cpu(index));
     }
+}
+
+/// The slots [`HostHeap::fill_null`] makes null when a heap is made: a view
+/// heap's every one; a sampler heap's the title's only (`count`), as the
+/// slots past them up to `size` hold the plain linear sampler that a
+/// computed index clamped to 2,047 reads. Made null too, that read was a
+/// point sampler: filtered textures read as nearest texels. From larp-amd
+/// pull request 1365, GPL-3.0-or-later.
+fn null_fill_count(sampler: bool, count: u32, size: u32) -> u32 {
+    if sampler { count } else { size }
+}
+
+/// The CPU-side block [`HostHeap::fill_null`] copies from: 64K slots at
+/// most, and no more than it fills (a sampler heap's 2,048 at most).
+fn null_fill_block_size(total: u32) -> u32 {
+    total.min(1 << 16)
 }
 
 /// A plain point sampler at `at`.
@@ -1364,25 +1384,12 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.dynamic_base) else {
             return;
         };
-        let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = at.saturating_add(n).min(self.dynamic) as usize;
-        if (at as usize) < end {
-            let given = slots.taken_in(at as usize, end) as u32;
+        let old = give_back(&self.next, &self.kept, self.dynamic_base, self.dynamic, at, n, |given| {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.release(at as usize, end - at as usize);
-        }
-        drop(slots);
-        // A list's slots keep nothing (the list holds what they show): what
-        // another user of the slots kept goes here, not when the slot is
-        // next written.
-        let from = (self.dynamic_base + at) as usize;
-        let to = from + end.saturating_sub(at as usize);
-        for slot in self.kept.get(from..to).into_iter().flatten() {
-            let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(old) = old {
-                crate::host::retire(old);
-            }
+        });
+        for old in old {
+            crate::host::retire(old);
         }
     }
 
@@ -1563,9 +1570,11 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
-        self.keep(index, None);
         self.set_shift(index, 0);
-        let Some(host) = host() else { return };
+        let Some(host) = host() else {
+            self.keep(index, None);
+            return;
+        };
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -1587,6 +1596,10 @@ impl HostHeap {
             )
         };
         crate::shows::wrote(self.cpu(index), None, "null");
+        // Last, as `null_raw_at` does: the old resource is retired for the
+        // submissions running when it is let go, and one that starts before
+        // the null view is written may still read it through the slot.
+        self.keep(index, None);
     }
 
     /// The shader-visible handle of slot `index`.
@@ -3155,9 +3168,11 @@ fn constant_bytes(size: u32) -> u32 {
 /// filter is changed for what it was, whatever the bias. Only the samplers
 /// of descriptor heaps come through here, when their host descriptors are
 /// made: static samplers (`crate::pipeline`) stay the title's, and none is
-/// made again because the render scale changed.
-fn title_sampler(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
-    crate::aniso::adjust(crate::mip_bias::adjust(desc))
+/// made again because the render scale changed. `upscaler_bias`: a console
+/// description that carries the title's upscaler bias
+/// (`crate::sampler::upscaler_bias`), which the automatic bias leaves alone.
+fn title_sampler(desc: D3D12_SAMPLER_DESC, upscaler_bias: bool) -> D3D12_SAMPLER_DESC {
+    crate::aniso::adjust(crate::mip_bias::adjust(desc, upscaler_bias))
 }
 
 /// Makes the host descriptor for `view` at `at`: the host resource it
@@ -3306,17 +3321,14 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = title_sampler(unsafe {
-                std::ptr::from_ref(words)
-                    .cast::<D3D12_SAMPLER_DESC>()
-                    .read_unaligned()
-            });
+            let words = unsafe { std::ptr::from_ref(words).cast::<D3D12_SAMPLER_DESC>().read_unaligned() };
+            let desc = title_sampler(words, false);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
         }
         View::ConsoleSampler(words) => {
-            let desc = title_sampler(crate::sampler::console(words));
+            let desc = title_sampler(crate::sampler::console(words), crate::sampler::upscaler_bias(words));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
@@ -3781,6 +3793,23 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 }
 
 #[cfg(test)]
+mod null_fill_tests {
+    use super::{SAMPLERS, null_fill_block_size, null_fill_count};
+
+    #[test]
+    fn the_null_fill_leaves_a_sampler_heaps_plain_samplers_and_fits_its_block() {
+        assert_eq!(null_fill_count(true, 128, SAMPLERS), 128);
+        assert_eq!(null_fill_count(true, 0, SAMPLERS), 0);
+        assert_eq!(null_fill_count(true, 4096, 4096), 4096);
+        assert_eq!(null_fill_count(false, 1024, 131_072), 131_072);
+        assert_eq!(null_fill_block_size(0), 0);
+        assert_eq!(null_fill_block_size(128), 128);
+        assert_eq!(null_fill_block_size(SAMPLERS), SAMPLERS);
+        assert_eq!(null_fill_block_size(1_000_000), 1 << 16);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::SlotBits;
 
@@ -3900,7 +3929,8 @@ impl FreeSlots {
     }
 
     /// How many of slots `from..end` (cut at `len`) are taken.
-    pub(crate) fn taken_in(&self, from: usize, end: usize) -> usize {
+    #[cfg(test)]
+    fn taken_in(&self, from: usize, end: usize) -> usize {
         (from..end.min(self.len)).filter(|&i| !self.is_free(i)).count()
     }
 
@@ -4011,6 +4041,135 @@ impl FreeSlots {
             self.next = 0;
         }
         Some(at)
+    }
+}
+
+/// Marks the dynamic slots `at..at + n` (cut at `dynamic`; from `base` on in
+/// `kept`) free and returns what they kept, for the caller to retire;
+/// `given` is told, under `next`'s lock, how many of them were taken.
+///
+/// A list's slots keep nothing (the list holds what they show): what
+/// another user of the slots kept goes here, not when the slot is next
+/// written. It is taken while the slots still read taken and `next` is
+/// held: once they read free, another thread may take them and keep its
+/// own resource there, which a take here after the lock would retire from
+/// under its live view. Only slots that were taken are emptied. (`kept`'s
+/// locks are taken under `next`'s; nothing takes `next` under one of them.)
+///
+/// From larp-amd (main at b6f8949, GPL-3.0): the
+/// order of the two and its tests.
+fn give_back<T>(
+    next: &Mutex<FreeSlots>,
+    kept: &[Mutex<Option<T>>],
+    base: u32,
+    dynamic: u32,
+    at: u32,
+    n: u32,
+    given: impl FnOnce(u32),
+) -> Vec<T> {
+    let mut old = Vec::new();
+    let mut slots = next.lock().unwrap_or_else(|e| e.into_inner());
+    let (at, end) = (at as usize, at.saturating_add(n).min(dynamic) as usize);
+    if at < end {
+        let mut count = 0;
+        for i in (at..end).filter(|&i| !slots.is_free(i)) {
+            count += 1;
+            let index = (base as usize).saturating_add(i);
+            if let Some(slot) = kept.get(index)
+                && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                old.push(resource);
+            }
+        }
+        given(count);
+        slots.release(at, end - at);
+    }
+    drop(slots);
+    old
+}
+
+#[cfg(test)]
+mod give_back_tests {
+    use super::{FreeSlots, give_back};
+    use std::sync::Mutex;
+
+    /// A slot given back and taken again at once keeps what its new taker
+    /// put there: the release takes the old resource before the slot reads
+    /// free, never the new one after (one slot, two threads, many rounds).
+    #[test]
+    fn a_released_slot_taken_again_keeps_the_new_takers_resource() {
+        use std::sync::{Arc, Barrier};
+        const ROUNDS: usize = 20_000;
+        let next = Arc::new(Mutex::new(FreeSlots::new(1)));
+        let kept: Arc<Vec<Mutex<Option<usize>>>> = Arc::new(vec![Mutex::new(None)]);
+        let barrier = Arc::new(Barrier::new(2));
+        let releaser = {
+            let (next, kept, barrier) = (Arc::clone(&next), Arc::clone(&kept), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                let mut retired = Vec::new();
+                for round in 0..ROUNDS {
+                    // The slot is taken and keeps this round's old resource.
+                    *kept[0].lock().unwrap() = Some(2 * round);
+                    next.lock().unwrap().take(0, 1);
+                    barrier.wait();
+                    let mut count = 0;
+                    retired.extend(give_back(&next, &kept, 0, 1, 0, 1, |given| count = given));
+                    assert_eq!(count, 1);
+                    barrier.wait();
+                    // The taker looks at the slot before the next round.
+                    barrier.wait();
+                }
+                retired
+            })
+        };
+        let mut lost = 0;
+        for round in 0..ROUNDS {
+            barrier.wait();
+            // Take the slot as soon as it reads free, and keep a new resource.
+            loop {
+                let mut slots = next.lock().unwrap();
+                if slots.is_free(0) {
+                    slots.take(0, 1);
+                    break;
+                }
+                drop(slots);
+                std::hint::spin_loop();
+            }
+            let old = kept[0].lock().unwrap().replace(2 * round + 1);
+            assert_ne!(old, Some(2 * round + 1));
+            barrier.wait();
+            if *kept[0].lock().unwrap() != Some(2 * round + 1) {
+                lost += 1;
+            }
+            barrier.wait();
+        }
+        let retired = releaser.join().unwrap();
+        assert_eq!(lost, 0, "the new taker's resource was taken from it");
+        assert!(retired.iter().all(|r| r % 2 == 0), "a new taker's resource was retired");
+        // Every old resource went at most once: by the release, or (when the
+        // new taker came first, which the slot's lock orders) never kept.
+        assert!(retired.len() <= ROUNDS);
+    }
+
+    /// Only slots that were taken are emptied and counted, and a range past
+    /// the dynamic slots or one that overflows is cut where they end.
+    #[test]
+    fn give_back_counts_and_empties_only_taken_slots() {
+        let mut slots = FreeSlots::new(4);
+        slots.take(0, 1);
+        slots.take(2, 2);
+        let next = Mutex::new(slots);
+        let kept: Vec<Mutex<Option<u32>>> = (0..6).map(|i| Mutex::new(Some(i))).collect();
+        let mut count = 0;
+        let old = give_back(&next, &kept, 2, 4, 0, 3, |given| count = given);
+        assert_eq!((count, old), (2, vec![2, 4]));
+        assert_eq!(*kept[3].lock().unwrap(), Some(3), "a free slot keeps what it had");
+        let free: Vec<bool> = (0..4).map(|i| next.lock().unwrap().is_free(i)).collect();
+        assert_eq!(free, [true, true, true, false]);
+        let old = give_back(&next, &kept, 2, 4, 3, u32::MAX, |given| count = given);
+        assert_eq!((count, old), (1, vec![5]));
+        let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
+        assert!(old.is_empty());
     }
 }
 

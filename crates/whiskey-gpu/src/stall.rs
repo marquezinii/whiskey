@@ -262,6 +262,9 @@ pub(crate) fn start() {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
+                // How far the card has got, for the record of failures: once the device is
+                // removed, only a look made before says it.
+                crate::record::sample();
                 let now = crate::frame::current();
                 if now != frame {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
@@ -359,8 +362,10 @@ pub(crate) fn say(why: &str) {
         ));
     }
     // What waiting queues hold: a title thread may wait for a fence whose
-    // signal a queue holds behind a wait (`crate::queue::held_report`).
-    let queues = crate::queue::held_report();
+    // signal a queue holds behind a wait (`crate::queue::held_report`), and how
+    // far the card has got with each of the host's queues (`crate::record`).
+    let mut queues = crate::queue::held_report();
+    queues.push(format!("how far the card got: {}", crate::record::progress()));
     let locks = crate::watch::locks_state();
     let taker = |w: usize| {
         let (t, at) = (TAKER[w][0].load(Relaxed), TAKER[w][1].load(Relaxed));
@@ -394,4 +399,5 @@ pub(crate) fn say(why: &str) {
     for line in lines.iter().chain(&queues) {
         tracing::warn!("  stall: {line}");
     }
+    crate::record::write(&head);
 }

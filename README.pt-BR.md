@@ -186,7 +186,8 @@ quiser:
 | Perfil | Para | O que o jogo vê |
 | --- | --- | --- |
 | **Qualidade** | mais de 9 GB de memória de vídeo e 20 GB de RAM | um Series X, no tamanho e nos ajustes dele, renderizado no tamanho do console antes do upscaler |
-| **Equilibrado** | placas de 8 GB, ou 16 GB de RAM | um Series S em 1920x1080 e 30 FPS, com sombras e espelhos mais leves |
+| **Como o Series S** | mais de 9 GB de memória de vídeo com 16 GB de RAM | um Series S em 1920x1080 e 30 FPS, desenhado como esse console desenha: as texturas, as sombras e os espelhos dele, renderizado no tamanho dele antes do upscaler |
+| **Equilibrado** | placas de 8 GB com 16 GB de RAM ou mais | um Series S em 1920x1080 e 30 FPS, com texturas, sombras e espelhos mais baixos |
 | **Leve** | menos de 7 GB de memória de vídeo ou 15 GB de RAM | um Series S em 1664x936 e 30 FPS, com matemática de shaders mais rápida |
 
 O que mais libera com a menor mudança na imagem, testado numa RTX 4060 8 GB:
@@ -309,9 +310,8 @@ docs              como partes da camada funcionam
 
 ## Créditos e licença
 
-O Whiskey se apoia no trabalho de outras pessoas: a camada vem do Yotikz, de yotikz_0, feito
-sobre o larp, um [VIctory](https://github.com/Marvisak/VIctory) modificado, com correções do
-VODKA, de forks do larp e de outros. O [CREDITS.md](CREDITS.md) nomeia todos, e o
+O Whiskey se apoia no trabalho de outras pessoas: a camada vem do Yotikz, de yotikz_0, que descende
+do [VIctory](https://github.com/Marvisak/VIctory), com correções do VODKA e de outros. O [CREDITS.md](CREDITS.md) nomeia todos, e o
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) os arquivos que o pacote leva e que não são do
 Whiskey.
 

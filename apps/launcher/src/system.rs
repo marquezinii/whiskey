@@ -2,7 +2,7 @@
 //! pick the preset), the game's own settings a preset starts with, and NVIDIA's driver setting the
 //! layer needs (the layer's `nvprofile` command, as the package's `configure.ps1` ran it).
 
-use crate::options::Options;
+use crate::options::{Options, RayTracing};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -96,14 +96,22 @@ pub enum Preset {
     /// Under 8 GB of video memory or 16 GB of RAM: BALANCED at a smaller picture, the upscaler
     /// at its fastest and the cheaper arithmetic in the shaders.
     Light,
-    /// 8 GB of video memory or 16 GB of RAM: the game sees a Series S, at 1920x1080 and 30 frames
-    /// a second, with [`BALANCED_SETTINGS`].
+    /// 8 GB of video memory (or a card not read) with 16 GB of RAM or more: the game sees a Series
+    /// S, at 1920x1080 and 30 frames a second, with [`BALANCED_SETTINGS`].
     Balanced,
+    /// More than 8 GB of video memory with 16 GB of RAM: the game sees a Series S at its own
+    /// output, 1920x1080, and draws it as that console does ([`SERIES_S_SETTINGS`]). The RAM keeps
+    /// it a Series S: a Series X gives the game 13.5 GB of memory where a Series S gives it 7.6,
+    /// the same Balanced gives it on a PC of 16 GB. The textures, shadows and mirrors Balanced
+    /// lowers for an 8 GB card are expected to fit a larger one at the console's own: the game's
+    /// memory is the console's whatever they are set to, and a Series S holds them in 8 GB with
+    /// its program. Not measured in the game.
+    SeriesS,
     /// More of both: the game sees a Series X, with its own size and settings.
     Quality,
 }
 
-pub const PRESETS: [Preset; 3] = [Preset::Light, Preset::Balanced, Preset::Quality];
+pub const PRESETS: [Preset; 4] = [Preset::Light, Preset::Balanced, Preset::SeriesS, Preset::Quality];
 
 /// The game's settings BALANCED starts with, in the layer's settings file for the title: what held
 /// 30 frames a second with no texture faults on an RTX 4060 8 GB with 15 GB of RAM (2026-12-05,
@@ -111,6 +119,9 @@ pub const PRESETS: [Preset; 3] = [Preset::Light, Preset::Balanced, Preset::Quali
 const BALANCED_SETTINGS: &str = "\
 ; Written by the launcher for a PC with 8 GB of video memory or 16 GB of RAM. The menu in the
 ; game (F10) changes any of it and adds the other options here.
+[picture]
+frame_rate = 30
+
 [untested]
 directional_shadow_quality = low
 mirror_quality = low
@@ -125,37 +136,154 @@ const QUALITY_SETTINGS: &str = "\
 ; Written by the launcher for a PC with more than 8 GB of video memory and 16 GB of RAM. The menu
 ; in the game (F10) changes any of it and adds the other options here.
 [picture]
+frame_rate = 60
+upscaler_mode = quality
+";
+
+/// The game's settings SERIES S starts with: the console's render size, two thirds of the output's
+/// each way (as for QUALITY), and the console's own textures, shadows and mirrors.
+const SERIES_S_SETTINGS: &str = "\
+; Written by the launcher for a PC with more than 8 GB of video memory and 16 GB of RAM. The menu
+; in the game (F10) changes any of it and adds the other options here.
+[picture]
+frame_rate = 30
 upscaler_mode = quality
 ";
 
 /// The game's settings a preset holds, as section, key and value: `default` is the game's own.
-const BALANCED_KEYS: [(&str, &str, &str); 4] = [
+/// The frame rate is the one [`Preset::apply`] sets, which the game's settings hold (the menu in
+/// the game, F10, changes it there).
+const BALANCED_KEYS: [(&str, &str, &str); 5] = [
+    ("picture", "frame_rate", "30"),
     ("untested", "directional_shadow_quality", "low"),
     ("untested", "mirror_quality", "low"),
     ("untested", "texture_quality", "low"),
     ("picture", "upscaler_mode", "default"),
 ];
-const LIGHT_KEYS: [(&str, &str, &str); 4] = [
+const LIGHT_KEYS: [(&str, &str, &str); 5] = [
+    ("picture", "frame_rate", "30"),
     ("untested", "directional_shadow_quality", "low"),
     ("untested", "mirror_quality", "low"),
     ("untested", "texture_quality", "low"),
     ("picture", "upscaler_mode", "performance"),
 ];
-const QUALITY_KEYS: [(&str, &str, &str); 4] = [
+const SERIES_S_KEYS: [(&str, &str, &str); 5] = [
+    ("picture", "frame_rate", "30"),
+    ("untested", "directional_shadow_quality", "default"),
+    ("untested", "mirror_quality", "default"),
+    ("untested", "texture_quality", "default"),
+    ("picture", "upscaler_mode", "quality"),
+];
+const QUALITY_KEYS: [(&str, &str, &str); 5] = [
+    ("picture", "frame_rate", "60"),
     ("untested", "directional_shadow_quality", "default"),
     ("untested", "mirror_quality", "default"),
     ("untested", "texture_quality", "default"),
     ("picture", "upscaler_mode", "quality"),
 ];
 
+/// The game's ray-tracing settings, keys of the layer's table (`crate::game_settings`), which the
+/// Graphics page's "Game's minimum" sets at their least (`crate::options::RayTracing`). The idea,
+/// and these five fields, are a sibling layer's, where ray tracing "off" became the title's
+/// lowest ray-tracing settings with the card still tracing; no code of theirs is here.
+pub const RAY_TRACING_FIELDS: [&str; 5] =
+    ["bvh_quality", "rt_directional_shadows", "rt_local_shadows", "rt_lod_light_shadows", "rt_dynamic_shadows"];
+
+/// The value of the game's setting `key` that the settings file's `value` gives, as the layer
+/// reads it there (a choice's text in any case, or its number), written as the file writes it:
+/// `default`, or the choice's text. `None` for a value the layer does not take.
+pub fn title_choice(key: &str, value: &str) -> Option<&'static str> {
+    let s = crate::game_settings::SETTINGS.iter().find(|s| s.key == key)?;
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("default") {
+        return Some("default");
+    }
+    let by_text = s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(value));
+    by_text
+        .or_else(|| {
+            let n = value.parse::<f64>().ok()?;
+            s.choices.iter().find(|c| (c.value - n).abs() < 1e-4)
+        })
+        .map(|c| c.text)
+}
+
+/// The least value of the game's setting `key`, as its settings file writes it: its first choice
+/// in the layer's table, the number 0 (low, or off for a switch).
+pub fn least(key: &str) -> Option<&'static str> {
+    crate::game_settings::SETTINGS.iter().find(|s| s.key == key)?.choices.first().map(|c| c.text)
+}
+
+/// The section of the game's settings file `key` is in, as the menu in the game (F10) writes it:
+/// a key written under another section would be a second line beside the menu's.
+fn section_of(key: &str) -> &'static str {
+    match crate::game_settings::SETTINGS.iter().find(|s| s.key == key).map(|s| s.page) {
+        Some(crate::game_settings::Page::Untested) => "untested",
+        _ => "picture",
+    }
+}
+
+/// The value `title` (key and value, as [`title_value`] reads them) holds for `key`; `default`
+/// where it holds none.
+fn held<'a>(title: &'a [(&str, String)], key: &str) -> &'a str {
+    title.iter().rev().find(|(k, _)| *k == key).map_or("default", |(_, v)| v.as_str())
+}
+
+/// Whether the game's five ray-tracing settings, as `title` holds them, are all at their least:
+/// the game's minimum, whoever set them so.
+pub fn ray_tracing_at_least(title: &[(&str, String)]) -> bool {
+    RAY_TRACING_FIELDS.iter().all(|k| least(k).is_some() && title_choice(k, held(title, k)) == least(k))
+}
+
+/// The game's settings the Ray tracing row writes as it goes from `before` to `after`, as section,
+/// key and value, and what the launcher keeps after it to put back (`Options::ray_tracing_kept`),
+/// where `title` holds the game's settings as they are and `kept` what is kept now:
+///
+/// - Into the game's minimum: the five at their least, and kept what they were (what was kept
+///   already, where they are at their least and something is: a minimum an earlier launcher left).
+/// - Out of it, or with something still kept: what was kept put back, the game's own for a key
+///   kept with none, so that on is as the player had it and off is the off of before. Only where
+///   the five are still at their least: one the menu in the game (F10) changed since is the last
+///   change, and is not written over. Nothing is kept after.
+/// - Between on and off otherwise: nothing. The card's own ray tracing is the launcher's switch
+///   (`WHISKEY_RAY_TRACING`), not the game's settings.
+pub fn ray_tracing_change(
+    before: RayTracing,
+    after: RayTracing,
+    title: &[(&str, String)],
+    kept: &[(&'static str, &'static str)],
+) -> (Vec<(&'static str, &'static str, &'static str)>, Vec<(&'static str, &'static str)>) {
+    let at_least = ray_tracing_at_least(title);
+    if after == RayTracing::GameMinimum {
+        if before == RayTracing::GameMinimum {
+            return (Vec::new(), kept.to_vec());
+        }
+        let keep = if at_least && !kept.is_empty() {
+            kept.to_vec()
+        } else {
+            // A value the layer does not take is the game's own there: kept as `default`.
+            RAY_TRACING_FIELDS.iter().map(|k| (*k, title_choice(k, held(title, k)).unwrap_or("default"))).collect()
+        };
+        let writes = RAY_TRACING_FIELDS.iter().filter_map(|k| Some((section_of(k), *k, least(k)?))).collect();
+        return (writes, keep);
+    }
+    if (before != RayTracing::GameMinimum && kept.is_empty()) || !at_least {
+        return (Vec::new(), Vec::new());
+    }
+    let back = |k: &str| kept.iter().rev().find(|(key, _)| *key == k).map_or("default", |(_, v)| *v);
+    (RAY_TRACING_FIELDS.iter().map(|k| (section_of(k), *k, back(k))).collect(), Vec::new())
+}
+
 impl Preset {
     /// QUALITY with more than 8 GB of video memory and more than 16 GB of RAM: a card sold as 8 GB
     /// shows about 8,000 MB of its own, a PC sold with 16 GB about 15,500 MB. LIGHT under either.
+    /// SERIES S with more than 8 GB of video memory and 16 GB of RAM.
     pub fn for_pc(vram_mb: u64, ram_mb: u64) -> Preset {
         if vram_mb > 9 * 1024 && ram_mb > 20 * 1024 {
             Preset::Quality
         } else if (vram_mb > 0 && vram_mb < 7 * 1024) || (ram_mb > 0 && ram_mb < 15 * 1024) {
             Preset::Light
+        } else if vram_mb > 9 * 1024 {
+            Preset::SeriesS
         } else {
             Preset::Balanced
         }
@@ -165,6 +293,7 @@ impl Preset {
         match self {
             Preset::Light => crate::lang::tr("Light", "Leve"),
             Preset::Balanced => crate::lang::tr("Balanced", "Equilibrado"),
+            Preset::SeriesS => crate::lang::tr("Like the Series S", "Como o Series S"),
             Preset::Quality => crate::lang::tr("Quality", "Qualidade"),
         }
     }
@@ -184,6 +313,14 @@ impl Preset {
                 o.resolution = Some("1920x1080".to_owned());
                 o.fast_math = 0;
             }
+            // The size is set, as Balanced's: left to the game, it would keep a 4K a Series X run
+            // saved. The two are told apart by the game's settings ([`Preset::of`]).
+            Preset::SeriesS => {
+                o.series_s = true;
+                o.frame_rate = 30;
+                o.resolution = Some("1920x1080".to_owned());
+                o.fast_math = 0;
+            }
             Preset::Quality => {
                 o.series_s = false;
                 o.frame_rate = 60;
@@ -193,19 +330,45 @@ impl Preset {
         }
     }
 
-    /// The preset `o` is set as, if it is one's as it stands.
-    pub fn of(o: &Options) -> Option<Preset> {
-        PRESETS.into_iter().find(|p| {
-            let mut as_preset = o.clone();
-            p.apply(&mut as_preset);
-            as_preset == *o
+    /// The preset as the launcher sets it by itself, at a first start: as [`Preset::apply`], but
+    /// with fast math off. Light's fast math can turn a pixel black where the console's would not,
+    /// detail traded for speed, which only the player chooses (by choosing Light, or the row).
+    pub fn suggest(self, o: &mut Options) {
+        self.apply(o);
+        o.fast_math = 0;
+    }
+
+    /// The preset `o` is set as, if it is one's as it stands: as chosen, or as a first start set
+    /// it ([`Preset::suggest`]). Balanced and Series S set the same options and differ in the
+    /// game's settings: of those that fit, the one whose game's settings `title` (key and value,
+    /// as [`title_value`] reads them) holds most of, the first where none or both.
+    pub fn of(o: &Options, title: &[(&str, String)]) -> Option<Preset> {
+        let fits = |p: &Preset| {
+            let mut chosen = o.clone();
+            p.apply(&mut chosen);
+            let mut suggested = o.clone();
+            p.suggest(&mut suggested);
+            chosen == *o || suggested == *o
+        };
+        let held = |p: Preset| {
+            p.title_keys().iter().filter(|(_, key, value)| title.iter().any(|(k, now)| k == key && now == value)).count()
+        };
+        PRESETS.into_iter().filter(fits).fold(None, |best, p| match best {
+            Some(b) if held(b) >= held(p) => Some(b),
+            _ => Some(p),
         })
+    }
+
+    /// The keys of the game's settings the presets set, but the frame rate (the options hold it).
+    pub fn title_keys_read() -> impl Iterator<Item = &'static str> {
+        QUALITY_KEYS.iter().map(|(_, key, _)| *key).filter(|key| *key != "frame_rate")
     }
 
     /// The layer's settings file for the title to start with, where it has none.
     pub fn title_settings(self) -> Option<&'static str> {
         match self {
             Preset::Light | Preset::Balanced => Some(BALANCED_SETTINGS),
+            Preset::SeriesS => Some(SERIES_S_SETTINGS),
             Preset::Quality => Some(QUALITY_SETTINGS),
         }
     }
@@ -216,6 +379,7 @@ impl Preset {
         match self {
             Preset::Light => &LIGHT_KEYS,
             Preset::Balanced => &BALANCED_KEYS,
+            Preset::SeriesS => &SERIES_S_KEYS,
             Preset::Quality => &QUALITY_KEYS,
         }
     }
@@ -300,6 +464,41 @@ pub fn set_title_setting(data: &Path, game_dir: &Path, section: &str, key: &str,
         std::fs::create_dir_all(dir).map_err(|e| format!("{} could not be made: {e}", dir.display()))?;
     }
     std::fs::write(&file, new).map_err(|e| format!("{} could not be written: {e}", file.display()))
+}
+
+/// What an `options.ini` of an earlier version carries into the game's settings file `text`, as
+/// keys of `[picture]` and their values, so a player's game stays as it was:
+///
+/// - Frame generation on at the start (`frame_generation = on`), which wrote 2x at every start:
+///   2x once, where the file has it off or at the layer's default (off). A 3x or 4x the menu in
+///   the game (F10) chose is kept.
+/// - The frame-rate cap, which the launcher passed at every start (`WHISKEY_FRAME_RATE`, which
+///   fixed it in F10): the game's step of `o`'s, where the file holds none, so the cap stays the
+///   one the player had and F10 can change it from there.
+pub fn carried_over(o: &Options, text: &str) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    if setting_in(text, "frame_rate").is_none_or(|v| v.is_empty() || v.eq_ignore_ascii_case("default")) {
+        out.push(("frame_rate", crate::options::game_frame_rate(o.frame_rate).to_string()));
+    }
+    let is_off = |v: Option<String>| v.is_none_or(|v| matches!(v.to_ascii_lowercase().as_str(), "" | "off" | "default" | "0"));
+    if o.frame_generation && is_off(setting_in(text, "frame_generation")) {
+        out.push(("frame_generation", "2x".to_owned()));
+    }
+    out
+}
+
+/// Writes in the title's settings file what `o` carries over from an earlier version
+/// ([`carried_over`]), and leaves `o` with nothing more to carry. Whether `o` changed (to be
+/// saved).
+pub fn carry_over(o: &mut Options, data: &Path) -> Result<bool, String> {
+    let game_dir = Path::new(&o.game_dir).to_path_buf();
+    let text = title_settings_file(data, &game_dir).and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+    for (key, value) in carried_over(o, &text) {
+        set_title_setting(data, &game_dir, "picture", key, &value)?;
+    }
+    let changed = o.frame_generation;
+    o.frame_generation = false;
+    Ok(changed)
 }
 
 /// The value of `key` in a settings file's `text` (the last line with it; any section).
@@ -428,12 +627,52 @@ mod tests {
         assert_eq!(setting_in("[picture]\n", "frame_generation"), None);
     }
 
-    /// QUALITY needs more of both; a card sold as 8 GB or a PC sold with 16 GB gets BALANCED, less
-    /// than either LIGHT.
+    /// An earlier version's frame generation "on at the start" becomes 2x in the game's settings
+    /// once, where they have it off; a 3x the menu in the game chose is kept, and off asks
+    /// nothing.
+    #[test]
+    fn frame_generation_on_at_the_start_is_carried_over_once() {
+        let on = Options { frame_generation: true, ..Options::default() };
+        let fg = |o: &Options, text: &str| carried_over(o, &format!("[picture]\nframe_rate = 60\n{text}"));
+        let two = vec![("frame_generation", "2x".to_owned())];
+        assert_eq!(fg(&on, ""), two);
+        assert_eq!(fg(&on, "frame_generation = default\n"), two);
+        assert_eq!(fg(&on, "frame_generation = off\n"), two);
+        assert!(fg(&on, "frame_generation = 3x\n").is_empty(), "the menu's 3x kept");
+        assert!(fg(&Options::default(), "").is_empty());
+        let dir = std::env::temp_dir().join(format!("launcher-carry-{}", std::process::id()));
+        let (game, data) = (dir.join("game"), dir.join("data"));
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("MicrosoftGame.config"), "<Game><TitleId>1234ABCD</TitleId></Game>").unwrap();
+        let mut o = Options { game_dir: game.to_string_lossy().into_owned(), ..on };
+        assert_eq!(carry_over(&mut o, &data), Ok(true));
+        assert!(!o.frame_generation, "carried over once");
+        assert_eq!(title_value(&data, 0x1234_ABCD, "frame_generation"), "2x");
+        set_title_value(&data, 0x1234_ABCD, "picture", "frame_generation", "off").unwrap();
+        assert_eq!(carry_over(&mut o, &data), Ok(false));
+        assert_eq!(title_value(&data, 0x1234_ABCD, "frame_generation"), "off", "the next start leaves F10's off");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The cap the launcher passed at every start goes into the game's settings once, where they
+    /// hold none (or the game's own), so a player's cap stays as it was; one F10 chose is kept.
+    #[test]
+    fn the_cap_is_carried_over_to_the_games_settings() {
+        let thirty = Options { frame_rate: 30, ..Options::default() };
+        assert_eq!(carried_over(&thirty, ""), [("frame_rate", "30".to_owned())]);
+        assert_eq!(carried_over(&thirty, "[picture]\nframe_rate = default\n"), [("frame_rate", "30".to_owned())]);
+        let fifty = Options { frame_rate: 50, ..Options::default() };
+        assert_eq!(carried_over(&fifty, ""), [("frame_rate", "60".to_owned())], "50 is the game at 60");
+        assert!(carried_over(&thirty, "[picture]\nframe_rate = 40\n").is_empty(), "F10's 40 kept");
+    }
+
+    /// QUALITY needs more of both; a card sold as 8 GB gets BALANCED, a larger one with a PC sold
+    /// with 16 GB SERIES S, less than either LIGHT.
     #[test]
     fn the_pc_picks_the_preset() {
         assert_eq!(Preset::for_pc(8_000, 15_500), Preset::Balanced);
-        assert_eq!(Preset::for_pc(12_000, 15_500), Preset::Balanced);
+        assert_eq!(Preset::for_pc(12_000, 15_500), Preset::SeriesS);
+        assert_eq!(Preset::for_pc(16_000, 15_500), Preset::SeriesS);
         assert_eq!(Preset::for_pc(8_000, 32_000), Preset::Balanced);
         assert_eq!(Preset::for_pc(12_000, 32_000), Preset::Quality);
         assert_eq!(Preset::for_pc(6_000, 32_000), Preset::Light);
@@ -447,17 +686,65 @@ mod tests {
         Preset::Balanced.apply(&mut o);
         assert!(o.series_s);
         assert_eq!((o.frame_rate, o.resolution.as_deref()), (30, Some("1920x1080")));
-        assert_eq!(Preset::of(&o), Some(Preset::Balanced));
+        assert_eq!(Preset::of(&o, &[]), Some(Preset::Balanced));
         Preset::Quality.apply(&mut o);
         assert!(!o.series_s);
         assert_eq!((o.frame_rate, o.resolution.clone()), (60, None));
-        assert_eq!(Preset::of(&o), Some(Preset::Quality));
+        assert_eq!(Preset::of(&o, &[]), Some(Preset::Quality));
         o.frame_rate = 40;
-        assert_eq!(Preset::of(&o), None, "changed by hand: no preset's");
+        assert_eq!(Preset::of(&o, &[]), None, "changed by hand: no preset's");
         Preset::Light.apply(&mut o);
         assert_eq!((o.resolution.as_deref(), o.fast_math), (Some("1664x936"), 1));
         assert!(Preset::Balanced.title_settings().unwrap().contains("\ntexture_quality = low\n"));
-        assert!(Preset::Quality.title_settings().unwrap().contains("\n[picture]\nupscaler_mode = quality\n"));
+        assert!(Preset::Quality.title_settings().unwrap().contains("\n[picture]\nframe_rate = 60\nupscaler_mode = quality\n"));
+        // Series S: the console's size, set (a 4K a Series X run saved is not kept), and its own
+        // textures; told from Balanced, whose options are the same, by the game's settings.
+        Preset::SeriesS.apply(&mut o);
+        assert!(o.series_s);
+        assert_eq!((o.frame_rate, o.resolution.as_deref(), o.fast_math), (30, Some("1920x1080"), 0));
+        assert!(!Preset::SeriesS.title_settings().unwrap().contains("low"));
+        assert!(Preset::SeriesS.title_keys().iter().all(|(_, k, v)| !k.ends_with("_quality") || *v == "default"));
+        let read = |p: Preset| -> Vec<(&str, String)> {
+            let file = p.title_settings().unwrap();
+            Preset::title_keys_read().map(|k| (k, setting_in(file, k).unwrap_or_else(|| "default".to_owned()))).collect()
+        };
+        assert_eq!(Preset::of(&o, &read(Preset::SeriesS)), Some(Preset::SeriesS), "as a first start sets it");
+        assert_eq!(Preset::of(&o, &read(Preset::Balanced)), Some(Preset::Balanced));
+        assert_eq!(Preset::of(&o, &[]), Some(Preset::Balanced), "the game's settings not read: the first");
+        for p in [Preset::Balanced, Preset::SeriesS] {
+            let chosen: Vec<_> = p.title_keys().iter().filter(|(_, k, _)| *k != "frame_rate").map(|(_, k, v)| (*k, v.to_string())).collect();
+            assert_eq!(Preset::of(&o, &chosen), Some(p), "{p:?} chosen by hand");
+        }
+        // The rate a preset sets is the one the game's settings get, where F10 changes it.
+        for p in PRESETS {
+            let mut o = Options::default();
+            p.apply(&mut o);
+            let file = p.title_keys().iter().find(|(_, k, _)| *k == "frame_rate").map(|(_, _, v)| *v);
+            assert_eq!(file, Some(crate::options::game_frame_rate(o.frame_rate).to_string().as_str()), "{p:?}");
+            let seed = p.title_settings().unwrap();
+            assert_eq!(setting_in(seed, "frame_rate").as_deref(), file, "{p:?}'s first settings");
+        }
+    }
+
+    /// A first start sets the preset for the PC without being asked: Light's size, rate and
+    /// console, but not its fast math, which changes the picture. Light chosen by hand keeps it.
+    #[test]
+    fn the_preset_set_by_itself_leaves_fast_math_off() {
+        let mut first = Options::default();
+        Preset::Light.suggest(&mut first);
+        assert!(first.series_s);
+        assert_eq!((first.frame_rate, first.resolution.as_deref(), first.fast_math), (30, Some("1664x936"), 0));
+        assert_eq!(Preset::of(&first, &[]), Some(Preset::Light), "still shown as Light");
+        let mut chosen = Options::default();
+        Preset::Light.apply(&mut chosen);
+        assert_eq!(chosen.fast_math, 1, "chosen by hand, as before");
+        assert_eq!(Preset::of(&chosen, &[]), Some(Preset::Light));
+        let max = Options { fast_math: 2, ..chosen };
+        assert_eq!(Preset::of(&max, &[]), None, "fast math beyond Light's is no preset's");
+        let mut balanced = Options::default();
+        Preset::Balanced.suggest(&mut balanced);
+        balanced.fast_math = 1;
+        assert_eq!(Preset::of(&balanced, &[]), None, "fast math turned on by hand over Balanced");
     }
 
     #[test]
@@ -500,6 +787,106 @@ mod tests {
         assert_eq!(seed_title_settings(&data, &game, BALANCED_SETTINGS), Ok(false));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "[picture]\nresolution = 1280x720\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The game's minimum is each of the five at its first choice, the number 0 as the layer's
+    /// table has it (a sibling layer's off sets them all to 0), in the section the menu in the game
+    /// writes them in; a value is read as the layer reads it.
+    #[test]
+    fn the_games_minimum_is_each_ray_tracing_settings_least() {
+        let least_of: Vec<&str> = RAY_TRACING_FIELDS.iter().map(|k| least(k).unwrap()).collect();
+        assert_eq!(least_of, ["low", "low", "low", "off", "off"]);
+        for key in RAY_TRACING_FIELDS {
+            let s = crate::game_settings::SETTINGS.iter().find(|s| s.key == key).unwrap();
+            assert_eq!(s.choices[0].value, 0.0, "{key}");
+            assert_eq!(section_of(key), "untested", "{key}");
+        }
+        assert_eq!(title_choice("bvh_quality", "HIGH"), Some("high"));
+        assert_eq!(title_choice("bvh_quality", "0"), Some("low"), "its number");
+        assert_eq!(title_choice("rt_dynamic_shadows", "1"), Some("on"));
+        assert_eq!(title_choice("bvh_quality", "Default"), Some("default"));
+        assert_eq!(title_choice("bvh_quality", "extreme"), None);
+        assert_eq!(title_choice("no_such_setting", "low"), None);
+    }
+
+    /// The game's settings as `title_value` reads them, for the five.
+    fn rt(values: [&str; 5]) -> Vec<(&'static str, String)> {
+        RAY_TRACING_FIELDS.iter().zip(values).map(|(k, v)| (*k, v.to_owned())).collect()
+    }
+
+    /// Into the game's minimum the five go to their least and what they were is kept; out of it,
+    /// to on or to off, it is put back. A change the menu in the game made meanwhile is the last.
+    #[test]
+    fn the_games_minimum_puts_back_what_the_player_had() {
+        use RayTracing::{GameMinimum, Off, On};
+        let mine = rt(["high", "default", "default", "default", "default"]);
+        let lows = rt(["low", "low", "low", "off", "off"]);
+        let (writes, kept) = ray_tracing_change(On, GameMinimum, &mine, &[]);
+        assert_eq!(
+            writes,
+            [
+                ("untested", "bvh_quality", "low"),
+                ("untested", "rt_directional_shadows", "low"),
+                ("untested", "rt_local_shadows", "low"),
+                ("untested", "rt_lod_light_shadows", "off"),
+                ("untested", "rt_dynamic_shadows", "off"),
+            ]
+        );
+        assert_eq!(kept[0], ("bvh_quality", "high"));
+        assert!(kept[1..].iter().all(|(_, v)| *v == "default") && kept.len() == 5);
+        for out in [On, Off] {
+            let (writes, after) = ray_tracing_change(GameMinimum, out, &lows, &kept);
+            assert_eq!(writes[0], ("untested", "bvh_quality", "high"), "{out:?}");
+            assert!(writes[1..].iter().all(|(s, _, v)| (*s, *v) == ("untested", "default")) && writes.len() == 5, "{out:?}");
+            assert!(after.is_empty(), "{out:?}: nothing kept after");
+        }
+        // The menu in the game raised one meanwhile: the last change, not written over.
+        let changed = rt(["low", "medium", "low", "off", "off"]);
+        assert_eq!(ray_tracing_change(GameMinimum, On, &changed, &kept), (Vec::new(), Vec::new()));
+        // Nothing kept (a minimum written by hand): the game's own put back.
+        let (writes, _) = ray_tracing_change(GameMinimum, On, &lows, &[]);
+        assert!(writes.iter().all(|(_, _, v)| *v == "default") && writes.len() == 5);
+        // Between on and off nothing of the game's is written.
+        assert_eq!(ray_tracing_change(On, Off, &mine, &[]), (Vec::new(), Vec::new()));
+        assert_eq!(ray_tracing_change(Off, On, &lows, &[]), (Vec::new(), Vec::new()), "the menu's own lows are the player's");
+        // A minimum an earlier launcher turned off left the five low and what was kept: put back
+        // at the next change, and chosen again it keeps what it kept.
+        let (writes, after) = ray_tracing_change(Off, On, &lows, &kept);
+        assert_eq!((writes[0].2, after.len()), ("high", 0));
+        assert_eq!(ray_tracing_change(Off, GameMinimum, &lows, &kept).1, kept);
+        // The numbers the layer takes count as their choices.
+        assert!(ray_tracing_at_least(&rt(["0", "LOW", "low", "0", "off"])));
+        assert!(!ray_tracing_at_least(&rt(["low", "low", "low", "off", "default"])));
+        assert!(!ray_tracing_at_least(&[]), "the game's own");
+    }
+
+    /// The same, through a settings file as the menu in the game writes it: the five go into its
+    /// `[untested]` lines, each one line, and the player's high comes back.
+    #[test]
+    fn the_games_minimum_writes_the_menus_own_lines() {
+        let data = std::env::temp_dir().join(format!("launcher-rt-{}", std::process::id()));
+        let file = title_file(&data, 0x1234_ABCD);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let menu = "[picture]\nframe_rate = 60\n\n[untested]\nbvh_quality = default\nrt_directional_shadows = high\n";
+        std::fs::write(&file, menu).unwrap();
+        let read = || -> Vec<(&'static str, String)> { RAY_TRACING_FIELDS.iter().map(|k| (*k, title_value(&data, 0x1234_ABCD, k))).collect() };
+        let apply = |writes: Vec<(&str, &str, &str)>| {
+            for (section, key, value) in writes {
+                set_title_value(&data, 0x1234_ABCD, section, key, value).unwrap();
+            }
+        };
+        let (writes, kept) = ray_tracing_change(RayTracing::On, RayTracing::GameMinimum, &read(), &[]);
+        apply(writes);
+        assert!(ray_tracing_at_least(&read()));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(text.matches("rt_directional_shadows").count(), 1, "{text}");
+        assert!(text.contains("[untested]\nbvh_quality = low\nrt_directional_shadows = low\n"), "{text}");
+        let (writes, _) = ray_tracing_change(RayTracing::GameMinimum, RayTracing::On, &read(), &kept);
+        apply(writes);
+        assert_eq!(title_value(&data, 0x1234_ABCD, "rt_directional_shadows"), "high");
+        assert_eq!(title_value(&data, 0x1234_ABCD, "rt_dynamic_shadows"), "default");
+        assert_eq!(title_value(&data, 0x1234_ABCD, "frame_rate"), "60", "the rest kept");
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]

@@ -528,7 +528,7 @@ fn translate_program(
                             (&checks.out, emitted_dxil, shader_replace::stage_name(shader.stage))
                         {
                             // `WHISKEY_OUT_ALL`: every program, for a census (not a replacement folder).
-                            let all = std::env::var_os("WHISKEY_OUT_ALL").is_some();
+                            let all = whiskey_core::switch::switch("WHISKEY_OUT_ALL", false);
                             let ir: usize = program.blocks.iter().map(|b| b.insts.len()).sum();
                             println!("census       {hash}.{stage} ir={ir} half_views={}", shader.half_views.len());
                             if !all && (replaced.is_some() || !shader.half_views.is_empty()) {

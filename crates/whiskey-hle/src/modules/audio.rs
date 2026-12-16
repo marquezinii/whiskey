@@ -19,8 +19,8 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
 use super::xasync::E_INVALIDARG;
@@ -56,15 +56,51 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // The APU heap.
 
+/// A heap block's host memory, given back to the allocator when the last owner lets go: the
+/// heap holds one owner until `ApuFree`, and a [`Pinned`] range another for as long as the layer
+/// reads or writes it. The title can free a buffer while the decoder is in the middle of it
+/// (its frame is being read, a block of samples written); the memory then outlives the free by
+/// that one copy, and only the device range goes back to the heap at once.
 struct Block {
+    host: usize,
     size: usize,
     apu: u32,
     layout: Layout,
 }
 
+impl Drop for Block {
+    fn drop(&mut self) {
+        // SAFETY: allocated by `heap_alloc` with this layout; the last owner is going, so no
+        // map entry and no pin points at it any more.
+        unsafe { std::alloc::dealloc(self.host as *mut u8, self.layout) };
+    }
+}
+
+/// `len` bytes of a heap block that stay allocated while this lives, even if the title frees
+/// the block meanwhile (writes after that land in memory nobody else has).
+struct Pinned {
+    _block: Arc<Block>,
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl Pinned {
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: inside the block, which the Arc keeps allocated; the title and the audio
+        // hardware share it like on the console, so its contents may change under us as they
+        // would there.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as in `bytes`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
 struct Heap {
     /// By host address.
-    blocks: BTreeMap<usize, Block>,
+    blocks: BTreeMap<usize, Arc<Block>>,
     /// Host address by device address.
     by_apu: BTreeMap<u32, usize>,
     /// Free device address ranges, start to end, merged with neighbours.
@@ -84,6 +120,18 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap {
 const APU_BASE: u32 = 0x0001_0000;
 
 impl Heap {
+    /// `len` bytes at a device address, if one block holds them all.
+    fn pin(&self, apu: u32, len: usize) -> Option<Pinned> {
+        let (&start, &host) = self.by_apu.range(..=apu).next_back()?;
+        let block = &self.blocks[&host];
+        let offset = (apu - start) as usize;
+        (offset.checked_add(len)? <= block.size).then(|| Pinned {
+            _block: Arc::clone(block),
+            ptr: (host + offset) as *mut u8,
+            len,
+        })
+    }
+
     /// First fit in the free ranges.
     fn take(&mut self, size: u32, align: u32) -> Option<u32> {
         if self.free.is_empty() && !self.created {
@@ -121,17 +169,21 @@ impl Heap {
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
     let layout = Layout::from_size_align(size.max(1), align.max(16)).ok()?;
-    let mut heap = lock(&HEAP);
-    let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
+    // The device range is taken under the lock, the memory is not: zeroing a large block (the
+    // title's audio memory comes in tens of megabytes) would hold the lock the decoder takes
+    // at every block, and a pass that waits there is a gap in the sound. Nothing can find the
+    // range before it is entered below, since only the title knows its address.
+    let apu = lock(&HEAP).take(u32::try_from(layout.size()).ok()?, align as u32)?;
     // SAFETY: non-zero size.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    let mut heap = lock(&HEAP);
     if ptr.is_null() {
         heap.give_back(apu, apu + layout.size() as u32);
         return None;
     }
-    heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout });
-    heap.by_apu.insert(apu, ptr as usize);
+    let host = ptr as usize;
+    heap.blocks.insert(host, Arc::new(Block { host, size, apu, layout }));
+    heap.by_apu.insert(apu, host);
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
     if size >= 32 << 20 {
@@ -148,8 +200,8 @@ fn heap_free(ptr: *mut u8) {
     heap.by_apu.remove(&block.apu);
     heap.give_back(block.apu, block.apu + block.layout.size() as u32);
     drop(heap);
-    // SAFETY: allocated by `heap_alloc` with this layout.
-    unsafe { std::alloc::dealloc(ptr, block.layout) };
+    // The memory goes now, or when the decoder lets go of the range it holds pinned.
+    drop(block);
 }
 
 /// Sizes the heap once, before anything is allocated from it. The console
@@ -196,16 +248,17 @@ fn heap_unmap(apu: u32) -> Option<*mut u8> {
         .then(|| (host + (apu - start) as usize) as *mut u8)
 }
 
-/// `len` bytes of title memory at a device address, if one heap block holds
-/// them all.
-fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
-    let heap = lock(&HEAP);
-    let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
-    let offset = (apu - start) as usize;
-    (offset + len <= heap.blocks[&host].size)
-        // SAFETY: inside a live heap block, which the title and the audio
-        // hardware share like on the console.
-        .then(|| unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) })
+/// `len` bytes of title memory at a device address, if one heap block holds them all, pinned:
+/// the heap's lock is let go at once, and an `ApuFree` meanwhile does not take the memory away
+/// under the copy.
+fn heap_bytes(apu: u32, len: usize) -> Option<Pinned> {
+    lock(&HEAP).pin(apu, len)
+}
+
+/// [`heap_bytes`] for a thread that must not wait: `None` as well when the heap's lock is held
+/// (the decoder is between two blocks).
+fn try_heap_bytes(apu: u32, len: usize) -> Option<Pinned> {
+    HEAP.try_lock().ok()?.pin(apu, len)
 }
 
 pub extern "system" fn ApuAlloc(
@@ -360,13 +413,51 @@ const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
 /// Error status: the input ran out.
 const INPUT_INVALID: u32 = 4;
 
+/// How the decoder and the mixer share the work of a ring, read once. The switches are for going
+/// back to the plainer decoder: `WHISKEY_AUDIO_BUFFER_MS=0`, `WHISKEY_XMA_HOLD_MS=0`,
+/// `WHISKEY_XMA_REFILL=0`.
+struct Tuning {
+    /// Milliseconds of decoded samples a voice keeps beyond what its ring holds, so that the
+    /// next block exists when the ring has room again.
+    lead_ms: u32,
+    /// How long a voice whose input ran out waits for more before it is taken as ended. The
+    /// title hands over its next buffer from a thread that load can delay; a voice ended in
+    /// that gap stayed silent for good.
+    hold: std::time::Duration,
+    /// Whether input that arrives after the voice ended starts it again, and whether the
+    /// title's mixer, when it takes blocks, writes the next one itself from the lead (it cannot
+    /// wait for the decoder, which a busy processor may not run in time).
+    refill: bool,
+}
+
+fn tuning() -> &'static Tuning {
+    static TUNING: OnceLock<Tuning> = OnceLock::new();
+    TUNING.get_or_init(|| {
+        let millis = |name: &str, default: u32, most: u32| match std::env::var(name).ok().as_deref().map(str::trim) {
+            None => default,
+            Some("off") => 0,
+            Some(value) => value.parse::<u32>().map_or(default, |ms| ms.min(most)),
+        };
+        Tuning {
+            lead_ms: millis("WHISKEY_AUDIO_BUFFER_MS", 60, 500),
+            hold: std::time::Duration::from_millis(u64::from(millis("WHISKEY_XMA_HOLD_MS", 50, 1000))),
+            refill: whiskey_core::switch::switch("WHISKEY_XMA_REFILL", true),
+        }
+    })
+}
+
 struct Voice {
     decoder: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
+    /// Since when the input has been out (`Tuning::hold`).
+    dry_since: Option<Instant>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
     trace: Trace,
+    /// The bytes of the frame being decoded, kept from frame to frame
+    /// (`xma::read_frame_into`): one buffer for the voice, not one a frame.
+    frame: Vec<u8>,
 }
 
 /// What a voice did, for the debug log when it is disabled.
@@ -483,22 +574,38 @@ impl Context {
         unsafe { self.0.add(word).read_volatile() }
     }
 
-    fn set(self, word: usize, value: u32) {
-        // SAFETY: as above.
-        unsafe { self.0.add(word).write_volatile(value) }
-    }
-
     fn field(self, word: usize, shift: u32, bits: u32) -> u32 {
         (self.get(word) >> shift) & ((1 << bits) - 1)
     }
 
+    /// Writes a field of a word without undoing what the title writes to the rest of it in
+    /// between: the word is read, changed and stored back as one compare-exchange, retried when
+    /// the title's own store got in first. (Read then write left a window in which a bit the
+    /// title had just set, such as a buffer's "valid", was written back clear, and its input
+    /// was never taken.) The title's stores are plain ones: they change the word, which is
+    /// what the exchange checks.
     fn set_field(self, word: usize, shift: u32, bits: u32, value: u32) {
         let mask = ((1u32 << bits) - 1) << shift;
-        self.set(word, (self.get(word) & !mask) | ((value << shift) & mask));
+        // SAFETY: inside the context array, a 4-byte aligned word that lives as long as the
+        // contexts do.
+        let cell = unsafe { AtomicU32::from_ptr(self.0.add(word)) };
+        let mut old = cell.load(Ordering::Relaxed);
+        loop {
+            let new = (old & !mask) | ((value << shift) & mask);
+            match cell.compare_exchange_weak(old, new, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(current) => old = current,
+            }
+        }
     }
 
     fn channels(self) -> usize {
         1 + self.field(1, 29, 1) as usize
+    }
+
+    /// Samples a second per channel.
+    fn sample_rate(self) -> u32 {
+        [24_000, 32_000, 44_100, 48_000][self.field(1, 27, 2) as usize]
     }
 }
 
@@ -523,6 +630,7 @@ impl Xma {
         *voice = Some(Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            dry_since: None,
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -534,6 +642,7 @@ impl Xma {
                 ended_ms: None,
                 stall_said: false,
             },
+            frame: Vec::new(),
         });
         *lock(&slot.ring) = Taken::default();
         drop(voice);
@@ -617,7 +726,24 @@ impl Xma {
             }
         }
         drop(taken);
+        if tuning().refill {
+            self.refill(index, context);
+        }
         wake_decoder();
+    }
+
+    /// Writes the blocks the ring has room for from the samples decoded ahead, on the thread that
+    /// advanced the read block (the title's mixer): it only tries the locks, so it never waits
+    /// for the decoder, and what it cannot write the decoder writes, as before.
+    fn refill(&self, index: u32, context: Context) {
+        let slot = &self.slots[index as usize];
+        let Ok(mut voice) = slot.voice.try_lock() else { return };
+        let Some(voice) = voice.as_mut() else { return };
+        for _ in 0..context.field(0, 22, 5) {
+            if !write_block(context, voice, &slot.ring, true) {
+                break;
+            }
+        }
     }
 
     /// Fills every enabled context's output as far as it has room, going
@@ -690,9 +816,20 @@ fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>) ->
         );
     }
     // Full. Only the decoder clears "writable", so room seen here without the ring's lock is
-    // still there when the block is written.
+    // still there when the block is written. A full ring is the time to decode ahead, two
+    // frames at a time so that no voice holds the others back, up to the lead: the next block
+    // is then ready when the title takes this ring's (the mixer writes it itself, `refill`).
     if context.field(1, 31, 1) == 0 {
-        return false;
+        let tuning = tuning();
+        let want = (context.sample_rate() as usize * tuning.lead_ms as usize / 1000) * context.channels();
+        let mut busy = false;
+        for _ in 0..2 {
+            if tuning.lead_ms == 0 || voice.pcm.len() >= want || !decode(context, voice) {
+                break;
+            }
+            busy = true;
+        }
+        return busy;
     }
     // One decode step can leave less than a block (a switch of input buffer, a start skip
     // of whole subframes), so it is repeated until a block is there or the stream ends; a
@@ -701,7 +838,7 @@ fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>) ->
     while voice.pcm.len() < SAMPLES_PER_BLOCK {
         let before = voice.pcm.len();
         if !decode(context, voice) {
-            if voice.pcm.is_empty() {
+            if voice.pcm.is_empty() || !voice.ended {
                 return false;
             }
             break;
@@ -715,41 +852,104 @@ fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>) ->
             empty_steps = 0;
         }
     }
+    write_block(context, voice, ring, false)
+}
+
+/// Writes the next output block from the voice's samples and moves the write block on; false
+/// when it wrote none: the ring has no room, the samples do not make a block (a shorter tail
+/// goes out only once the input has ended, padded with zeros: before, the rest of the block
+/// would be the silence of a gap), or `mixer` and a lock was not free. The caller holds the
+/// voice's lock. `mixer`: the title's mixer thread, which may not wait for anything.
+fn write_block(context: Context, voice: &mut Voice, ring: &Mutex<Taken>, mixer: bool) -> bool {
+    let size = context.field(0, 22, 5);
+    if size == 0
+        || context.field(1, 31, 1) == 0
+        || voice.pcm.is_empty()
+        || (voice.pcm.len() < SAMPLES_PER_BLOCK && !voice.ended)
+    {
+        return false;
+    }
     // The write block is the decoder's alone to move, and the title takes nothing past it:
     // the samples go in before the ring's lock.
     let write = context.field(0, 27, 5);
     let address = context.get(7) as usize + write as usize * BLOCK_BYTES;
-    let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
+    // The block is pinned for the copy. Should the title free the ring meanwhile, the mixer
+    // may be the one that gives its memory back: rare (a ring freed while its voice plays) and
+    // no wait for a lock, only the allocator's own.
+    let out = if mixer {
+        try_heap_bytes(address as u32, BLOCK_BYTES)
+    } else {
+        heap_bytes(address as u32, BLOCK_BYTES)
+    };
+    let Some(mut out) = out else {
         return false;
     };
-    for pair in out.as_chunks_mut::<2>().0 {
+    let ring = if mixer {
+        match ring.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        }
+    } else {
+        lock(ring)
+    };
+    for pair in out.bytes_mut().as_chunks_mut::<2>().0 {
         let sample = voice.pcm.pop_front().unwrap_or(0);
         voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
         pair.copy_from_slice(&sample.to_le_bytes());
     }
     voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
     let write = (write + 1) % size;
-    let _ring = lock(ring);
     context.set_field(0, 27, 5, write);
     if write == context.field(9, 0, 5) {
         // Full: nothing more until the title advances its read block.
         context.set_field(1, 31, 1, 0);
     }
+    drop(ring);
     true
 }
 
 /// Decodes the next frame of the current input into `voice.pcm`; false
 /// when there is nothing left to decode.
 fn decode(context: Context, voice: &mut Voice) -> bool {
-    if voice.ended {
-        return false;
-    }
     let channels = context.channels();
     let mut current = context.field(4, 31, 1);
     let valid = context.field(0, 20, 2);
+    if valid != 0 && (voice.ended || voice.dry_since.is_some()) {
+        // Input came after the voice ran out of it: whether it was only waiting (the hold) or
+        // had ended, it goes on from the new input, and the "input invalid" it was told is
+        // taken back.
+        if voice.ended && !tuning().refill {
+            return false;
+        }
+        voice.dry_since = None;
+        voice.ended = false;
+        voice.trace.ended_ms = None;
+        voice.trace.stall_said = false;
+        if context.field(2, 26, 5) == INPUT_INVALID {
+            context.set_field(2, 26, 6, 0);
+        }
+    }
+    if voice.ended {
+        return false;
+    }
     if valid & (1 << current) == 0 {
         if valid & (1 << (1 - current)) == 0 {
-            // Out of input: the overlap tail, then nothing.
+            // Out of input. The title is told at once, and waits for more for the hold (its
+            // thread that gives the next buffer may be late under load); then the overlap
+            // tail, and nothing.
+            let hold = tuning().hold;
+            if !hold.is_zero() {
+                let since = *voice.dry_since.get_or_insert_with(|| {
+                    context.set_field(2, 26, 5, INPUT_INVALID);
+                    context.set_field(2, 31, 1, 1);
+                    Instant::now()
+                });
+                if since.elapsed() < hold {
+                    return false;
+                }
+                voice.dry_since = None;
+            }
             if let Some(decoder) = &mut voice.decoder {
                 let mut tail = Vec::new();
                 decoder.flush(&mut tail);
@@ -769,15 +969,20 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         0 => (context.get(5), context.field(0, 0, 12)),
         _ => (context.get(6), context.field(1, 0, 12)),
     };
-    let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+    // The input stays pinned until its frame is copied out: the title may free the buffer in
+    // that time (it is done with it once it sees it consumed), and the frame is read from it.
+    let Some(input) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
+    let data = input.bytes();
     let mut at = context.field(2, 0, 26) as usize;
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
-    let Some(frame) = xma::read_frame(data, at) else {
+    let frame = xma::read_frame_into(data, at, &mut voice.frame);
+    drop(input);
+    let Some(frame) = frame else {
         // This input is used up.
         context.set_field(0, 20 + current, 1, 0);
         return true;
@@ -788,13 +993,13 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     });
     let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+    if let Err(e) = decoder.decode(&voice.frame, frame.bits, &mut pcm) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
                 at,
                 bits = frame.bits,
-                head = ?&frame.data[..frame.data.len().min(8)],
+                head = ?&voice.frame[..voice.frame.len().min(8)],
                 %e,
                 "XMA frame: did not decode"
             );
@@ -907,8 +1112,9 @@ fn wake_decoder() {
                     loop {
                         let active = xma().pump(&mut busy);
                         let rested = Instant::now();
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono. With no voice
+                        // enabled the thread has nothing to be early for: a command wakes it.
+                        std::thread::park_timeout(std::time::Duration::from_millis(if active > 0 { 2 } else { 20 }));
                         if active > 0 {
                             let rest = rested.elapsed();
                             if rest >= LATE_REST {
@@ -1074,9 +1280,8 @@ extern "system" fn submit(
     data: *const c_void,
     notification: u32,
 ) -> HRESULT {
-    static SEEN: Mutex<u64> = Mutex::new(0);
-    if command < 64 && *lock(&SEEN) & 1 << command == 0 {
-        *lock(&SEEN) |= 1 << command;
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    if command < 64 && SEEN.fetch_or(1 << command, Ordering::Relaxed) & 1 << command == 0 {
         tracing::debug!(command, "audio coprocessor: first command of this kind");
     }
     let word = |at: usize| -> Option<u32> {
@@ -1113,10 +1318,19 @@ extern "system" fn submit(
         state.post(COMMAND_COMPLETED, &done);
     }
     if notification != 0
-        && let Some(word) = heap_unmap(notification)
+        && let Some(mut word) = heap_bytes(notification, size_of::<u32>())
     {
-        // SAFETY: a u32 in a heap block, which the title reads as volatile.
-        unsafe { word.cast::<u32>().write_volatile(1) };
+        let at = word.bytes_mut().as_mut_ptr().cast::<u32>();
+        // SAFETY: four bytes of a pinned heap block (the word no longer reaches past the
+        // block's end, where it once could), which the title reads as volatile; a volatile
+        // store needs the word aligned, and a word that is not gets a plain one.
+        unsafe {
+            if at.is_aligned() {
+                at.write_volatile(1);
+            } else {
+                at.write_unaligned(1);
+            }
+        }
     }
     S_OK
 }
@@ -1176,5 +1390,211 @@ pub(crate) fn module() -> HleModule {
             hle_export!(ApuMapApuAddress),
             hle_export!(ApuMapVirtualAddress),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bit_the_title_sets_is_not_written_back_clear_by_the_decoders_field() {
+        let mut words = [0u32; 16];
+        let base = words.as_mut_ptr() as usize;
+        let done = AtomicU32::new(0);
+        // SAFETY: the context's word 0; both sides use atomic operations on it.
+        let cell = unsafe { AtomicU32::from_ptr(base as *mut u32) };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // The decoder's own field (the write block), changing until the title is done.
+                let context = Context(base as *mut u32);
+                let mut round = 0;
+                while done.load(Ordering::Acquire) == 0 {
+                    context.set_field(0, 27, 5, round & 31);
+                    round += 1;
+                }
+            });
+            // The title raises one bit at a time, the lowest twenty (the input's size).
+            for bit in 0..20 {
+                for _ in 0..2_000 {
+                    std::hint::spin_loop();
+                }
+                cell.fetch_or(1 << bit, Ordering::AcqRel);
+            }
+            done.store(1, Ordering::Release);
+        });
+        assert_eq!(cell.load(Ordering::Acquire) & 0xF_FFFF, 0xF_FFFF);
+    }
+
+    #[test]
+    fn the_audio_heap_gives_out_separate_ranges_and_takes_them_back_whole() {
+        let mut heap = Heap {
+            blocks: BTreeMap::new(),
+            by_apu: BTreeMap::new(),
+            free: BTreeMap::new(),
+            created: false,
+        };
+        let a = heap.take(0x1000, 256).unwrap();
+        let b = heap.take(0x2000, 256).unwrap();
+        assert!(a + 0x1000 <= b || b + 0x2000 <= a);
+        heap.give_back(a, a + 0x1000);
+        heap.give_back(b, b + 0x2000);
+        // Everything given back is one range again, from the base to the end.
+        assert_eq!(heap.free.len(), 1);
+        assert_eq!(heap.free.get(&APU_BASE), Some(&u32::MAX));
+    }
+
+    #[test]
+    fn a_block_freed_while_it_is_read_stays_allocated_until_the_reader_lets_go() {
+        let (ptr, apu) = heap_alloc(64, 16).expect("heap");
+        // SAFETY: the block was just allocated with 64 bytes, and nothing else knows it.
+        unsafe { std::ptr::write_bytes(ptr, 0x5a, 64) };
+        let mut pinned = heap_bytes(apu, 64).expect("mapped");
+        // The title frees it in the middle of the decoder's copy.
+        heap_free(ptr);
+        // (By host address: the tests share one heap, and another may already have been given
+        // the device range.)
+        assert!(!lock(&HEAP).blocks.contains_key(&(ptr as usize)), "unmapped at once");
+        assert_eq!(Arc::strong_count(&pinned._block), 1, "the pin is the last owner");
+        assert!(pinned.bytes().iter().all(|&b| b == 0x5a), "the memory is still there");
+        // A write that lands after the free goes into memory nobody else has: a block given
+        // out now is new memory, zeroed, even if it gets the same device range.
+        let (again, again_apu) = heap_alloc(64, 16).expect("heap");
+        pinned.bytes_mut().fill(0xee);
+        let fresh = heap_bytes(again_apu, 64).expect("mapped");
+        assert!(fresh.bytes().iter().all(|&b| b == 0));
+        drop((pinned, fresh));
+        heap_free(again);
+    }
+
+    #[test]
+    fn a_range_that_runs_past_its_block_is_not_given() {
+        let (ptr, apu) = heap_alloc(64, 16).expect("heap");
+        assert!(heap_bytes(apu + 60, 4).is_some());
+        assert!(heap_bytes(apu + 61, 4).is_none());
+        assert!(heap_bytes(apu, usize::MAX).is_none(), "no overflow on a huge length");
+        heap_free(ptr);
+    }
+
+    /// A context of `blocks` output blocks at 48 kHz mono whose ring is memory of the audio heap
+    /// (kept for the process: the tests share one heap), with "writable" set.
+    fn ring_context(words: &mut [u32; 16], blocks: u32) -> (Context, usize) {
+        let (ptr, apu) = heap_alloc(blocks as usize * BLOCK_BYTES, 256).expect("heap");
+        words[0] = blocks << 22;
+        words[1] = (3 << 27) | (1 << 31);
+        words[7] = apu;
+        (Context(words.as_mut_ptr()), ptr as usize)
+    }
+
+    fn voice_with(samples: impl IntoIterator<Item = i16>) -> Voice {
+        Voice {
+            decoder: None,
+            pcm: samples.into_iter().collect(),
+            dry_since: None,
+            skip: 0,
+            ended: false,
+            trace: Trace {
+                since: Instant::now(),
+                produced: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+                stall_said: false,
+            },
+            frame: Vec::new(),
+        }
+    }
+
+    fn block_at(ring: usize, block: usize) -> Vec<i16> {
+        // SAFETY: inside the ring `ring_context` allocated, which nothing frees.
+        let bytes = unsafe { std::slice::from_raw_parts((ring + block * BLOCK_BYTES) as *const u8, BLOCK_BYTES) };
+        bytes.chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect()
+    }
+
+    #[test]
+    fn a_block_of_decoded_samples_goes_to_the_ring_and_moves_the_write_block_on() {
+        let mut words = [0u32; 16];
+        let (context, ring) = ring_context(&mut words, 4);
+        let mut voice = voice_with((1..=200).map(|n| n as i16));
+        let taken = Mutex::new(Taken::default());
+        assert!(write_block(context, &mut voice, &taken, false));
+        assert_eq!(block_at(ring, 0), (1..=128).map(|n| n as i16).collect::<Vec<_>>());
+        assert_eq!(context.field(0, 27, 5), 1);
+        assert_eq!(voice.pcm.len(), 72);
+        assert_eq!(context.field(1, 31, 1), 1, "room left");
+    }
+
+    #[test]
+    fn a_tail_shorter_than_a_block_waits_for_more_samples_until_the_input_has_ended() {
+        let mut words = [0u32; 16];
+        let (context, ring) = ring_context(&mut words, 4);
+        let mut voice = voice_with((1..=50).map(|n| n as i16));
+        let taken = Mutex::new(Taken::default());
+        assert!(!write_block(context, &mut voice, &taken, false), "no gap of silence in a block");
+        assert_eq!(context.field(0, 27, 5), 0);
+        voice.ended = true;
+        assert!(write_block(context, &mut voice, &taken, false));
+        let block = block_at(ring, 0);
+        assert_eq!(&block[..50], &(1..=50).map(|n| n as i16).collect::<Vec<_>>()[..]);
+        assert!(block[50..].iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn a_full_ring_takes_no_more_blocks_and_says_so() {
+        let mut words = [0u32; 16];
+        let (context, _) = ring_context(&mut words, 2);
+        let mut voice = voice_with(std::iter::repeat_n(7i16, 1000));
+        let taken = Mutex::new(Taken::default());
+        assert!(write_block(context, &mut voice, &taken, false));
+        assert!(write_block(context, &mut voice, &taken, false));
+        assert_eq!(context.field(1, 31, 1), 0, "not writable: the write block met the read block");
+        assert!(!write_block(context, &mut voice, &taken, false));
+    }
+
+    #[test]
+    fn the_mixer_does_not_wait_for_the_heap_or_the_ring() {
+        let mut words = [0u32; 16];
+        let (context, _) = ring_context(&mut words, 4);
+        let mut voice = voice_with(std::iter::repeat_n(7i16, 1000));
+        let taken = Mutex::new(Taken::default());
+        {
+            let _heap = HEAP.lock().unwrap();
+            assert!(!write_block(context, &mut voice, &taken, true));
+        }
+        {
+            let _ring = taken.lock().unwrap();
+            assert!(!write_block(context, &mut voice, &taken, true));
+        }
+        assert_eq!(voice.pcm.len(), 1000, "nothing was taken from the samples");
+        assert!(write_block(context, &mut voice, &taken, true));
+    }
+
+    #[test]
+    fn input_that_runs_out_is_waited_for_and_input_that_comes_late_goes_on() {
+        let mut words = [0u32; 16];
+        let (context, _) = ring_context(&mut words, 4);
+        let mut voice = voice_with([]);
+        // No valid input at all: the title is told at once, the voice has not ended.
+        assert!(!decode(context, &mut voice));
+        assert!(!voice.ended && voice.dry_since.is_some());
+        assert_eq!(context.field(2, 26, 5), INPUT_INVALID);
+        // New input comes within the hold: the voice goes on and the error is taken back.
+        context.set_field(0, 20, 2, 1);
+        decode(context, &mut voice);
+        assert!(voice.dry_since.is_none() && !voice.ended);
+        assert_eq!(context.field(2, 26, 5), 0);
+        // The hold passes with none: the voice ends, as it always did after its input.
+        context.set_field(0, 20, 2, 0);
+        assert!(!decode(context, &mut voice));
+        voice.dry_since = Some(Instant::now() - std::time::Duration::from_secs(5));
+        assert!(!decode(context, &mut voice));
+        assert!(voice.ended);
+        assert_eq!(context.field(2, 26, 5), INPUT_INVALID);
+        // Input after the end starts the voice again.
+        context.set_field(0, 20, 2, 1);
+        decode(context, &mut voice);
+        assert!(!voice.ended);
+        assert_eq!(context.field(2, 26, 5), 0);
     }
 }

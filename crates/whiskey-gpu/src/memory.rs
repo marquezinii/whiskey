@@ -549,6 +549,16 @@ pub(crate) fn report(frames: f64) {
     );
 }
 
+/// The title destroyed the heap whose host heap is `host`
+/// (`crate::descriptor`'s `Heap` drop): its run goes with it. Runs are kept
+/// by the host heap's address, and a heap made later at the same address
+/// would otherwise take the old run's first slot as its own, which a
+/// smaller heap may not have.
+pub(crate) fn forget_heap(host: &HostHeap) {
+    let gone = memory().as_mut().and_then(|m| m.heaps.remove(&(std::ptr::from_ref(host) as usize)));
+    drop(gone);
+}
+
 /// Before a draw whose shader reads title memory by address: what its
 /// root arguments name gets its copies (`addresses`: its root views;
 /// `constants`: its root constants, see the module), every numbered copy

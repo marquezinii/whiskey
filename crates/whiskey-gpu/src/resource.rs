@@ -422,6 +422,61 @@ pub(crate) fn twin_resource<'a>(
     twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
 }
 
+/// The subresources, by index, that a barrier's range `sub` names in a
+/// texture of `shape` (mips, slices, planes), none outside it. The range is
+/// `[first mip, mips, first slice, slices, first plane, planes]`, a count of
+/// `u32::MAX` being all that remain past the first; a mip count of 0 names
+/// one subresource, `sub[0]`, by its index (`u32::MAX`: every one). The
+/// ends are summed saturating: added plainly, all that remain past a first
+/// mip or slice above 0 wrapped, and the range named nothing or the wrong
+/// subresources.
+///
+/// An iterator, not a list: barriers are recorded on the hot path, and a
+/// list made for each one was an allocation per barrier.
+pub(crate) fn subresources_named(sub: [u32; 6], shape: [u32; 3]) -> impl Iterator<Item = u32> {
+    let [mips, slices, planes] = shape;
+    let count = mips.checked_mul(slices).and_then(|n| n.checked_mul(planes));
+    let end = |first: u32, n: u32, most: u32| first.saturating_add(n).min(most);
+    // One index (or every one) by itself, or a box of mips, slices and planes.
+    let (single, boxed) = match count {
+        None => (0..0, None),
+        Some(count) if sub[1] == 0 => match sub[0] {
+            u32::MAX => (0..count, None),
+            index if index < count => (index..index + 1, None),
+            _ => (0..0, None),
+        },
+        Some(_) => (
+            0..0,
+            Some((sub[4]..end(sub[4], sub[5], planes), sub[2]..end(sub[2], sub[3], slices), sub[0]..end(sub[0], sub[1], mips))),
+        ),
+    };
+    let boxed = boxed.into_iter().flat_map(move |(planes_in, slices_in, mips_in)| {
+        planes_in.flat_map(move |plane| {
+            let mips_in = mips_in.clone();
+            slices_in.clone().flat_map(move |slice| mips_in.clone().map(move |mip| mip + slice * mips + plane * mips * slices))
+        })
+    });
+    single.chain(boxed)
+}
+
+#[cfg(test)]
+#[test]
+fn a_barrier_range_names_only_subresources_of_its_texture() {
+    // 4 mips, 3 slices, 1 plane.
+    let shape = [4, 3, 1];
+    assert_eq!(subresources_named([1, 2, 1, 2, 0, 1], shape).collect::<Vec<_>>(), [5, 6, 9, 10]);
+    // All that remain past a first mip or slice above 0.
+    assert_eq!(subresources_named([1, u32::MAX, 0, 1, 0, 1], shape).collect::<Vec<_>>(), [1, 2, 3]);
+    assert_eq!(subresources_named([0, 1, 1, u32::MAX, 0, 1], shape).collect::<Vec<_>>(), [4, 8]);
+    assert_eq!(subresources_named([3, u32::MAX, 2, u32::MAX, 0, u32::MAX], shape).collect::<Vec<_>>(), [11]);
+    // One by its index, inside the texture or not, and every one.
+    assert_eq!(subresources_named([11, 0, 0, 0, 0, 0], shape).collect::<Vec<_>>(), [11]);
+    assert!(subresources_named([12, 0, 0, 0, 0, 0], shape).collect::<Vec<_>>().is_empty());
+    assert_eq!(subresources_named([u32::MAX, 0, 0, 0, 0, 0], shape).collect::<Vec<_>>().len(), 12);
+    // A second plane's subresources follow the first's.
+    assert_eq!(subresources_named([0, 1, 0, 1, 1, 1], [2, 2, 2]).collect::<Vec<_>>(), [4]);
+}
+
 /// The texture of the twin of the depth plane of `this`, a depth texture
 /// with a stencil plane, for the unordered access views of that plane.
 pub(crate) fn twin_plane_resource<'a>(
@@ -832,14 +887,59 @@ pub(crate) extern "system" fn allocation_info(
     out
 }
 
-/// The newer description: the plain one, then a sampler feedback mip
-/// region (width, height, depth).
+/// The newer description (`D3D12_RESOURCE_DESC1`): the plain one's fields,
+/// then a sampler feedback mip region (width, height, depth) right after
+/// its flags, at 52, where the plain one ends in 4 bytes of padding: 64
+/// bytes, not the 72 a plain description and the region after it would
+/// take. Read as 72, every description after the first was read 8 bytes
+/// further on each time, and the last ran past what the title passed.
+/// (Kestrel-Next ef166ce and a sibling layer found it.)
 #[repr(C)]
 pub(crate) struct ResourceDesc1 {
-    desc: ResourceDesc,
+    // (Read through `desc`, never by name: they are here for the layout.)
+    #[allow(dead_code)]
+    fields: [u64; 6],
+    #[allow(dead_code)]
+    flags: u32,
+    #[allow(dead_code)]
     mip_region: [u32; 3],
 }
-const _: () = assert!(size_of::<ResourceDesc1>() == 72);
+const _: () = assert!(size_of::<ResourceDesc1>() == 64);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc1, mip_region) == 52);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc, flags) == std::mem::offset_of!(ResourceDesc1, flags));
+const _: () = assert!(align_of::<ResourceDesc1>() == align_of::<ResourceDesc>());
+
+impl ResourceDesc1 {
+    /// Its plain description.
+    fn desc(&self) -> &ResourceDesc {
+        // SAFETY: the fields of a plain description are its first 52 bytes,
+        // in the same layout (asserted above), and the 4 bytes of padding a
+        // plain one ends with lie inside it (the mip region's width), so a
+        // plain description's 56 bytes at its start are its own, at the same
+        // alignment.
+        unsafe { &*(self as *const ResourceDesc1).cast::<ResourceDesc>() }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn newer_descriptions_are_read_64_bytes_apart() {
+    // Two descriptions as the title lays them out: words of 4 bytes, the
+    // width at 16, the flags at 48 and the mip region from 52.
+    let mut words = [0u32; 32];
+    for (i, width) in [(0, 4096u32), (16, 256)] {
+        words[i] = 1; // a buffer
+        words[i + 4] = width;
+        words[i + 12] = 0x4; // unordered access
+        words[i + 13] = 0xdead;
+    }
+    // SAFETY: 128 bytes, 8-aligned below, are two descriptions of 64.
+    let aligned: [u64; 16] = unsafe { std::mem::transmute(words) };
+    // SAFETY: as above.
+    let descs = unsafe { std::slice::from_raw_parts(aligned.as_ptr().cast::<ResourceDesc1>(), 2) };
+    let read: Vec<(u64, u32)> = descs.iter().map(|d| (d.desc().width, d.desc().flags())).collect();
+    assert_eq!(read, [(4096, 0x4), (256, 0x4)]);
+}
 
 /// Where one resource goes in [`allocation_info2`]'s placement.
 #[repr(C)]
@@ -865,7 +965,7 @@ pub(crate) extern "system" fn allocation_info2(
         // SAFETY: the title passes `count` descriptions.
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
-    let total = place(descs.iter().map(|d| &d.desc), |i, info| {
+    let total = place(descs.iter().map(ResourceDesc1::desc), |i, info| {
         if !each.is_null() {
             // SAFETY: the title passes room for `count` entries.
             unsafe { each.add(i).write(info) };
@@ -1163,6 +1263,10 @@ pub(crate) struct HostTexture {
     /// in, which holds the views' reads and the copies out of it). None
     /// for a title texture's host copy.
     rest: Option<u32>,
+    /// Placed in the alias pool's heap, told only where
+    /// `WHISKEY_POOL_ZEROS=1` asks (`crate::barriers::zeros_on`): its
+    /// memory may hold what another member wrote ([`HostTexture::pooled`]).
+    pooled: bool,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -1584,6 +1688,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let mut host = HostTexture::new(texture, layout);
         host.filled = fills(&r.desc);
+        host.pooled =
+            crate::barriers::zeros_on() && crate::poolheap::in_heap(&host.texture) && crate::poolheap::shares(at);
         if !casts.is_empty() {
             use crate::formatviews::{N, add};
             add(N::Made, 1);
@@ -1886,7 +1992,15 @@ impl HostTexture {
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
+            pooled: false,
         }
+    }
+
+    /// Whether it lies in the alias pool's heap, where what another member
+    /// last wrote is in its memory until it is written (told only with
+    /// `WHISKEY_POOL_ZEROS=1`: `crate::barriers::zeros_on`).
+    pub(crate) fn pooled(&self) -> bool {
+        self.pooled
     }
 
     /// A texture of the layer's own that rests in legacy state `rest`
@@ -1937,23 +2051,19 @@ impl HostTexture {
             layouts.each.clear();
             return;
         }
+        let mut named = subresources_named(sub, self.shape).peekable();
+        if named.peek().is_none() {
+            return;
+        }
         if layouts.each.is_empty() {
             if layouts.all == layout {
                 return;
             }
             layouts.each = vec![layouts.all; (mips * slices * planes) as usize];
         }
-        if sub[1] == 0 {
-            if let Some(l) = layouts.each.get_mut(sub[0] as usize) {
+        for index in named {
+            if let Some(l) = layouts.each.get_mut(index as usize) {
                 *l = layout;
-            }
-        } else {
-            for plane in sub[4]..(sub[4] + sub[5]).min(planes) {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
-                        layouts.each[(mip + slice * mips + plane * mips * slices) as usize] = layout;
-                    }
-                }
             }
         }
         if layouts.each.iter().all(|&l| l == layout) {
@@ -2294,6 +2404,10 @@ fn host_texture(
             match (made, texture.take()) {
                 (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap) => {
                     pooled.set(true);
+                    // (Only here: this is the texture returned.)
+                    if crate::poolheap::init_on() {
+                        crate::poolheap::to_init(&t, state);
+                    }
                     return Ok(Some(t));
                 }
                 (made, _) => {
@@ -3027,13 +3141,18 @@ static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// The placed textures asked for with filler words set, as asked
-/// (address and description): for [`PLACED_TWINS`].
+/// (address and description): for [`PLACED_TWINS`]. A diagnostics build's
+/// only: the filler is whatever the title's stack held, so each new value
+/// at an address is an entry, never taken out, and in every build that was
+/// memory and a second lock at each view made for a count no line says.
+#[cfg(feature = "diagnostics")]
 static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Placed textures asked for a second time with other filler words in
 /// their description: each was a second resource and host copy before the
 /// filler was left out of the key ([`texture_at`]).
+#[cfg(feature = "diagnostics")]
 static PLACED_TWINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// See [`PLACED_TWINS`]. Read by the memory line (`crate::copystat`).
@@ -3109,12 +3228,14 @@ pub(crate) fn first_mip(view: &[u32]) -> u32 {
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    #[cfg(feature = "diagnostics")]
     let raw = *desc;
     let key = placed_desc_key(desc);
     let desc = &key;
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`).
+    #[cfg(feature = "diagnostics")]
     if raw != key {
         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
         if seen.insert((address, raw)) {

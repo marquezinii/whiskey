@@ -162,15 +162,35 @@ fn hook(hwnd: HWND) {
     }
 }
 
+/// Whether `message` closes the title: a user's close (close button, Alt+F4,
+/// window or taskbar menu), or a WM_CLOSE sent straight to the window the
+/// picture is shown in (`presenting`). That one went on to the title's
+/// procedure, which may destroy the window while the title goes on
+/// drawing: the title was not suspended, and the compiled host pipelines
+/// were not kept for the next run ([`end`]). A console title never sees
+/// either.
+fn close_requested(message: u32, wparam: WPARAM, presenting: bool) -> bool {
+    (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize)
+        || (message == wm::WM_CLOSE && presenting)
+}
+
+#[test]
+fn a_close_ends_the_title_from_the_picture_s_window_alone() {
+    assert!(close_requested(wm::WM_CLOSE, 0, true));
+    assert!(!close_requested(wm::WM_CLOSE, 0, false));
+    assert!(close_requested(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize | 2, false));
+    assert!(!close_requested(wm::WM_SYSCOMMAND, wm::SC_MOVE as usize, true));
+    assert!(!close_requested(wm::WM_DESTROY, 0, true));
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+    let presenting = message == wm::WM_CLOSE && whiskey_gpu::is_presentation_window(hwnd as usize);
+    if close_requested(message, wparam, presenting) {
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
@@ -302,6 +322,8 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     whiskey_gpu::pipeline::save_pipeline_cache();
+    // The save a suspended title made may still be being written (a hard disk).
+    super::xgamesave::flush_saves();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

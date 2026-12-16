@@ -70,6 +70,35 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
+
+/// A reference of the layer's own to a fence, for a signal or a wait that
+/// waits its turn (a queue's held ones, a signal behind the flights in the
+/// air): the title may release the fence before the turn comes, and the
+/// fence then has to be there still for the value to be read or set.
+pub(crate) struct FenceRef(usize);
+
+impl FenceRef {
+    /// A new reference to `this`, a live fence of ours.
+    pub(crate) fn retain(this: This) -> Self {
+        object::add_ref(this);
+        Self(this as usize)
+    }
+
+    pub(crate) fn this(&self) -> This {
+        self.0 as This
+    }
+
+    /// The fence's address, for reports.
+    pub(crate) fn address(&self) -> usize {
+        self.0
+    }
+}
+
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        release(self.this());
+    }
+}
 /// The title's call: the value.
 extern "system" fn completed(this: This) -> u64 {
     let _zone = whiskey_tracy::zone_fine!("fence: completed value");
@@ -82,7 +111,18 @@ pub(crate) fn value(this: This) -> u64 {
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let _zone = whiskey_tracy::zone!("fence: SetEventOnCompletion");
     let fence = fence(this);
+    // A value already reached needs no place on the list: the event is set
+    // at once, without the lock every signal of this fence takes. On a miss
+    // it is read again under the lock, which `set` stores it under.
+    if fence.value.load(Ordering::Acquire) >= value {
+        if !event.is_null() {
+            set_event(event as usize);
+        }
+        return S_OK;
+    }
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    // Looked at again under the lock: a move between the two looks sets
+    // only the events it finds waiting.
     if fence.value.load(Ordering::Acquire) >= value {
         if !event.is_null() {
             set_event(event as usize);

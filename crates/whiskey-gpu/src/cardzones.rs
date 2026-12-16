@@ -103,10 +103,10 @@ use windows::core::Interface;
 pub(crate) const START: &str = "list start, before a draw or dispatch";
 
 /// Whether the card's time is summed by what ran (`WHISKEY_CARD_TIMES`
-/// set and not 0).
+/// on).
 pub(crate) fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("WHISKEY_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+    *ON.get_or_init(|| crate::perf_flags::switch("WHISKEY_CARD_TIMES", false))
 }
 
 /// Whether lists take timestamps at all in this run.

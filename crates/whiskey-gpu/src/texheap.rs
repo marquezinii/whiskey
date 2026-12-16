@@ -45,7 +45,13 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
-    fn whiskey_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn whiskey_d3d12ma_create(
+        device: *mut c_void,
+        adapter: *mut c_void,
+        block: u64,
+        fit: i32,
+        heaps: *mut *mut c_void,
+    ) -> HRESULT;
     fn whiskey_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -75,9 +81,21 @@ unsafe impl Sync for Allocator {}
 
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 
+/// Whether a piece is cut from the free range of a heap nearest its size (the allocator's
+/// smallest-memory strategy, `d3d12ma/shim.cpp` has why), so that free space is left in large
+/// ranges for the large textures. By default where the card is short of room (`short_of_room`;
+/// the walk of the free ranges is paid for each texture placed, which a card with room need not
+/// pay); `WHISKEY_TEXHEAP_FIT=1` on any card, `0` on none. For a value of that variable (`None`:
+/// not set). The idea is DarlingLucia's `texheap_fit` (Praisser/DarlingLucia, commit b9bae8ef,
+/// GPL-3.0).
+fn fit_wanted(value: Option<&str>, short_of_room: bool) -> bool {
+    whiskey_core::switch::switch_said(value).unwrap_or(short_of_room)
+}
+
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
+            let fit = fit_wanted(std::env::var("WHISKEY_TEXHEAP_FIT").ok().as_deref(), crate::cardmem::short_of_room());
             // SAFETY: plain queries and object creation; the allocator
             // holds the device and the adapter it is given.
             let made = unsafe {
@@ -85,7 +103,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    whiskey_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    whiskey_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, fit.into(), &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
@@ -93,7 +111,8 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                 Ok(allocator) => {
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
-                         layer's pools, a heap made while the card's budget allows",
+                         layer's pools, a heap made while the card's budget allows; pieces cut from the free \
+                         range nearest their size: {fit} (WHISKEY_TEXHEAP_FIT)",
                         BLOCK >> 20
                     );
                     Some(allocator)
@@ -188,4 +207,19 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         whiskey_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_wanted;
+
+    #[test]
+    fn pieces_are_cut_nearest_their_size_where_the_card_is_short_of_room_unless_the_switch_says_otherwise() {
+        assert!(fit_wanted(None, true));
+        assert!(!fit_wanted(None, false));
+        assert!(!fit_wanted(Some(""), false));
+        assert!(fit_wanted(Some("1"), false));
+        assert!(!fit_wanted(Some("0"), true));
+        assert!(!fit_wanted(Some(" 0\n"), true));
+    }
 }

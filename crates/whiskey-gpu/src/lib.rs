@@ -33,7 +33,7 @@ mod heaps;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
-mod poolheap;
+pub mod poolheap;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -68,7 +68,9 @@ mod copystat;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod drawruns;
 mod driverthreads;
+mod emptywork;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -85,11 +87,15 @@ mod loopreport;
 pub mod object;
 pub mod overlay;
 mod perf_flags;
+mod menu_words;
 pub mod pipeline;
 mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+/// The record of failures: the last seconds of what was sent to the card, written out when
+/// something fails.
+pub mod record;
 pub mod reflex;
 pub mod streamline;
 pub mod regions;
@@ -106,6 +112,7 @@ mod memory;
 mod mip_bias;
 mod shadow;
 mod safecopy;
+mod spread;
 mod staging;
 #[cfg(feature = "diagnostics")]
 mod nullviews;
@@ -131,7 +138,10 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, window_input};
+pub use host::{
+    alt_enter, is_presentation_window, on_every_report, on_failure, on_frame_thread, on_report, on_window_input,
+    window_input,
+};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`whiskey-hle` xmem): `f`, a call

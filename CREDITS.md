@@ -14,7 +14,7 @@ the libraries' download, the transfer from an earlier install, the saves' import
 
 Yotikz's layer is built on **larp** (its commit 67a25de, 2026-12-05), itself a modified
 [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its contributors. Thank you to
-them, and to everyone larp names:
+them, and to everyone those projects name:
 
 - **VIctory** by Marvisak and its contributors: the base of everything here.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors (GPL-2.0-only): a reference
@@ -35,16 +35,85 @@ Each ported file says where it came from, at its top.
   releases and open pull requests by its contributors (the staging slots of exited threads, unset
   root views, the stream pager's count, the heaps' list, a pipeline's first bind, the fed heap's
   12-byte views, the shader cache on a full disk, the final gather at 4K, the pieces' free runs,
-  the relay, and others); each commit names its origin.
+  the relay, and others); each commit names its origin. Also comforts from its open pull
+  requests, written anew: prompts a held key no longer pulls back (2680), the watchdog fed while
+  no frame begins (2983), the cursor hidden while a pad is played (2743), the vibration that
+  follows the device in use (2767), A/B and X/Y swapped (2733) and the eased stick (2812), other
+  hosts' pipeline sets let go of (2607), and the note on Defender's exclusions (3017). Also the
+  design of the XMA decoder's lead, hold and refill and of the Opus and convolution work on
+  threads of their own (VODKA at
+  commit 926b76c), the heaps of 4 MiB for ray tracing's and
+  geometry's chunks (pull request 2457 by Arkenoz) and
+  the DLSS feature let go before its replacement is made (pull request 1666), and the back
+  buffers' block sized for a 4K output as well, so a Series S at 4K starts (commit 926b76c).
 - **[Beer-by-Foxhound](https://github.com/readmet3xt-lab/Beer-by-Foxhound)** by readmet3xt-lab
   (GPL-3.0), through VODKA: DXGI's Alt+Enter turned off on every factory, and undone.
-- **[larp](https://github.com/larpcity/larp)** by larpcity and its contributors (GPL-3.0): the
-  recording threads' priority and the per-thread cache of the tracked cells; the game saves'
-  recovery and checks, the async calls' race fixes, the title memory's fixes and its low 4 GiB
-  cushion, the BC7 dictionary reading of BCPack (there from cool_fox), the recording threads'
-  all-or-nothing install, the audio mix's lock, the view finish job's guard, the range
-  allocator's lock (there from Victory-xmem, by vMohammad24), the larger alias pool, the in-place
-  monitorx/mwaitx and insertq patches, and the mip reads dropped with their queue.
+- **[DarlingLucia](https://github.com/Praisser/DarlingLucia)** by Praisser and its contributors
+  (GPL-3.0): the placed buffers' heaps that try to grow again after running out of memory
+  (commit ffa230a, written there with Claude), the pool of the lists' constants buffers on the
+  card (pull request 17) and the allocator's smallest-memory strategy for the streamed
+  textures' heaps (commit b9bae8e).
+- **larp** and its contributors (GPL-3.0): fixes from its later commits, ported; each ported file
+  names its commit.
+- **larp-amd** and its contributors (GPL-3.0): fixes from its pull requests, ported by hand; each
+  ported file names its pull request.
+- **[Palmline](https://github.com/DismalWraps/Palmline)** by DismalWraps (GPL-3.0-or-later):
+  ray tracing's top level keeping its bottom levels until the rebuild has run (7ad8a13), view
+  heaps let go only once the card is done with them (0c811d1 and 7ad8a13; on Intel there from
+  MaxiMaster3557's cnf-palmline-arc-b580 1474ba18), the translator's and the pipelines' panics
+  caught, the order of a fence's two looks and the DirectStorage submit's wake (4a19e63), a geometry
+  chunk's unmapping waited for by the copy queue (47b8ec9), and ray tracing's idle chunks kept mapped
+  while their buffer lives (c4a53e6, from JLVI's f2c707c, GPL-3.0-or-later).
+- **[Kestrel-Next](https://github.com/niansi12580/kestrel-next)** by niansi12580
+  (GPL-3.0-or-later): heaps left wholly free given back under pressure (v0.20.2, 1ac5261), upload
+  arenas let go after idling (7ec5c04), and a placed buffer without private data giving its
+  piece back (620e832), and the newer resource descriptions read 64
+  bytes apart (the idea of ef166ce).
+- **[vodka-rdna](https://github.com/VGLALALA/vodka-rdna)** by VGLALALA (GPL-3.0): empty card
+  heaps trimmed past the budget (9cd83d0), the ray query's result read only after a hit (pull
+  request 13), and a DirectStorage read refused for want of a resource tried again (pull request 26).
+- **[clancy-larp](https://github.com/ka1qux/clancy-larp)** by ka1qux (GPL-3.0-or-later): the
+  barriers' subresources and kept textures (f903b8d, df5c08d), a full card heap refused at once
+  (8ae3a24, 36f87af), title memory asks across the pieces' range (cfb21b3), XMA's copy by bytes
+  (593f44f), the mips' work outside their lock (da609f0, c754804), Reflex's present start
+  through Streamline (pull request 911), the small stream category's budget (a5c6a46), the
+  shader translator's f16 interpolation (9558442), negative TMin (30554cf) and the colour exports
+  cleaned on request (a6bc3e5, 086493f), ray tracing's frame stability (14b3133, fda86e8,
+  520ef39), the rectangle's f16 vertex (2554a87), the alias pool's own memory,
+  start, shared bytes and clear (4a46881, adae0ed, 6944a2d, 848fdc1, af2b98c, 524e4fe), and the
+  index of the title's reservations (1e7e961), unfilled indirect records run empty and the mesh
+  dispatch's limit (2ad6d02), the low cushion taken first (ae68371), a loaded texture's rows read as
+  placed (9149bb6), and the chunk's unmapping (0149d09).
+- **smoothlarp** and its contributors (GPL-3.0-or-later): fixes from its commits, ported; each
+  ported file names its commit.
+- **VIctory Bogdy** and its contributors (GPL-3.0-or-later): fixes from its releases and pull
+  requests, ported; each ported file names its origin.
+- **[yotikz](https://github.com/Kosko4578/yotikz)** by Kosko4578, after the import
+  (GPL-3.0-or-later): ray tracing's decode passes waiting for the title's writes (0846d64).
+- **[Porto](https://github.com/moesuito-dev/porto-releases)** by moesuito-dev
+  (GPL-3.0-or-later, published as binaries): ideas from its notes (DIFFERENCES.md, 0.1.x),
+  written here anew without its code: ray tracing's frees held until the card is done, a record
+  of failures beside the crash log, the queues' progress when the card stops, a game file that
+  will not open tried again, and saves on a hard disk written by a thread of their own.
+- **VODKA**, this round's too: the alias pool's overlap limit and the shore's pair (pull
+  requests 443 and 2209), the upscaler's secondary bias (1099), the Focus view's targets apart
+  (2434), the cube map's lowest level and dual-source blending (1498), a branch on a negated
+  condition (1158), the reverb's silent partitions (2866) and the index of the title's
+  reservations (3089).
+- **[fast-bcpack](https://crates.io/crates/fast-bcpack)** 0.2.0 by Sergey Aksenov (MIT OR
+  Apache-2.0), used as a library: BCPack decoded in front of our own decoder. It carries code
+  under MIT from bcpack-rs by Ahmet Dedeler, Microsoft's silicon-rans, Xbox2Windows, gta6x and
+  bcdec, whose notices it keeps.
+
+- **The wet weathers' rain**, written anew from ideas, no code taken (the addresses and the
+  instruction bytes it checks for the game's build are facts from Palmline's and VODKA's tables,
+  sov87's in turn): KetcappDev's
+  [Larp Universal Rain Fix](https://github.com/KetcappDev/Larp-Universal-Rain-Fix) (MIT), as
+  Enlil's rain fix and VODKA's `rain.rs` (kGierek's pull request 2326, GPL-3.0-or-later) carry it:
+  the game's own rainy presets for the wet weather types and the falling rain's intensity set
+  while they rain. The account of what holds the game's weather, and of why it stays stuck, is
+  that of [sov87/larp-weather-fix](https://github.com/sov87/larp-weather-fix)
+  (GPL-3.0-or-later), which VODKA, Palmline and clancy carry; their changes to the schedule were not taken.
 
 ## What Whiskey adds
 

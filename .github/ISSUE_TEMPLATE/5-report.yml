@@ -36,7 +36,7 @@ body:
     attributes:
       label: Whiskey release or commit
       description: The launcher shows it at the bottom left, and on its System page.
-      placeholder: v0.1.0
+      placeholder: v0.2.0
     validations:
       required: true
   - type: textarea

@@ -21,13 +21,13 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Rust toolchain (the version rust-toolchain.toml pins)
         run: rustup show
 
       - name: Cache cargo and the build
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -39,15 +39,29 @@ jobs:
       - name: Build the layer and the app
         run: cargo build --locked -p whiskey -p whiskey-launcher
 
+      # The pure tests: the runner has no graphics card, pad or speakers, and these make no
+      # device and open none.
       - name: Tests that need no graphics card
-        run: cargo test --locked -p whiskey-launcher -p whiskey-core
+        run: cargo test --locked -p whiskey-launcher -p whiskey-core -p whiskey-game -p whiskey-formats -p whiskey
+
+      # `--lib` names every package of its call, so the libraries it is for have their own step
+      # (and the translator here is built without `host`, which the program asks for). Three
+      # tests of the F9 panel read the card's memory, which makes the host device: left out.
+      # The translator's tests check what they emit with dxil.dll where it is found, and go on
+      # without it.
+      - name: The layer's library tests that need no graphics card
+        run: >-
+          cargo test --locked -p whiskey-gpu -p whiskey-hle -p whiskey-shader --lib --
+          --skip overlay::perf::tests::the_compact_panel_is_short_and_the_detailed_one_says_more
+          --skip overlay::perf::tests::the_detailed_panel_counts_the_frames_past_twice_the_median
+          --skip overlay::perf::tests::the_panels_are_drawn
 
   release-note:
     name: what merging publishes
     if: github.event_name == 'pull_request' && github.base_ref == 'main'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Version and changelog
         env:
           GH_TOKEN: ${{ github.token }}

@@ -182,7 +182,8 @@ time:
 | Preset | For | What the game sees |
 | --- | --- | --- |
 | **Quality** | more than 9 GB of video memory and 20 GB of RAM | a Series X, at its own size and settings, rendered at the console's size before upscaling |
-| **Balanced** | 8 GB cards, or 16 GB of RAM | a Series S at 1920x1080 and 30 fps, with lighter shadows and mirrors |
+| **Like the Series S** | more than 9 GB of video memory with 16 GB of RAM | a Series S at 1920x1080 and 30 fps, drawn as that console draws it: its textures, shadows and mirrors, rendered at its size before upscaling |
+| **Balanced** | 8 GB cards with 16 GB of RAM or more | a Series S at 1920x1080 and 30 fps, with lower textures, shadows and mirrors |
 | **Light** | under 7 GB of video memory or 15 GB of RAM | a Series S at 1664x936 and 30 fps, with faster shader math |
 
 What frees the most with the least change to the picture, tried on an RTX 4060 8 GB:
@@ -305,9 +306,8 @@ docs              how parts of the layer work
 
 ## Credits and licence
 
-Whiskey stands on other people's work: its layer comes from Yotikz by yotikz_0, built on larp, a
-modified [VIctory](https://github.com/Marvisak/VIctory), with fixes from VODKA, larp's forks and
-others. [CREDITS.md](CREDITS.md) names everyone, and
+Whiskey stands on other people's work: its layer comes from Yotikz by yotikz_0, which descends from
+[VIctory](https://github.com/Marvisak/VIctory), with fixes from VODKA and others. [CREDITS.md](CREDITS.md) names everyone, and
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) the files the package carries that are not
 Whiskey's.
 

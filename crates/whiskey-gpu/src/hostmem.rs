@@ -1,5 +1,6 @@
 //! The memory the layer takes on the host device, by pool: what each pool
-//! holds now, in every build, for a log line ([`second`]) and the
+//! holds now, in every build, for a log line ([`second`], written by a
+//! thread of its own unless `WHISKEY_MEMORY_LOOK_ASIDE=0`) and the
 //! performance panel (`crate::overlay::perf`).
 //!
 //! A pool is a purpose, as one tuning memory names it ([`Pool`]); the
@@ -321,20 +322,63 @@ impl Account {
         pools.sort_by_key(|&(_, b)| std::cmp::Reverse(b));
         pools
     }
+
+    /// The card's part of the five-second line (`crate::host`'s frame-rate line), in GB: what
+    /// the layer holds on the card, its [`CARD_POOLS_SAID`] largest pools (the rest summed), the
+    /// kept mip textures among the streamed ones (`kept`, a cache: nothing shown), the free space
+    /// of the layer's heaps there and of it the streamed textures', and of the card's memory in
+    /// use by the system's count (`used`) what no pool names (the runtime's and the driver's,
+    /// DLSS's and frame generation's own, the swap chain, pipelines, descriptor heaps). Said
+    /// every five seconds so that a run past the card's budget tells which of them grew; the
+    /// account's own line (every 30 s, at debug) has the classes and what was given up.
+    pub(crate) fn card_line(&self, kept: u64, used: Option<u64>) -> String {
+        let gb = |b: u64| b as f64 / 1e9;
+        let pools = self.largest(Place::Card);
+        let mut said: Vec<String> = pools
+            .iter()
+            .take(CARD_POOLS_SAID)
+            .map(|&(p, b)| match p {
+                Pool::Streamed => format!("{} {:.2} (kept {:.2})", p.name(), gb(b), gb(kept.min(b))),
+                _ => format!("{} {:.2}", p.name(), gb(b)),
+            })
+            .collect();
+        let rest: u64 = pools.iter().skip(CARD_POOLS_SAID).map(|&(_, b)| b).sum();
+        if rest > 0 {
+            said.push(format!("others {:.2}", gb(rest)));
+        }
+        let total = self.total(Place::Card);
+        let unnamed = used.map_or_else(String::new, |u| format!(", in no pool {:.2}", gb(u.saturating_sub(total))));
+        format!(
+            "; on the card the layer's {:.2} GB ({}), free in its heaps {:.2} (streamed {:.2}){unnamed}",
+            gb(total),
+            said.join(", "),
+            gb(self.free[Place::Card as usize]),
+            gb(self.streamed_free),
+        )
+    }
 }
+
+/// How many of the card's pools [`Account::card_line`] names.
+const CARD_POOLS_SAID: usize = 6;
 
 /// Reads the account: atomics, and D3D12 Memory Allocator's own counts
 /// (`crate::texheap::bytes`, under the allocator's budget lock, which it
 /// writes only when it asks the system for the budget; no lock of the
 /// layer's).
 pub(crate) fn now() -> Account {
+    now_with(crate::texheap::bytes())
+}
+
+/// [`now`] with the streamed textures' heaps' bytes (`crate::texheap::bytes`)
+/// as given.
+pub(crate) fn now_with(streamed: Option<[u64; 2]>) -> Account {
     let mut pools = [[0u64; 2]; N];
     for (p, bytes) in pools.iter_mut().zip(&BYTES) {
         *p = [0, 1].map(|i| bytes[i].load(Ordering::Relaxed));
     }
     let free_of = |i: usize| HEAPS[i].load(Ordering::Relaxed).saturating_sub(IN_HEAPS[i].load(Ordering::Relaxed));
     let mut free = [free_of(0), free_of(1)];
-    let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
+    let [heaps, taken] = streamed.unwrap_or_default();
     let streamed_free = heaps.saturating_sub(taken);
     pools[Pool::Streamed as usize][Place::Card as usize] += taken;
     free[Place::Card as usize] += streamed_free;
@@ -376,12 +420,99 @@ static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
-/// Once a second (the frame line's): writes the account's line every
-/// [`EVERY`], and at once when the card's use first passes its budget.
+/// Once a second (the frame line's): [`look`], by a thread of its own
+/// (`crate::perf_flags::memory_look_aside`), or here.
+///
+/// From larp-amd pull request 1438, GPL-3.0.
 pub(crate) fn second() {
+    if !crate::perf_flags::memory_look_aside() {
+        return look();
+    }
+    // One look waits at most: a second that finds one waiting adds none,
+    // and the thread that presents never waits for the look.
+    static ASK: OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = OnceLock::new();
+    let ask = ASK.get_or_init(|| {
+        let (ask, asked) = std::sync::mpsc::sync_channel(1);
+        let looks = move || {
+            while asked.recv().is_ok() {
+                look();
+            }
+        };
+        std::thread::Builder::new().name("whiskey-memory-look".into()).spawn(looks).ok().map(|_| ask)
+    });
+    match ask {
+        Some(ask) => _ = ask.try_send(()),
+        // No thread could be made: the look is made here, as before.
+        None => look(),
+    }
+}
+
+/// What the system and D3D12 Memory Allocator say of memory, asked by
+/// [`look`] and kept for the readers on the thread that presents (the log's
+/// line every five seconds, the F9 panel four times a second): the card's
+/// memory groups (`Host::video_memory_groups`), the process's resident
+/// memory and the PC's free memory, and the streamed textures' heaps'
+/// bytes. Each of these is a call into the system (the allocator's asks the
+/// system for the budget every 30 of its changes), and on the thread that
+/// presents one took 3.5 to 16.5 ms (`crate::perf_flags::memory_look_aside`):
+/// a reader there is told what the look saw, up to a second old.
+#[derive(Clone, Copy)]
+pub(crate) struct Seen {
+    pub(crate) groups: Option<[[u64; 4]; 2]>,
+    pub(crate) resident: u64,
+    pub(crate) pc_free: u64,
+    pub(crate) streamed: Option<[u64; 2]>,
+}
+
+impl Seen {
+    fn ask() -> Seen {
+        Seen {
+            groups: crate::host::host().and_then(|h| h.video_memory_groups()),
+            resident: crate::host::private_resident(),
+            pc_free: crate::host::pc_free_memory(),
+            streamed: crate::texheap::bytes(),
+        }
+    }
+}
+
+static SEEN: std::sync::Mutex<Option<(Instant, Seen)>> = std::sync::Mutex::new(None);
+
+/// The look's figures ([`Seen`]): those of the last look while it is made
+/// by its own thread and was made in the last [`SEEN_FRESH`]; else asked
+/// here, as before (`WHISKEY_MEMORY_LOOK_ASIDE=0` goes back to that).
+pub(crate) fn seen() -> Seen {
+    let kept = *SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    match kept {
+        Some((at, seen)) if kept_will_do(crate::perf_flags::memory_look_aside(), Some(at.elapsed())) => seen,
+        _ => Seen::ask(),
+    }
+}
+
+/// Whether the look's kept figures stand for the system's: while the look
+/// is made by its own thread, and they are younger than [`SEEN_FRESH`].
+fn kept_will_do(aside: bool, age: Option<Duration>) -> bool {
+    aside && age.is_some_and(|age| age < SEEN_FRESH)
+}
+
+/// How old the look's figures may be: a look waits for none and is asked
+/// once a second, so older ones mean its thread fell behind.
+const SEEN_FRESH: Duration = Duration::from_secs(3);
+
+/// Writes the account's line every [`EVERY`], and at once when the card's
+/// use first passes its budget. What it reads is shared by every thread
+/// (atomics and locks, none of them the presenting thread's own).
+fn look() {
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
-    let groups = crate::host::host().and_then(|h| h.video_memory_groups());
+    // Made by the thread that presents (the switch off), the look keeps
+    // nothing: the readers there ask for themselves, as before.
+    let groups = if crate::perf_flags::memory_look_aside() {
+        let seen = Seen::ask();
+        *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), seen));
+        seen.groups
+    } else {
+        crate::host::host().and_then(|h| h.video_memory_groups())
+    };
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
     let passed = over && !OVER.swap(true, Ordering::Relaxed);
     if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
@@ -464,4 +595,47 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Account, Duration, N, Place, Pool, SEEN_FRESH, kept_will_do};
+
+    #[test]
+    fn the_card_line_names_the_largest_pools_the_kept_textures_and_what_no_pool_names() {
+        const GB: u64 = 1_000_000_000;
+        let mut pools = [[0u64; 2]; N];
+        let mut on_card = |p: Pool, b: u64| pools[p as usize][Place::Card as usize] = b;
+        on_card(Pool::Streamed, 5 * GB);
+        on_card(Pool::AliasPool, 2 * GB);
+        on_card(Pool::Copies, GB);
+        on_card(Pool::Textures, GB / 2);
+        on_card(Pool::FedHeap, GB / 4);
+        on_card(Pool::RayTracing, GB / 5);
+        on_card(Pool::Geometry, GB / 10);
+        on_card(Pool::Bind, GB / 100);
+        // The PC's memory is not the card's.
+        pools[Pool::Upload as usize][Place::Pc as usize] = 7 * GB;
+        let a = Account { pools, free: [GB / 2, 0], streamed_free: GB / 5 };
+        let line = a.card_line(3 * GB / 2, Some(10 * GB));
+        // 9.06 of pools and 0.50 free: 9.56 on the card, 0.44 of the system's 10 in no pool.
+        assert!(line.starts_with("; on the card the layer's 9.56 GB (streamed textures 5.00 (kept 1.50), "), "{line}");
+        assert!(line.contains("alias pool, shared 2.00, title memory copies 1.00, texture objects 0.50"), "{line}");
+        // Six pools named, the last two summed.
+        assert!(line.contains("ray tracing 0.20, others 0.11)"), "{line}");
+        assert!(line.ends_with("free in its heaps 0.50 (streamed 0.20), in no pool 0.44"), "{line}");
+        assert!(!line.contains("upload"), "{line}");
+        // No figures from the system: nothing said of what no pool names.
+        assert!(!a.card_line(0, None).contains("in no pool"));
+        // Kept bytes never said past the streamed pool's.
+        assert!(a.card_line(9 * GB, None).contains("(kept 5.00)"));
+    }
+
+    #[test]
+    fn the_look_s_figures_stand_only_while_its_thread_makes_it_and_they_are_fresh() {
+        assert!(kept_will_do(true, Some(Duration::from_millis(900))));
+        assert!(!kept_will_do(true, Some(SEEN_FRESH)), "its thread fell behind");
+        assert!(!kept_will_do(true, None), "no look yet");
+        assert!(!kept_will_do(false, Some(Duration::ZERO)), "WHISKEY_MEMORY_LOOK_ASIDE=0: asked as before");
+    }
 }

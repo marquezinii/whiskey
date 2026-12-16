@@ -31,25 +31,36 @@ fn problem(blocking: bool, text: String) -> Problem {
 /// The problems of this install `l` on this PC (`pc`, when known), the blocking ones first.
 pub fn run(l: &Layout, pc: Option<&Pc>) -> Vec<Problem> {
     let mut found = Vec::new();
+    // In the launcher's language, as every text it shows.
+    let pt = crate::lang::now() == crate::lang::Lang::Portuguese;
+    let said = |en: String, pt_text: String| if pt { pt_text } else { en };
     if !has_avx2() {
         found.push(problem(
             true,
-            "This processor lacks AVX2, which the layer is built for (Intel since 2013, AMD since Ryzen): it cannot run here."
-                .to_owned(),
+            said(
+                "This processor lacks AVX2, which the layer is built for (Intel since 2013, AMD since Ryzen): it cannot run here.".to_owned(),
+                "Este processador não tem AVX2, para o qual a camada é feita (Intel desde 2013, AMD desde o Ryzen): ela não roda aqui.".to_owned(),
+            ),
         ));
     }
     for file in NEEDED {
         if !l.bin.join(file).is_file() {
             found.push(problem(
                 true,
-                format!("bin\\{file} is missing: unpack the whole package again (an antivirus may have taken it)."),
+                said(
+                    format!("bin\\{file} is missing: unpack the whole package again (an antivirus may have taken it)."),
+                    format!("bin\\{file} está faltando: descompacte o pacote inteiro de novo (um antivírus pode tê-lo levado)."),
+                ),
             ));
         }
     }
     if let Err(e) = writable(&l.logs()) {
         found.push(problem(
             true,
-            format!("Whiskey's folder cannot be written ({e}): move it out of Program Files, to a folder of yours."),
+            said(
+                format!("Whiskey's folder cannot be written ({e}): move it out of Program Files, to a folder of yours."),
+                format!("A pasta do Whiskey não pode ser gravada ({e}): tire-a de Arquivos de Programas e ponha numa pasta sua."),
+            ),
         ));
     }
     if let Some(gb) = free_gb(&l.here)
@@ -57,21 +68,32 @@ pub fn run(l: &Layout, pc: Option<&Pc>) -> Vec<Problem> {
     {
         found.push(problem(
             false,
-            format!("Only {gb} GB free on this drive: the game's caches grow to several GB; keep {LEAST_FREE_GB} GB free."),
+            said(
+                format!("Only {gb} GB free on this drive: the game's caches grow to several GB; keep {LEAST_FREE_GB} GB free."),
+                format!("Só {gb} GB livres neste disco: os caches do jogo crescem até vários GB; deixe {LEAST_FREE_GB} GB livres."),
+            ),
         ));
     }
     if let Some(pc) = pc {
         // A card sold as 8 GB shows about 8,000 MB of its own, a PC sold with 16 GB about 15,500 MB.
         if pc.vram_mb > 0 && pc.vram_mb < 7 * 1024 {
+            let gb = pc.vram_mb as f64 / 1024.0;
             found.push(problem(
                 false,
-                format!("The graphics card has {:.0} GB of its own: the game needs 8 GB.", pc.vram_mb as f64 / 1024.0),
+                said(
+                    format!("The graphics card has {gb:.0} GB of its own: the game needs 8 GB."),
+                    format!("A placa de vídeo tem {gb:.0} GB de memória própria: o jogo precisa de 8 GB."),
+                ),
             ));
         }
         if pc.ram_mb > 0 && pc.ram_mb < 15 * 1024 {
+            let gb = pc.ram_mb as f64 / 1024.0;
             found.push(problem(
                 false,
-                format!("This PC has {:.0} GB of RAM: the game needs 16 GB. Close other programs.", pc.ram_mb as f64 / 1024.0),
+                said(
+                    format!("This PC has {gb:.0} GB of RAM: the game needs 16 GB. Close other programs."),
+                    format!("Este PC tem {gb:.0} GB de RAM: o jogo precisa de 16 GB. Feche os outros programas."),
+                ),
             ));
         }
     }

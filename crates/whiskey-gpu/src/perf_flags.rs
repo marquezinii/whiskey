@@ -1,12 +1,81 @@
 //! Switches for the layer's CPU-side work, each read from the environment
 //! once, when the code it switches first asks.
 //!
-//! Ported from larp (larpcity/larp, commits 79a3a467 and 7404959e),
-//! GPL-3.0-or-later: the file's one switch so far and its tests. larp reads
-//! it through a parser its core crate shares; this crate has none, so the
-//! words are matched here.
+//! Ported from larp (commits 79a3a467 and 7404959e), GPL-3.0-or-later:
+//! [`opt_record_priority`] and its tests. The original reads it
+//! through a parser its core crate shares; so does this layer
+//! (`whiskey_core::switch`, here [`switch_on`] and [`switch`] for the plain
+//! on-or-off ones).
 
 use std::sync::OnceLock;
+
+/// Whether a switch's value turns it on: anything but `0`, `off`, `false`,
+/// `no` or blanks (`whiskey_core::switch::switch_on`).
+pub(crate) use whiskey_core::switch::switch_on;
+
+/// The switch `name`: `unset` where it is not set or blank, else
+/// [`switch_on`] (`whiskey_core::switch::switch`).
+pub(crate) use whiskey_core::switch::switch;
+
+/// The once-a-second look at the card's memory (`crate::hostmem::second`)
+/// is made by a thread of its own (`WHISKEY_MEMORY_LOOK_ASIDE`, on unless
+/// `0` or `off`). It asks the system for the memory's budget and use, and
+/// on the presenting thread, right behind a present, that took 3.5 to 4 ms
+/// in about half of the seconds and once 16.5 ms (a sibling project's
+/// measurement, not this tree's). Off: the presenting thread asks, as before.
+pub(crate) fn memory_look_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = switch("WHISKEY_MEMORY_LOOK_ASIDE", true);
+        if !on {
+            tracing::info!("card memory: looked at once a second by the presenting thread (WHISKEY_MEMORY_LOOK_ASIDE)");
+        }
+        on
+    })
+}
+
+/// Whether host objects that a table of the layer's hands out are made with
+/// that table's lock let go and put in under it afterwards
+/// (`WHISKEY_MAKE_OUTSIDE_LOCKS`, on unless `0`, `off`, `false` or blank):
+/// the windows of title memory outside buffers (`crate::shadow`, a 4 MiB
+/// buffer made and mapped by the driver), and the heap pieces of reserved
+/// buffers' chunks (`crate::sparse`, where a take may make a heap). With the
+/// lock held, every recording thread that asks for a window, made or not,
+/// waits for the driver's call; and every thread that takes or drops a span
+/// of a reserved buffer, and the submission, which collects the chunks to
+/// map from that table, wait for the heap. What is handed out is the same
+/// either way; off holds the lock throughout, as before.
+pub(crate) fn make_outside_locks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = switch("WHISKEY_MAKE_OUTSIDE_LOCKS", true);
+        if !on {
+            tracing::info!("host objects are made with their tables locked (WHISKEY_MAKE_OUTSIDE_LOCKS)");
+        }
+        on
+    })
+}
+
+/// Whether the card's memory figures the layer's bounds go by
+/// (`crate::cardmem`, once a frame) are asked of the system by a thread of
+/// their own (`WHISKEY_CARD_LOOK_ASIDE`, on unless `0`, `off`, `false` or
+/// blank). The first caller of a frame, a title thread making a copy or
+/// placing a texture, asked before, with every other such thread waiting
+/// on it (a sibling project measured 3.5 to 16.5 ms for its once-a-second look, which
+/// asks the system the same and more, on its tree's presenting thread; this
+/// one's look is not measured). Aside, the callers go by the look
+/// before until the new one is in: figures up to a frame older. Off: the
+/// first caller of a frame asks, as before.
+pub(crate) fn card_look_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = switch("WHISKEY_CARD_LOOK_ASIDE", true);
+        if !on {
+            tracing::info!("card memory: the first thread of a frame that needs the figures asks for them (WHISKEY_CARD_LOOK_ASIDE)");
+        }
+        on
+    })
+}
 
 /// `WHISKEY_RECORD_PRIORITY` (opt-in): 1 (`1`, `on` or `highest`) raises
 /// the title's recording threads to `THREAD_PRIORITY_HIGHEST`
@@ -76,7 +145,17 @@ fn record_priority_text(mode: u8) -> Option<&'static str> {
 mod tests {
     use std::ffi::OsStr;
 
-    use super::{record_priority_mode, record_priority_text};
+    use super::{record_priority_mode, record_priority_text, switch_on};
+
+    #[test]
+    fn a_switch_is_off_for_zero_off_false_and_blanks_and_on_otherwise() {
+        for off in ["0", "off", "OFF", "false", "", " 0 ", "0 ", "Off\r\n"] {
+            assert!(!switch_on(off), "{off:?}");
+        }
+        for on in ["1", "on", "true", "yes", " 1", "2"] {
+            assert!(switch_on(on), "{on:?}");
+        }
+    }
 
     #[test]
     fn record_priority_is_opt_in() {

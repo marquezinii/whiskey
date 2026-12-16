@@ -13,7 +13,9 @@
 //!
 //! **The figures.** The system's budget and use ([`figures`]) are asked once
 //! a frame and held: every reader in a frame goes by the same figures, and
-//! a copy made on a title thread costs no call into the system. The launch
+//! a copy made on a title thread costs no call into the system. They are
+//! asked by a thread of their own ([`look`]), so the readers of a frame
+//! that come before its answer go by the frame before's. The launch
 //! may name a lower budget (`whiskey run --card-budget`, [`ask`]): for a
 //! card other programs share, and for a run on a large card that is to
 //! behave as a small one.
@@ -37,11 +39,34 @@
 //!   title then streams by its own level choice;
 //! - the rest is required and is never refused.
 //!
+//! **The guard** ([`guarding`], `WHISKEY_VRAM_GUARD`, on unless `0` or
+//! `off`). The rules above make free space inside the layer's heaps, and a
+//! heap goes back to the system only when it is empty (the streamed
+//! textures' allocator keeps one empty heap of each of its three pools while
+//! the use is under the system's budget): dropping kept textures need not
+//! lower the use (a driven run with a limit of 15 GB dropped 3.4 GB of them
+//! in six seconds with the use unchanged, `crate::mips`, "The limit"). One
+//! run on a 12 GB card at 4K, its budget falling from 11.7 to 11.3 GB as
+//! other programs took the card, stayed past it at 15 to 20 frames a second
+//! with the card busy; its log did not say which pool grew, which the
+//! five-second line says now. While the use is past
+//! [`GUARD_ENTER_PCT`] of the budget, and until it is under
+//! [`GUARD_LEAVE_PCT`], the kept textures hold at most [`GUARD_FLOOR`]
+//! (`crate::mips` `kept_ceiling`), so more heaps empty and go back, and the
+//! card is pressed for room whatever its size ([`pressed`]), so the layer's
+//! heaps of buffers left wholly free go back too (`crate::heaps::retire_idle`).
+//! Only a cache and empty heaps are given up: nothing a frame shows. What it
+//! costs is a texture the title asks for again once it was dropped, read
+//! from storage again and later than a kept one. The figures are the frame's,
+//! so a budget that falls is followed at the next frame. The idea, its lines
+//! and its floor are a sibling layer's VRAM guard (there on AMD cards only,
+//! after devices removed at 95 to 97% of the budget), written anew.
+//!
 //! What was given up is counted in every build and said with the account's
 //! line ([`line`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
@@ -139,39 +164,150 @@ const RESERVE_MOST: u64 = 1 << 30;
 const HELD: Duration = Duration::from_millis(50);
 
 /// The last look at the system: the frame and the time of it, what it
-/// gave, and the bytes of the streamed textures' heaps then.
+/// gave, and the bytes of the streamed textures' heaps then; and whether the
+/// thread that looks is asked for a look ([`looker`]).
 struct Look {
     frame: u64,
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    wanted: bool,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, wanted: false });
+
+/// Told when [`Look::wanted`] is set.
+static LOOK_WANTED: std::sync::Condvar = std::sync::Condvar::new();
+
+fn lock_look() -> std::sync::MutexGuard<'static, Look> {
+    LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether figures of a look made in frame `looked` at `at` are this
+/// frame's (`frame`, at `now`): the same frame, and less than [`HELD`] ago.
+fn fresh(at: Option<Instant>, looked: u64, frame: u64, now: Instant) -> bool {
+    at.is_some_and(|at| looked == frame && now.saturating_duration_since(at) < HELD)
+}
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
+///
+/// With [`crate::perf_flags::card_look_aside`] the asking is a thread's of
+/// its own ([`looker`]): the first call of a frame asks it for a look and
+/// goes on with the figures of the look before, at most a frame (or
+/// [`HELD`]) older, without waiting; the calls after it do the same until the
+/// look is in. The system was asked on the calling thread before, a title
+/// thread that makes a copy or places a texture, with [`LOOK`] held, so every
+/// other such thread waited too. The first look of the run is made at once:
+/// without figures every bound says yes.
 fn look() -> (Option<Figures>, u64) {
     let frame = crate::frame::current();
-    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
+    let mut l = lock_look();
+    if fresh(l.at, l.frame, frame, Instant::now()) {
         return (l.figures, l.heaps);
     }
+    if l.at.is_some() && crate::perf_flags::card_look_aside() && looker() {
+        if !l.wanted {
+            l.wanted = true;
+            LOOK_WANTED.notify_one();
+        }
+        return (l.figures, l.heaps);
+    }
+    let heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    let figures = ask_system();
+    publish(&mut l, frame, figures, heaps, None);
+    (l.figures, l.heaps)
+}
+
+/// The system's figures now, with the launch's budget where it is lower.
+fn ask_system() -> Option<Figures> {
     let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
+    crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
         used,
-    });
-    l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    PLACED_SINCE.store(0, Relaxed);
+    })
+}
+
+/// Makes `figures`, asked in `frame` with the streamed textures' heaps at
+/// `heaps`, the look's; `placed`: what [`PLACED_SINCE`] held before the system
+/// was asked (`None`: it was asked with [`LOOK`] held, nothing placed
+/// meanwhile), which is all that the new figures may already count. The
+/// guard's step is taken here, on whichever thread asked: it only turns a flag.
+fn publish(l: &mut Look, frame: u64, figures: Option<Figures>, heaps: u64, placed: Option<u64>) {
+    l.figures = figures;
+    l.heaps = heaps;
+    if let Some(f) = figures {
+        guard(f);
+    }
+    TARGET_SEEN.store(figures.map_or(0, |f| f.target()), Relaxed);
+    match placed {
+        None => PLACED_SINCE.store(0, Relaxed),
+        Some(before) => {
+            let _ = PLACED_SINCE.try_update(Relaxed, Relaxed, |since| Some(placed_after(since, before)));
+        }
+    }
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
+    if figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+}
+
+/// What [`PLACED_SINCE`] holds after a look made beside the callers: of
+/// `since`, what was allowed after `before` was read, ahead of the system's
+/// answer. What was allowed between that read and the answer may be counted
+/// in the answer's use too, and is counted twice for a frame: the bound errs
+/// towards no.
+fn placed_after(since: u64, before: u64) -> u64 {
+    since.saturating_sub(before)
+}
+
+/// Starts, once, the thread that asks the system for the figures when a
+/// call of [`look`] wants them; whether it runs.
+///
+/// It reads what [`PLACED_SINCE`] holds and the streamed textures' heaps'
+/// bytes before it asks, so what is placed and grown while it asks counts
+/// against the bound until the next look, whether the answer has it or not,
+/// and puts the answer in with [`LOOK`] held, all of it in one step: a caller
+/// sees the figures and what was placed since them as a pair, of the same
+/// look.
+fn looker() -> bool {
+    static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *RUNS.get_or_init(|| {
+        let spawned = std::thread::Builder::new().name("whiskey-card-look".into()).spawn(|| {
+            loop {
+                {
+                    let mut l = lock_look();
+                    while !l.wanted {
+                        l = LOOK_WANTED.wait(l).unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                }
+                let frame = crate::frame::current();
+                let placed = PLACED_SINCE.load(Relaxed);
+                let heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+                let figures = ask_system();
+                let mut l = lock_look();
+                publish(&mut l, frame, figures, heaps, Some(placed));
+                l.wanted = false;
+            }
+        });
+        if let Err(e) = &spawned {
+            tracing::warn!(error = %e, "card memory: no thread to look at it; the threads that ask look themselves");
+        }
+        spawned.is_ok()
+    })
+}
+
+/// [`Figures::target`] at the last look, 0 before one or with no figures:
+/// for the F9 panel, which reads it without a look of its own (the first
+/// look of a frame asks the system, behind the present too).
+static TARGET_SEEN: AtomicU64 = AtomicU64::new(0);
+
+/// [`TARGET_SEEN`], if a look gave one.
+pub(crate) fn target_seen() -> Option<u64> {
+    Some(TARGET_SEEN.load(Relaxed)).filter(|&t| t > 0)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -215,13 +351,19 @@ pub fn texture_drop_placed() {
     TEXTURE_DROP_PLACED.store(true, Relaxed);
 }
 
-/// The texture detail's line for the menu: empty when it takes effect.
-pub fn texture_drop_status() -> String {
-    if TEXTURE_DROP_PLACED.load(Relaxed) {
-        String::new()
-    } else {
-        "not in effect: the title's band choice is not the layer's on this build".to_owned()
-    }
+/// The texture detail's line for the menu, in its language (`pt`,
+/// `crate::menu_words`): empty when it takes effect.
+pub fn texture_drop_status(pt: bool) -> String {
+    if TEXTURE_DROP_PLACED.load(Relaxed) { String::new() } else { texture_drop_unplaced(pt).to_owned() }
+}
+
+/// [`texture_drop_status`] where the title's band choice is not the layer's.
+fn texture_drop_unplaced(pt: bool) -> &'static str {
+    crate::menu_words::tr(
+        pt,
+        "Not in effect: the title's band choice is not the layer's on this build.",
+        "Sem efeito: neste build a escolha de faixas do jogo não é a da camada.",
+    )
 }
 
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
@@ -241,11 +383,18 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
-    }
-    may
+    reserve(&PLACED_SINCE, f.used, bytes, f.budget / 10 * 8)
+}
+
+/// Adds `bytes` to `placed` if `used`, `placed` and `bytes` together stay at or under `cap`, in
+/// one step: the title's threads make copies at the same time, and a check followed by an add
+/// let every one of them see room that only one of them could have.
+fn reserve(placed: &AtomicU64, used: u64, bytes: u64, cap: u64) -> bool {
+    placed
+        .try_update(Relaxed, Relaxed, |since| {
+            (used.saturating_add(since).saturating_add(bytes) <= cap).then(|| since.saturating_add(bytes))
+        })
+        .is_ok()
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -255,11 +404,7 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 /// `WHISKEY_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
     static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| match std::env::var("WHISKEY_ALIAS_SHARE").as_deref() {
-            Ok("1") => Some(true),
-            Ok("0") => Some(false),
-            _ => None,
-        });
+        std::sync::LazyLock::new(|| whiskey_core::switch::switch_said(std::env::var("WHISKEY_ALIAS_SHARE").ok().as_deref()));
     // By the first figures there are, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -267,6 +412,155 @@ pub(crate) fn share_pool() -> bool {
         Some(&share) => share,
         None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
     })
+}
+
+/// Whether the card is short of room, the budget being under [`SHARE_UNDER`]: where the changes that
+/// trade a little time for card memory (heaps of 4 MiB of their own for chunks, the smallest-memory
+/// cut of the streamed textures) are made by default. A card with room gains nothing from them and
+/// pays their calls, and even frame times come before using less of the card. Known by the first
+/// figures there are, and then for the run; with none yet, not short.
+pub(crate) fn short_of_room() -> bool {
+    static SHORT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match SHORT.get() {
+        Some(&short) => short,
+        None => figures().is_some_and(|f| *SHORT.get_or_init(|| f.budget < SHARE_UNDER)),
+    }
+}
+
+/// Whether the card is pressed for room now: short of room ([`short_of_room`]) and its use past
+/// the target ([`Figures::target`]: less free than a sixteenth of the budget, at least
+/// [`MARGIN_LEAST`]), or, whatever its size, while the guard acts ([`guarding`]). Where memory
+/// kept for speed alone is given back (`crate::heaps`' empty heaps). With no figures, not pressed.
+pub(crate) fn pressed() -> bool {
+    // The frame's look first: it steps the guard.
+    let f = figures();
+    pressed_by(short_of_room(), f) || guarding()
+}
+
+/// The use, as a share of the budget, past which the guard acts (module comment, "The guard").
+pub(crate) const GUARD_ENTER_PCT: u64 = 90;
+/// The use under which it stops: apart from where it starts, so that a use near the line does
+/// not turn it on and off at every look.
+pub(crate) const GUARD_LEAVE_PCT: u64 = 85;
+/// The most bytes of kept textures while it acts.
+pub(crate) const GUARD_FLOOR: u64 = 256 << 20;
+
+/// Whether the guard acts now, as the frame's look left it.
+static GUARDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the guard acts (module comment, "The guard"): the use went past
+/// [`GUARD_ENTER_PCT`] of the budget at a look and has not been under [`GUARD_LEAVE_PCT`] at one
+/// since. Never with `WHISKEY_VRAM_GUARD=0`.
+pub(crate) fn guarding() -> bool {
+    GUARDING.load(Relaxed)
+}
+
+/// `WHISKEY_VRAM_GUARD`: on unless `0`, `off`, `false` or blank (read once).
+fn guard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::perf_flags::switch("WHISKEY_VRAM_GUARD", true);
+        if !on {
+            tracing::info!(
+                "card memory: no guard past {GUARD_ENTER_PCT}% of the budget (WHISKEY_VRAM_GUARD=0): the kept textures \
+                 are cut for the target only"
+            );
+        }
+        on
+    })
+}
+
+/// The guard's state after a look that found `used` bytes in use of a budget of `budget`, from
+/// `active`: on past [`GUARD_ENTER_PCT`], off under [`GUARD_LEAVE_PCT`], else as it was; with no
+/// budget, as it was.
+fn guard_step(active: bool, used: u64, budget: u64) -> bool {
+    if budget == 0 {
+        return active;
+    }
+    let (used, budget) = (u128::from(used) * 100, u128::from(budget));
+    if active { used >= budget * u128::from(GUARD_LEAVE_PCT) } else { used > budget * u128::from(GUARD_ENTER_PCT) }
+}
+
+/// The guard's step at a look of figures `f`, said when it turns (the first [`GUARD_SAID`] times
+/// each way; every turn is counted on the account's line).
+fn guard(f: Figures) {
+    if !guard_on() {
+        return;
+    }
+    let was = GUARDING.load(Relaxed);
+    let now = guard_step(was, f.used, f.budget);
+    if now == was {
+        if now {
+            add(GUARD_LOOKS, 1);
+        }
+        return;
+    }
+    GUARDING.store(now, Relaxed);
+    let mb = |b: u64| b >> 20;
+    if now {
+        add(GUARD_TURNED_ON, 1);
+        add(GUARD_LOOKS, 1);
+        if GUARD_ONS.fetch_add(1, Relaxed) < GUARD_SAID {
+            tracing::warn!(
+                "card memory: {} MB in use of a budget of {} MB, past {GUARD_ENTER_PCT}%: the kept mip textures hold at most \
+                 {} MB and the layer's empty heaps go back until the use is under {GUARD_LEAVE_PCT}% (WHISKEY_VRAM_GUARD=0: \
+                 not done)",
+                mb(f.used),
+                mb(f.budget),
+                mb(GUARD_FLOOR),
+            );
+        }
+    } else if GUARD_OFFS.fetch_add(1, Relaxed) < GUARD_SAID {
+        tracing::info!(
+            "card memory: {} MB in use of a budget of {} MB, under {GUARD_LEAVE_PCT}%: the kept mip textures may grow again",
+            mb(f.used),
+            mb(f.budget),
+        );
+    }
+}
+
+/// How many times the guard's turns are said each way.
+const GUARD_SAID: u64 = 16;
+static GUARD_ONS: AtomicU64 = AtomicU64::new(0);
+static GUARD_OFFS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+#[test]
+fn the_guard_acts_past_ninety_percent_of_the_budget_until_the_use_is_under_eighty_five() {
+    assert!(!guard_step(false, 90, 100), "at the line: not past it");
+    assert!(guard_step(false, 91, 100));
+    assert!(guard_step(true, 97, 100));
+    assert!(guard_step(true, 85, 100), "between the lines it stays as it was");
+    assert!(!guard_step(false, 88, 100), "between the lines it stays as it was");
+    assert!(!guard_step(true, 84, 100));
+    // No budget reported: as it was.
+    assert!(!guard_step(false, 5, 0));
+    assert!(guard_step(true, 5, 0));
+    // Past the budget on a card of 12 GB, with no overflow.
+    let budget = 11_300u64 << 20;
+    assert!(guard_step(false, 12_050 << 20, budget));
+    assert!(guard_step(false, u64::MAX, u64::MAX / 100 * 97));
+}
+
+/// [`pressed`] of a card short of room or not, with figures `f`.
+fn pressed_by(short: bool, f: Option<Figures>) -> bool {
+    short && f.is_some_and(|f| f.used > f.target())
+}
+
+#[cfg(test)]
+#[test]
+fn a_card_is_pressed_only_when_short_of_room_and_past_its_target() {
+    const MB: u64 = 1 << 20;
+    let at = |budget: u64, free: u64| Some(Figures { budget, system: budget, used: budget - free });
+    // 8 GB: the target leaves a sixteenth, 512 MB.
+    assert!(pressed_by(true, at(8192 * MB, 400 * MB)));
+    assert!(!pressed_by(true, at(8192 * MB, 600 * MB)));
+    // A card with room, or no figures, is never pressed.
+    assert!(!pressed_by(false, at(8192 * MB, 100 * MB)));
+    assert!(!pressed_by(true, None));
+    // A small budget keeps the least margin.
+    assert!(pressed_by(true, at(3072 * MB, 250 * MB)));
+    assert!(!pressed_by(true, at(3072 * MB, 300 * MB)));
 }
 
 /// The budget under which the alias pool's host copies share memory
@@ -294,7 +588,17 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+/// Kept textures dropped for their ceiling (`crate::mips` `kept_ceiling`), and their bytes;
+/// changes answered from a kept texture, and changes whose texture the store did not have
+/// (new to it, or dropped: read from storage).
+pub(crate) const KEPT_CEILING_DROPPED: usize = 9;
+pub(crate) const KEPT_CEILING_DROPPED_BYTES: usize = 10;
+pub(crate) const KEPT_FOUND: usize = 11;
+pub(crate) const KEPT_NOT_FOUND: usize = 12;
+/// The guard's turns on, and the looks it acted at ([`guard`]).
+const GUARD_TURNED_ON: usize = 13;
+const GUARD_LOOKS: usize = 14;
+const COUNTS: usize = 15;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -334,8 +638,10 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
-         it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         it ({} MB), {} for their ceiling ({} MB), changes answered from a kept texture {}, not found kept {} (read from \
+         storage), the guard past {GUARD_ENTER_PCT}% turned on {} times and acting at {} looks{}, {} textures placed in \
+         a heap made past it, {} given a heap of their own; of {} streamed textures placed {} on 4 KiB, {} MB less than at \
+         64 KiB",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
@@ -345,10 +651,92 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[LOOKS],
         c[KEPT_DROPPED],
         mb(c[KEPT_DROPPED_BYTES]),
+        c[KEPT_CEILING_DROPPED],
+        mb(c[KEPT_CEILING_DROPPED_BYTES]),
+        c[KEPT_FOUND],
+        c[KEPT_NOT_FOUND],
+        c[GUARD_TURNED_ON],
+        c[GUARD_LOOKS],
+        if guarding() { " (acting now)" } else { "" },
         c[PAST_TARGET],
         c[OWN_HEAP],
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copies_made_at_the_same_time_do_not_all_see_the_same_room() {
+        const MIB: u64 = 1 << 20;
+        // Room for exactly 100 copies of 1 MiB under the cap, asked for by eight threads at once.
+        let placed = AtomicU64::new(0);
+        let allowed = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..1000 {
+                        if reserve(&placed, 900 * MIB, MIB, 1000 * MIB) {
+                            allowed.fetch_add(1, Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(allowed.load(Relaxed), 100);
+        assert_eq!(placed.load(Relaxed), 100 * MIB);
+    }
+
+    #[test]
+    fn figures_are_this_frames_for_the_frame_they_were_asked_in_and_fifty_ms() {
+        let then = Instant::now();
+        assert!(!fresh(None, 0, 0, then), "no look yet");
+        assert!(fresh(Some(then), 7, 7, then + Duration::from_millis(49)));
+        assert!(!fresh(Some(then), 7, 7, then + HELD), "held 50 ms where no frame begins");
+        assert!(!fresh(Some(then), 7, 8, then), "a new frame looks again");
+        // A clock read before the look's own (another thread's) is not past it.
+        assert!(fresh(Some(then + Duration::from_millis(1)), 7, 7, then));
+    }
+
+    #[test]
+    fn what_was_placed_while_the_system_was_asked_still_counts_after_the_look() {
+        // 40 MB allowed before the look read the count: in the answer's use.
+        // 10 MB more while it asked: they stay counted.
+        assert_eq!(placed_after(50, 40), 10);
+        assert_eq!(placed_after(40, 40), 0);
+        // Taken back meanwhile (a caller's own look on the old path): none.
+        assert_eq!(placed_after(5, 40), 0);
+    }
+
+    #[test]
+    fn a_copy_past_the_cap_is_refused_and_counts_for_nothing() {
+        let placed = AtomicU64::new(10);
+        assert!(!reserve(&placed, 95, 10, 100));
+        assert_eq!(placed.load(Relaxed), 10);
+        assert!(reserve(&placed, 80, 10, 100));
+        assert_eq!(placed.load(Relaxed), 20);
+        assert!(!reserve(&placed, u64::MAX, 1, u64::MAX - 1));
+    }
+}
+
+#[cfg(test)]
+mod menu_line_tests {
+    use super::{texture_drop_status, texture_drop_unplaced};
+    use crate::menu_words::ROOM;
+
+    /// The texture detail's line in the settings menu is in both languages and fits its row.
+    #[test]
+    fn the_texture_details_menu_line_is_in_english_and_portuguese() {
+        let (en, pt) = (texture_drop_unplaced(false), texture_drop_unplaced(true));
+        assert_ne!(en, pt);
+        for line in [en, pt] {
+            assert!(line.chars().count() <= ROOM, "longer than the menu's row: {line}");
+        }
+        // No build's band choice is the layer's in a test: the line says so, in either language.
+        assert_eq!((texture_drop_status(false), texture_drop_status(true)), (en.to_owned(), pt.to_owned()));
+    }
 }

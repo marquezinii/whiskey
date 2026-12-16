@@ -27,6 +27,18 @@ pub fn game_frame_rate(fps: u32) -> u32 {
     [30, 40, 60].into_iter().find(|&step| step >= fps).unwrap_or(60)
 }
 
+/// The cap as it stands, where the launcher's choice is `chosen` and the game's settings file
+/// (which the menu in the game, F10, writes too) holds `file` for it: the file's step, the last
+/// one chosen either way; 50 while the file still holds the 60 it was set as; `chosen` where the
+/// file holds none of the game's steps.
+pub fn frame_rate_now(chosen: u32, file: Option<&str>) -> u32 {
+    match file.and_then(|v| v.trim().parse::<u32>().ok()).filter(|v| [30, 40, 60].contains(v)) {
+        Some(step) if step == game_frame_rate(chosen) => chosen,
+        Some(step) => step,
+        None => chosen,
+    }
+}
+
 /// The stream budgets offered in the app, in MB (any other number can be written by hand).
 pub const STREAM_BUDGETS: [u64; 8] = [1500, 2000, 2500, 3000, 3500, 4000, 5000, 6000];
 
@@ -45,8 +57,10 @@ pub struct Options {
     /// Whether the game's intro video plays.
     pub intro: bool,
     pub mouse_keyboard: bool,
-    /// Whether frame generation is on from the start (`crate::play::stream_budget` makes room for
-    /// it on an 8 GB card).
+    /// An earlier version's frame generation "on at the start", which wrote 2x in the game's
+    /// settings at every start, over what the menu in the game (F10) had chosen. Now the game's
+    /// setting is the one choice (the Graphics page and F10 both write it); this carries an older
+    /// file's `on` over to it once, at the next start (`crate::system::carried_over`), then is off.
     pub frame_generation: bool,
     /// How far the translated shaders take the host's own arithmetic (`WHISKEY_FAST_MATH`): 0 not
     /// at all, 1 its products with zero and 16-bit conversions, 2 its plain product everywhere.
@@ -55,16 +69,17 @@ pub struct Options {
     /// Whether the game's window covers the screen from the start, borderless (`WHISKEY_FULLSCREEN`);
     /// Alt+Enter switches in the game either way.
     pub fullscreen: bool,
-    /// Whether the graphics card traces the game's rays (`WHISKEY_RAY_TRACING=0` when off): off, the
-    /// game's ray-traced effects are not drawn, for a card whose ray tracing stops answering.
-    pub ray_tracing: bool,
+    /// The game's ray tracing: as the game has it, at the game's own least, or not traced.
+    pub ray_tracing: RayTracing,
+    /// The game's five ray-tracing settings (`crate::system::RAY_TRACING_FIELDS`) as its settings
+    /// file held them when the game's minimum was chosen, each as that file writes it: what
+    /// leaving the minimum puts back. Empty while there is nothing to put back.
+    pub ray_tracing_kept: Vec<(&'static str, &'static str)>,
     /// Whether an AMD card's shaders are made as for NVIDIA's, in waves of 32 lanes
     /// (`WHISKEY_HOST_MAX_WAVE`), not in AMD's waves of 64, under which AMD's compiler crashed.
     pub amd_compatibility: bool,
-    /// Whether the game waits at its start only for the shader pipelines it draws with at first
-    /// (`WHISKEY_SHADER_WAIT=needed`), the rest made while it plays; by default it waits for every
-    /// one it creates, so that nothing is made in play.
-    pub shader_wait_needed: bool,
+    /// What the game waits for at its start while its shader pipelines are made.
+    pub shader_wait: ShaderWait,
     /// Whether the threads the game records its drawing on run above this PC's other work
     /// (`WHISKEY_RECORD_PRIORITY=1`): steadier frames in busy scenes on 6- and 8-core processors.
     pub record_priority: bool,
@@ -95,6 +110,18 @@ pub struct Options {
     pub haptics: bool,
     /// What a PlayStation pad's touchpad does.
     pub touchpad: Touchpad,
+    /// Whether the pads' rumble, triggers and haptics stop while the keyboard or the mouse is
+    /// the device in use (`WHISKEY_VIBRATION_FOLLOWS_INPUT=0` when off).
+    pub vibration_follows_input: bool,
+    /// Whether A and B, and X and Y, change places on Xbox-style pads
+    /// (`WHISKEY_SWAP_FACE_BUTTONS=1`). Off.
+    pub swap_face_buttons: bool,
+    /// How the sticks answer small moves in play (`WHISKEY_STICK_CURVE`).
+    pub stick_curve: StickCurve,
+    /// Whether the game's Opus voices and its reverb are computed on threads of their own, not the
+    /// game's mixer's (`WHISKEY_AUDIO_ASYNC=1`). Experimental and off: whether the game reads their
+    /// late results as the layer expects has not been played.
+    pub audio_threads: bool,
     /// Whether the mods in the `mods` folder are loaded with the game (`WHISKEY_NO_MODS=1` when
     /// off).
     pub mods: bool,
@@ -126,6 +153,41 @@ pub enum MipBias {
     Auto,
 }
 
+/// The game's ray tracing. The file says it in two keys, `ray_tracing` (on or off, as every
+/// version has written it) and `ray_tracing_detail` (full or minimum), so that a launcher of an
+/// earlier version, which refuses any other value of `ray_tracing`, still opens a file this one
+/// wrote, and reads the minimum as what it is to the card: on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RayTracing {
+    /// The card traces, with the game's ray-tracing settings as they are: the console's picture.
+    On,
+    /// The card traces, with the game's five ray-tracing settings at their least in its settings
+    /// file: less detail than the console's, which the game draws knowing it, to be lighter.
+    GameMinimum,
+    /// Nothing traced (`WHISKEY_RAY_TRACING=0`): the layer makes no structures and drops the passes
+    /// that would trace them, without the game knowing; for a card whose ray tracing stops
+    /// answering.
+    Off,
+}
+
+/// The ray tracing the Graphics page's row goes through, in its order: from the console's
+/// picture down.
+pub const RAY_TRACING: [RayTracing; 3] = [RayTracing::On, RayTracing::GameMinimum, RayTracing::Off];
+
+/// What the game waits for at its start while its shader pipelines are made
+/// (`WHISKEY_SHADER_WAIT`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShaderWait {
+    /// The layer's own choice, nothing passed: every pipeline while the cache's own runs have
+    /// drawn with fewer than a thousand (the first start, in practice), then only those needed.
+    Auto,
+    /// Every pipeline the game creates, at every start (`all`): long starts, no pause in play.
+    Every,
+    /// Only those the game draws with first (`needed`), even at the first start; the rest are
+    /// made while it plays, a late one costing a short pause.
+    Needed,
+}
+
 /// The symbols the game's button prompts show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PadSymbols {
@@ -133,6 +195,17 @@ pub enum PadSymbols {
     Auto,
     Xbox,
     PlayStation,
+}
+
+/// How the pads' sticks answer small moves in play.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StickCurve {
+    /// As read, as the console gives them to the game.
+    Default,
+    /// Both sticks eased near their rest; a full push unchanged.
+    Smooth,
+    /// The right stick (the aim) only.
+    SmoothAim,
 }
 
 /// What a PlayStation pad's touchpad does beside its click.
@@ -189,9 +262,10 @@ impl Default for Options {
             frame_generation: false,
             fast_math: 0,
             fullscreen: true,
-            ray_tracing: true,
+            ray_tracing: RayTracing::On,
+            ray_tracing_kept: Vec::new(),
             amd_compatibility: true,
-            shader_wait_needed: false,
+            shader_wait: ShaderWait::Auto,
             record_priority: false,
             recording_threads_auto: false,
             vsync: false,
@@ -204,6 +278,10 @@ impl Default for Options {
             trigger_strength: 0,
             haptics: true,
             touchpad: Touchpad::On,
+            vibration_follows_input: true,
+            swap_face_buttons: false,
+            stick_curve: StickCurve::Default,
+            audio_threads: false,
             mods: true,
             performance_panel: false,
             priority: Priority::Normal,
@@ -229,8 +307,10 @@ game_dir =
 ; 16 GB of RAM).
 console = series-x
 
-; Frames a second the game aims for: 30, 40, 50, 60. The game's own is 30. 50 sets the game to
-; 60 and the layer's clock to 50. It wins over the frame-rate cap of the menu in the game (F10).
+; Frames a second the game aims for: 30, 40, 50, 60. The game's own is 30. The launcher writes
+; 30, 40 or 60 in the game's settings (in data\\), where the menu in the game (F10) changes it too:
+; the last change is the one kept, and this line follows it. 50 sets the game to 60 and the
+; layer's clock to 50, which holds while the game runs (F10's 60 stays at 50 until the next start).
 frame_rate = 60
 
 ; The output size the game renders at: default, or one of 3840x2160, 2560x1440, 1920x1080,
@@ -239,12 +319,12 @@ frame_rate = 60
 ; settings hold. A smaller size costs the graphics card less.
 resolution = default
 
-; The upscaler (DLSS or FSR), its mode and sharpening, frame generation and Reflex are set in the
-; game, in the menu F10 shows: a change there takes effect while the game runs and is kept in data\\.
+; The upscaler (DLSS or FSR), its mode and sharpening, frame generation and Reflex are the
+; game's settings, in data\\: the launcher's Graphics page and the menu in the game (F10) both
+; change them, and the last change is the one kept.
 
-; Frame generation at the start (one picture generated to each of the game's: DLSS's on RTX 40
-; and 50 cards, else FSR's): off or on. On writes it in the game's settings at each start; the
-; menu in the game (F10) turns it on or off while the game runs, whichever this says.
+; Kept for earlier versions, which wrote frame generation at 2x at every start: on carries that
+; over to the game's settings once, at the next start (where they have it off), then reads off.
 frame_generation = off
 
 ; The game's budget for streamed textures and geometry in MB: default, or a number lower than
@@ -284,16 +364,32 @@ fullscreen = on
 ; not drawn.
 ray_tracing = on
 
+; With ray_tracing on, the game's own ray-tracing settings: full (as they are: the console's,
+; unless the menu in the game, F10, changed them) or minimum. The Graphics page's \"Game's minimum\"
+; writes minimum here and the game's five ray-tracing settings at their least in the game's
+; settings (in data\\), and puts back what they were when it is left. Less detail than the
+; console's, to be lighter, while the card still traces; not checked in the game yet. Where the
+; menu in the game has changed one of the five since, this reads as full.
+ray_tracing_detail = full
+
+; What the five were before minimum, which the launcher keeps to put back: none, or key:value
+; separated by commas. The launcher writes it, and leaves out a pair it does not know.
+ray_tracing_kept = none
+
 ; On an AMD graphics card: on makes the game's shaders as for an NVIDIA card (in waves of 32
 ; lanes, which AMD's cards run too), the form every NVIDIA card plays with; off makes them in
 ; AMD's waves of 64, under which AMD's driver crashed at the first start. A change translates
 ; the shaders again once, at the next start. Other cards: no effect.
 amd_compatibility = on
 
-; What the game waits for at its start while it prepares its shaders: all (every one it creates,
-; some 100,000: long on a first start, then never a pause for a shader in play) or needed (the
-; few thousand it draws with at first, a few minutes on a first start; the rest are prepared
-; while you play, a late one costing a short pause).
+; What the game waits for at its start while it prepares its shaders. all (the launcher's
+; Automatic; the name earlier versions gave it, kept so that they still read this file): every one
+; it creates (some 100,000) while your own runs have drawn with fewer than a thousand, so the first
+; start is long and has no pause for a shader in play; after that only those it draws with first,
+; the rest prepared while you play. every: every one at every start (long starts, never a pause
+; for a shader in play). needed: only the few thousand it draws with first, even at the first start
+; (a few minutes then); the rest are prepared while you play, a late one costing a short pause.
+; auto is read as all.
 shader_wait = all
 
 ; For busy scenes (traffic, crowds) on a 6- or 8-core processor. record_priority: on runs the
@@ -345,6 +441,26 @@ haptics = on
 ; in every case.
 touchpad = on
 
+; The pads' rumble, a DualSense's triggers and haptics, only while a pad is the device in use: on
+; (a pad left on the desk is still while you play on the keyboard and the mouse) or off (it
+; rumbles whatever you play with).
+vibration_follows_input = on
+
+; Accessibility: A and B, and X and Y, change places on Xbox-style pads (as on a Nintendo pad):
+; off or on. A PlayStation pad keeps its own buttons.
+swap_face_buttons = off
+
+; Accessibility: how the sticks answer small moves in play: default (as read), smooth (both eased
+; near their rest, for fine aim or hands that shake; a full push stays full) or smooth_aim (the
+; right stick only). The game's menus, map and wheel always get the sticks as read.
+stick_curve = default
+
+; Experimental: the game's audio decoding (its Opus voices) and its reverb on threads of their
+; own, not the game's mixer's: off or on. It can help where the radio or the sound stutters in
+; heavy scenes; whether the game takes their results as well as before has not been checked in
+; the game.
+audio_threads = off
+
 ; The mods in the mods folder (beside this file), loaded with the game: on or off. Off plays the
 ; game as it is without removing them.
 mods = on
@@ -378,6 +494,8 @@ impl Options {
     /// The options of `text`, each value checked but the game's folder, which may not be set yet.
     pub fn parse(text: &str) -> Result<Options, String> {
         let mut o = Options::default();
+        // Ray tracing's two keys, in either order.
+        let (mut traced, mut minimum) = (true, false);
         for line in text.trim_start_matches('\u{feff}').lines() {
             let t = line.trim();
             if t.is_empty() || t.starts_with([';', '#']) {
@@ -469,13 +587,15 @@ impl Options {
                         _ => return Err(format!("fullscreen is on or off, not {value}")),
                     }
                 }
-                "ray_tracing" => {
-                    o.ray_tracing = match value.as_str() {
-                        "on" => true,
-                        "off" => false,
-                        _ => return Err(format!("ray_tracing is on or off, not {value}")),
+                "ray_tracing" => traced = on_off("ray_tracing", &value)?,
+                "ray_tracing_detail" => {
+                    minimum = match value.as_str() {
+                        "full" => false,
+                        "minimum" => true,
+                        _ => return Err(format!("ray_tracing_detail is full or minimum, not {value}")),
                     }
                 }
+                "ray_tracing_kept" => o.ray_tracing_kept = ray_tracing_kept(&value),
                 "amd_compatibility" => {
                     o.amd_compatibility = match value.as_str() {
                         "on" => true,
@@ -484,10 +604,13 @@ impl Options {
                     }
                 }
                 "shader_wait" => {
-                    o.shader_wait_needed = match value.as_str() {
-                        "all" => false,
-                        "needed" => true,
-                        _ => return Err(format!("shader_wait is needed or all, not {value}")),
+                    o.shader_wait = match value.as_str() {
+                        // Earlier versions wrote `all` and passed nothing for it, so the layer
+                        // chose: read as what it did, so that no one's starts change.
+                        "auto" | "all" => ShaderWait::Auto,
+                        "every" | "all_starts" => ShaderWait::Every,
+                        "needed" => ShaderWait::Needed,
+                        _ => return Err(format!("shader_wait is auto, every or needed, not {value}")),
                     }
                 }
                 "vsync" => o.vsync = on_off("vsync", &value)?,
@@ -543,6 +666,16 @@ impl Options {
                 }
                 "adaptive_triggers" => o.adaptive_triggers = on_off("adaptive_triggers", &value)?,
                 "haptics" => o.haptics = on_off("haptics", &value)?,
+                "vibration_follows_input" => o.vibration_follows_input = on_off("vibration_follows_input", &value)?,
+                "swap_face_buttons" => o.swap_face_buttons = on_off("swap_face_buttons", &value)?,
+                "stick_curve" => {
+                    o.stick_curve = match value.as_str() {
+                        "default" => StickCurve::Default,
+                        "smooth" => StickCurve::Smooth,
+                        "smooth_aim" => StickCurve::SmoothAim,
+                        _ => return Err(format!("stick_curve is default, smooth or smooth_aim, not {value}")),
+                    }
+                }
                 "touchpad" => {
                     o.touchpad = match value.as_str() {
                         "on" => Touchpad::On,
@@ -552,6 +685,7 @@ impl Options {
                         _ => return Err(format!("touchpad is on, map, split or off, not {value}")),
                     }
                 }
+                "audio_threads" => o.audio_threads = on_off("audio_threads", &value)?,
                 "mods" => o.mods = on_off("mods", &value)?,
                 "performance_panel" => o.performance_panel = on_off("performance_panel", &value)?,
                 "priority" => {
@@ -583,6 +717,12 @@ impl Options {
                 _ => {}
             }
         }
+        // Off wins: an earlier launcher turned off over a file that said minimum keeps that line.
+        o.ray_tracing = match (traced, minimum) {
+            (false, _) => RayTracing::Off,
+            (true, true) => RayTracing::GameMinimum,
+            (true, false) => RayTracing::On,
+        };
         Ok(o)
     }
 
@@ -600,9 +740,22 @@ impl Options {
             ("frame_generation", if self.frame_generation { "on" } else { "off" }.to_owned()),
             ("fast_math", ["off", "on", "max"][usize::from(self.fast_math.min(2))].to_owned()),
             ("fullscreen", if self.fullscreen { "on" } else { "off" }.to_owned()),
-            ("ray_tracing", if self.ray_tracing { "on" } else { "off" }.to_owned()),
+            // On for the minimum too, which the card traces: what an earlier launcher reads.
+            ("ray_tracing", on(self.ray_tracing != RayTracing::Off)),
+            ("ray_tracing_detail", if self.ray_tracing == RayTracing::GameMinimum { "minimum" } else { "full" }.to_owned()),
+            ("ray_tracing_kept", ray_tracing_kept_value(&self.ray_tracing_kept)),
             ("amd_compatibility", if self.amd_compatibility { "on" } else { "off" }.to_owned()),
-            ("shader_wait", if self.shader_wait_needed { "needed" } else { "all" }.to_owned()),
+            (
+                "shader_wait",
+                match self.shader_wait {
+                    // `all`, as earlier versions wrote it: a launcher taken back to one of them
+                    // reads it (they refuse `auto` and would not open).
+                    ShaderWait::Auto => "all",
+                    ShaderWait::Every => "every",
+                    ShaderWait::Needed => "needed",
+                }
+                .to_owned(),
+            ),
             ("record_priority", on(self.record_priority)),
             ("recording_threads", if self.recording_threads_auto { "auto" } else { "default" }.to_owned()),
             ("vsync", on(self.vsync)),
@@ -640,6 +793,18 @@ impl Options {
                 }
                 .to_owned(),
             ),
+            ("vibration_follows_input", on(self.vibration_follows_input)),
+            ("swap_face_buttons", on(self.swap_face_buttons)),
+            (
+                "stick_curve",
+                match self.stick_curve {
+                    StickCurve::Default => "default",
+                    StickCurve::Smooth => "smooth",
+                    StickCurve::SmoothAim => "smooth_aim",
+                }
+                .to_owned(),
+            ),
+            ("audio_threads", on(self.audio_threads)),
             ("mods", on(self.mods)),
             ("performance_panel", on(self.performance_panel)),
             (
@@ -723,6 +888,31 @@ fn licenses(value: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// The game's ray-tracing settings a `ray_tracing_kept` value holds: none, or `key:value`
+/// separated by commas, each value as the game's settings file writes it. A pair this version does
+/// not know (a key or a choice a later version's table has) is left out, and its key put back as
+/// the game's own, rather than the file refused: the launcher writes this line, not the player,
+/// and one taken back a version must still open it.
+fn ray_tracing_kept(value: &str) -> Vec<(&'static str, &'static str)> {
+    let mut out: Vec<(&'static str, &'static str)> = Vec::new();
+    if value == "none" {
+        return out;
+    }
+    for pair in value.split(',') {
+        let Some((key, v)) = pair.split_once(':') else { continue };
+        let Some(key) = crate::system::RAY_TRACING_FIELDS.into_iter().find(|k| *k == key.trim()) else { continue };
+        let Some(v) = crate::system::title_choice(key, v.trim()) else { continue };
+        // The last of a key twice, as the reader of a settings file takes it.
+        out.retain(|(k, _)| *k != key);
+        out.push((key, v));
+    }
+    out
+}
+
+fn ray_tracing_kept_value(kept: &[(&str, &str)]) -> String {
+    if kept.is_empty() { "none".to_owned() } else { kept.iter().map(|(k, v)| format!("{k}:{v}")).collect::<Vec<_>>().join(", ") }
+}
+
 fn licenses_value(names: &[String]) -> String {
     if names.is_empty() {
         "none".to_owned()
@@ -795,11 +985,73 @@ mod tests {
             "mouse_keyboard = yes",
             "anisotropy = 3",
             "dlss_preset = z",
+            "shader_wait = some",
+            "audio_threads = 1",
             "language = klingon",
+            "ray_tracing = minimum",
+            "ray_tracing_detail = low",
             "frame_rate",
         ] {
             assert!(Options::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    /// Earlier versions wrote `all` for the layer's own choice (they passed nothing for it): read
+    /// as that, and written back as `auto`, so a player's starts stay as they were.
+    #[test]
+    fn the_old_all_is_the_automatic_wait_it_always_was() {
+        let o = Options::parse("shader_wait = all\n").unwrap();
+        assert_eq!(o.shader_wait, ShaderWait::Auto);
+        // Written as earlier versions wrote it, so that one taken back to still opens.
+        assert!(o.write_into("shader_wait = auto\n").contains("shader_wait = all\n"));
+        assert_eq!(Options::parse("shader_wait = auto").unwrap().shader_wait, ShaderWait::Auto);
+        for every in ["every", "all_starts", "Every"] {
+            assert_eq!(Options::parse(&format!("shader_wait = {every}")).unwrap().shader_wait, ShaderWait::Every, "{every}");
+        }
+        assert_eq!(Options::parse("shader_wait = needed").unwrap().shader_wait, ShaderWait::Needed);
+    }
+
+    /// An earlier version's file reads as it always did, and one written with the game's minimum
+    /// still says `ray_tracing = on`, the only values an earlier launcher takes there (its parser
+    /// refuses others, and keeps the new keys' lines as another version's).
+    #[test]
+    fn ray_tracing_reads_as_before_and_the_minimum_opens_in_an_earlier_launcher() {
+        assert_eq!(Options::parse("ray_tracing = on\n").unwrap().ray_tracing, RayTracing::On);
+        assert_eq!(Options::parse("ray_tracing = off\n").unwrap().ray_tracing, RayTracing::Off);
+        assert_eq!(Options::parse("").unwrap().ray_tracing, RayTracing::On);
+        let minimum = Options::parse("ray_tracing_detail = minimum\nray_tracing = on\n").unwrap();
+        assert_eq!(minimum.ray_tracing, RayTracing::GameMinimum, "either order");
+        assert_eq!(
+            Options::parse("ray_tracing = off\nray_tracing_detail = minimum\n").unwrap().ray_tracing,
+            RayTracing::Off,
+            "an earlier launcher turned it off over a minimum: off"
+        );
+        for (rt, host, detail) in
+            [(RayTracing::On, "on", "full"), (RayTracing::GameMinimum, "on", "minimum"), (RayTracing::Off, "off", "full")]
+        {
+            let o = Options { ray_tracing: rt, ..Options::default() };
+            let text = o.write_into("");
+            assert!(text.contains(&format!("\nray_tracing = {host}\n")), "{rt:?}");
+            assert!(text.contains(&format!("\nray_tracing_detail = {detail}\n")), "{rt:?}");
+            assert_eq!(Options::parse(&text).unwrap().ray_tracing, rt);
+        }
+        // An earlier version's file gains the new keys at its end when written, its lines kept.
+        let old = "; mine\nray_tracing = off\n";
+        let written = Options::parse(old).unwrap().write_into(old);
+        assert!(written.starts_with("; mine\nray_tracing = off\n") && written.contains("\nray_tracing_detail = full\n"));
+    }
+
+    /// What the launcher keeps of the game's five ray-tracing settings is read as the game's
+    /// settings file takes it, each value written as that file writes it.
+    #[test]
+    fn the_kept_ray_tracing_settings_are_read_as_the_games_file_takes_them() {
+        let o = Options::parse("ray_tracing_kept = bvh_quality:HIGH, rt_lod_light_shadows:1, rt_local_shadows:default, bvh_quality:ultra\n").unwrap();
+        assert_eq!(o.ray_tracing_kept, [("rt_lod_light_shadows", "on"), ("rt_local_shadows", "default"), ("bvh_quality", "ultra")]);
+        assert_eq!(Options::parse("ray_tracing_kept = none").unwrap().ray_tracing_kept, []);
+        assert!(o.write_into("").contains("\nray_tracing_kept = rt_lod_light_shadows:on, rt_local_shadows:default, bvh_quality:ultra\n"));
+        // What a later version's table may have, this one leaves out: the file still opens.
+        let later = Options::parse("ray_tracing_kept = bvh_quality:extreme, rt_new_shadows:low, rt_local_shadows, rt_dynamic_shadows:on\n");
+        assert_eq!(later.unwrap().ray_tracing_kept, [("rt_dynamic_shadows", "on")]);
     }
 
     /// A key this version does not know (another version's) is left alone, its line kept.
@@ -832,9 +1084,10 @@ mod tests {
             frame_generation: true,
             fast_math: 2,
             fullscreen: false,
-            ray_tracing: false,
+            ray_tracing: RayTracing::GameMinimum,
+            ray_tracing_kept: vec![("bvh_quality", "high"), ("rt_dynamic_shadows", "default")],
             amd_compatibility: false,
-            shader_wait_needed: true,
+            shader_wait: ShaderWait::Every,
             record_priority: true,
             recording_threads_auto: true,
             vsync: true,
@@ -847,6 +1100,10 @@ mod tests {
             adaptive_triggers: false,
             haptics: false,
             touchpad: Touchpad::Split,
+            vibration_follows_input: false,
+            swap_face_buttons: true,
+            stick_curve: StickCurve::SmoothAim,
+            audio_threads: true,
             mods: false,
             performance_panel: true,
             priority: Priority::High,
@@ -862,6 +1119,19 @@ mod tests {
         assert_eq!(text.matches("frame_rate =").count(), 1);
         let all = Options { licenses: vec!["ultimate".to_owned(), "vcp".to_owned()], ..o };
         assert!(all.write_into("").contains("\nlicenses = all\n"));
+    }
+
+    /// The cap shown and started with is the last one chosen, in the launcher or in the game's
+    /// menu (F10), which both write the game's settings; 50 holds while the game is set to 60.
+    #[test]
+    fn the_last_cap_chosen_either_way_is_the_one() {
+        assert_eq!(frame_rate_now(60, None), 60, "nothing in the game's settings yet");
+        assert_eq!(frame_rate_now(60, Some("40")), 40, "F10 chose 40");
+        assert_eq!(frame_rate_now(30, Some("60")), 60);
+        assert_eq!(frame_rate_now(50, Some("60")), 50, "the launcher's 50 is the game at 60");
+        assert_eq!(frame_rate_now(50, Some("30")), 30, "F10 chose 30 over it");
+        assert_eq!(frame_rate_now(40, Some("default")), 40, "the game's own value: the launcher's");
+        assert_eq!(frame_rate_now(40, Some("45")), 40, "no step of the game's");
     }
 
     #[test]

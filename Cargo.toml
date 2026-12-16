@@ -3,9 +3,9 @@ resolver = "3"
 members = ["crates/*", "apps/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 license = "GPL-3.0-or-later"
 publish = false
 
@@ -31,7 +31,6 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "coff", "archive", "std"] }
 windows-sys = "0.61.2"
 windows = "0.62.2"
-windows-core = "0.62.2"
 blake3 = "1.8.7"
 memchr = "2.8.3"
 # x86-64 instruction decoding, for the loader's search of title code (MIT).
@@ -43,6 +42,9 @@ libdeflater = "1"
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# BCPack decoding, faster than the layer's own (MIT OR Apache-2.0); held to the same bytes by
+# the parity tests in `whiskey-formats`, so pinned: a new version is checked before it comes in.
+fast-bcpack = "=0.2.0"
 # The `whiskey` binary's global allocator (MIT; Microsoft's mimalloc, built from its C source).
 mimalloc = { version = "0.1.52", default-features = false }
 

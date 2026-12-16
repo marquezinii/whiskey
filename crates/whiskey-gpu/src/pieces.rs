@@ -53,7 +53,7 @@
 //!   to the copy queue ahead of the next host submission, which runs behind
 //!   them (`Host::pieces_send`, [`take`]). Upload bytes waiting are bounded
 //!   ([`MOST`]): a making past the bound waits for a submission to take
-//!   them, at most a second. The table's lock protects the table: upload
+//!   them or for a making to give its bytes back, at most a second. The table's lock protects the table: upload
 //!   memory is made with no lock held and installed under the lock
 //!   afterwards ([`upload`]).
 //! - **A piece lives as long as its buffer object.** It is made where the
@@ -177,6 +177,37 @@ pub fn holds(at: u64, len: u64) -> bool {
     at.wrapping_sub(base) < size
 }
 
+/// Whether `[start, end)` has a byte in the range of pieces' addresses: it
+/// starts there, or starts below it and runs into it.
+#[inline]
+pub(crate) fn meets(start: u64, end: u64) -> bool {
+    meets_range(start, end, RANGE[0].load(Relaxed), RANGE[1].load(Relaxed))
+}
+
+/// [`meets`] for the range `[base, base + size)`.
+fn meets_range(start: u64, end: u64, base: u64, size: u64) -> bool {
+    size != 0 && start < end && end > base && start < base.saturating_add(size)
+}
+
+#[cfg(test)]
+mod meets_tests {
+    use super::meets_range;
+
+    #[test]
+    fn an_ask_meets_the_pieces_range_when_any_of_its_bytes_is_in_it() {
+        let (base, size) = (0x7000_0000, 0x1_0000);
+        assert!(meets_range(base, base + 1, base, size));
+        assert!(meets_range(base + size - 1, base + size + 8, base, size));
+        // Below it and running into it: met; ending at its first byte: not.
+        assert!(meets_range(base - 0x40, base + 1, base, size));
+        assert!(!meets_range(base - 0x40, base, base, size));
+        // Past it, empty, or no range at all: not.
+        assert!(!meets_range(base + size, base + size + 1, base, size));
+        assert!(!meets_range(base + 2, base + 2, base, size));
+        assert!(!meets_range(base, base + 1, base, 0));
+    }
+}
+
 /// The classes of buffer objects a piece is counted by: the vtables of a
 /// buffer placed in a streamed resource (`gbuf_place_from_resource`) and of
 /// a vertex buffer (`gbuf_vertex_buffer_create`; in the arena, a vertex
@@ -284,8 +315,10 @@ struct State {
     /// A buffer object's piece.
     by_object: HashMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
-    /// Copies waiting for the next submission, and their bytes.
+    /// Copies waiting for the next submission.
     copies: Vec<crate::host::CopyUp>,
+    /// The bytes of `copies` and those of makings that counted theirs
+    /// ([`wait_for_room`]) and have queued no copy yet.
     bytes: u64,
     upload: Option<Upload>,
     next_id: u64,
@@ -297,7 +330,8 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-/// Signalled when a submission took what waited.
+/// Signalled when a submission took what waited or a making gave its bytes
+/// back ([`release_room`]).
 static DRAINED: Condvar = Condvar::new();
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -849,7 +883,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let Some((buffer, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        release_room(len as u64);
+        release_room(state(), len as u64);
         return;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
@@ -861,7 +895,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let s = g.get_or_insert_with(State::default);
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
+        release_room(g, len as u64);
         return;
     };
     let (to, offset_in) = to;
@@ -876,7 +910,9 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
-/// took them (at most a second, counted); then counts `len` with them.
+/// took them or a making gave its bytes back (at most a second, counted);
+/// then counts `len` with them until its copy is taken ([`take`]) or the
+/// making gives them back ([`release_room`]).
 fn wait_for_room(len: u64) {
     let mut g = state();
     let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
@@ -895,9 +931,18 @@ fn wait_for_room(len: u64) {
     g.get_or_insert_with(State::default).bytes += len;
 }
 
-fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
+/// A making gives back the `len` bytes it counted ([`wait_for_room`]) and
+/// queued no copy for (no upload memory, or its piece was gone by then):
+/// makings waiting for room are woken, with the table let go. Without that
+/// they slept the whole second though the room was there.
+///
+/// From larp-amd (pull request 1404, which carries larp
+/// pull request 6855), GPL-3.0; written anew.
+fn release_room(mut g: std::sync::MutexGuard<'_, Option<State>>, len: u64) {
+    if let Some(s) = g.as_mut() {
         s.bytes = s.bytes.saturating_sub(len);
+        drop(g);
+        DRAINED.notify_all();
     }
 }
 
@@ -908,10 +953,14 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     let Some(s) = g.as_mut() else { return Vec::new() };
     s.settle();
     let copies = std::mem::take(&mut s.copies);
-    let had = s.bytes;
-    s.bytes = 0;
+    // Only the bytes of the copies taken leave the bound: a making that
+    // counted its bytes and has queued no copy yet still holds them, or the
+    // next making past it would see room that is not there (and a making's
+    // give-back, [`release_room`], would take off what another counted).
+    let taken: u64 = copies.iter().map(|c| c.len).sum();
+    s.bytes = s.bytes.saturating_sub(taken);
     drop(g);
-    if had != 0 {
+    if !copies.is_empty() {
         DRAINED.notify_all();
     }
     copies
@@ -1807,5 +1856,95 @@ mod free_tests {
         let by_blocks = began.elapsed();
         assert_eq!(a, b);
         println!("200 pieces of four units behind {} slivers: walking {walking:?}, by blocks {by_blocks:?}", free.runs.len());
+    }
+}
+
+/// The bound on upload bytes waiting ([`wait_for_room`], [`release_room`], [`take`]). The table
+/// is the process's, so these tests run one at a time and leave no bytes counted.
+#[cfg(test)]
+mod room_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    /// Holds the tests apart; no bytes are counted before or after.
+    struct Alone(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl Alone {
+        fn new() -> Self {
+            let g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(bytes(), 0, "upload bytes counted before the test");
+            Self(g)
+        }
+    }
+
+    impl Drop for Alone {
+        fn drop(&mut self) {
+            if let Some(s) = state().as_mut() {
+                s.bytes = 0;
+                s.copies.clear();
+            }
+        }
+    }
+
+    fn bytes() -> u64 {
+        state().as_ref().map_or(0, |s| s.bytes)
+    }
+
+    #[test]
+    fn a_making_waiting_for_room_wakes_when_another_gives_its_bytes_back() {
+        let _alone = Alone::new();
+        wait_for_room(MOST);
+        let waiter = std::thread::spawn(|| {
+            let start = Instant::now();
+            wait_for_room(1);
+            start.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!waiter.is_finished(), "the making did not wait for room");
+        release_room(state(), MOST);
+        let waited = waiter.join().unwrap();
+        // The wait ends at a second at the latest; given back, it ends at once.
+        assert!(waited < Duration::from_millis(750), "waited {waited:?} for room given back");
+        assert_eq!(bytes(), 1);
+        release_room(state(), 1);
+        assert_eq!(bytes(), 0);
+    }
+
+    #[test]
+    fn giving_bytes_back_signals_the_waiters() {
+        let _alone = Alone::new();
+        wait_for_room(37);
+        wait_for_room(MOST - 37);
+        // Holding the table until the wait starts, so the signal is not lost.
+        let mut g = state();
+        let give_back = std::thread::spawn(|| release_room(state(), MOST - 37));
+        let until = Instant::now() + Duration::from_secs(5);
+        while g.as_ref().unwrap().bytes == MOST {
+            let left = until.saturating_duration_since(Instant::now());
+            let (next, result) = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner());
+            g = next;
+            assert!(!result.timed_out(), "giving bytes back did not signal DRAINED");
+        }
+        assert_eq!(g.as_ref().unwrap().bytes, 37);
+        drop(g);
+        give_back.join().unwrap();
+        release_room(state(), 37);
+        assert_eq!(bytes(), 0);
+    }
+
+    #[test]
+    fn a_submission_takes_the_bytes_of_the_copies_it_takes_and_not_of_makings_still_to_queue() {
+        let _alone = Alone::new();
+        // Two makings counted their bytes; neither has queued its copy.
+        wait_for_room(37);
+        wait_for_room(19);
+        assert!(take().is_empty());
+        assert_eq!(bytes(), 56);
+        release_room(state(), 19);
+        assert_eq!(bytes(), 37);
+        release_room(state(), 37);
+        assert_eq!(bytes(), 0);
     }
 }

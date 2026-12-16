@@ -171,7 +171,8 @@
 //! at once a frame, where a texture is kept or a submission is sent
 //! ([`submission`]); the bytes dropped count as free until their textures
 //! can have gone. Nothing a user holds is dropped. The title's pool count never holds a kept texture: the release
-//! counts as before.
+//! counts as before. A ceiling may hold the kept side lower than the budget does
+//! ([`kept_ceiling`]), at every keep.
 //!
 //! **Loaded handles.** A third kind beside the two above: a loaded
 //! texture's (one whose place constructor is `tex_init_loaded_q`, replaced
@@ -360,7 +361,7 @@ struct Change {
     open: u32,
     issued: bool,
     /// The new levels' pieces detiled from its buffers, (level, slice).
-    done: BTreeSet<(u32, u32)>,
+    done: Vec<(u32, u32)>,
     /// The name of its texture, if the handle's content has one.
     name: Option<Name>,
     /// Its texture was found in the store ([`Store::find`]): the change is
@@ -597,7 +598,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         hosted,
         open: 0,
         issued: false,
-        done: BTreeSet::new(),
+        done: Vec::new(),
         name,
         found,
         found_hashes,
@@ -728,7 +729,10 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
-    with_mips(|m| {
+    // Made and zeroed before the mips' lock is taken: megabytes of it held
+    // every other thread's mip call meanwhile (a hitch of its own).
+    let memory = Memory::zeroed(len as usize);
+    with_mips(move |m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
             Err(kind) => {
@@ -779,7 +783,6 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
         let at = memory.at;
         m.buffers.insert(
             at as usize,
@@ -1124,7 +1127,11 @@ pub fn landed(into: Destination, ok: bool) {
         // detiled outside the lock.
         commit_cpu_slices(r, d.cpu, |r| cpu_image_of(r, &shape));
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
-        c.done.extend(d.done);
+        if c.done.is_empty() {
+            c.done = d.done;
+        } else {
+            c.done.extend(d.done);
+        }
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
         advance(&mut m.store, handle, r);
@@ -1247,7 +1254,12 @@ fn relocated(
     r.slice_size = len;
     r.size = len;
     for (level, m) in r.mips.iter_mut().enumerate() {
-        m.offset = if pieces.contains(&(level as u32 + shift, slice)) { place(layout, level as u32, slice).0 - offset } else { 0 };
+        // The pieces are collected in (level, slice) order before footprints are assigned.
+        m.offset = if pieces.binary_search(&(level as u32 + shift, slice)).is_ok() {
+            place(layout, level as u32, slice).0 - offset
+        } else {
+            0
+        };
     }
     r
 }
@@ -1342,22 +1354,30 @@ fn detile(
         return d;
     };
     let mut copies = Vec::with_capacity(parts.len());
-    let slices: BTreeSet<u32> = parts.iter().map(|p| p.1).collect();
-    for slice in slices {
-        // (The title's slice in the layout as it is; the one slice of a
-        // relocated one.)
-        let (r, in_layout) = if whole { (layout.clone(), slice) } else { (relocated(layout, slice, offset, len, &pieces, shift), 0) };
-        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64)> =
-            parts.iter().filter(|p| p.1 == slice).collect();
-        let detile_parts: Vec<crate::texture::Part> = these
-            .iter()
-            .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
-            .collect();
-        if !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
+    // Offsets are fixed now. Group once in the order the copies are issued, instead
+    // of searching all the footprints again for each slice of an array.
+    if slices > 1 {
+        parts.sort_unstable_by_key(|p| (p.1, p.0));
+    }
+    let mut detile_parts = Vec::new();
+    for these in parts.chunk_by(|a, b| a.1 == b.1) {
+        let slice = these[0].1;
+        let local;
+        let (r, in_layout) = if whole {
+            (layout, slice)
+        } else {
+            local = relocated(layout, slice, offset, len, &pieces, shift);
+            (&local, 0)
+        };
+        detile_parts.clear();
+        detile_parts.extend(these.iter().map(|&(mip, _, _, footprint, rows, _)| {
+            crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows }
+        }));
+        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
-        for &&(level, slice, sub, f, rows, row_bytes) in &these {
+        for &(level, slice, sub, f, rows, row_bytes) in these {
             d.done.push((level, slice));
             if hashes {
                 // SAFETY: the upload memory holds the footprint, written by
@@ -1450,6 +1470,16 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
     }
 }
 
+/// Completion is the only reader of the piece list. Count each piece once, in
+/// the storage the detiler handed us, even when reads overlapped or arrived late.
+fn missing_pieces(mut done: Vec<(u32, u32)>, levels: std::ops::Range<u32>, slices: u32) -> usize {
+    // Within a read the detiler already emits slices in this order.
+    done.sort_unstable_by_key(|&(level, slice)| (slice, level));
+    done.dedup();
+    let present = done.iter().filter(|&&(level, slice)| levels.contains(&level) && slice < slices).count();
+    levels.len() * slices as usize - present
+}
+
 /// The change `c` of `handle` is complete: the levels it keeps are copied on
 /// the card from the texture the handle shows into its own, which the
 /// handle shows from now on, and the drain makes the slots showing the
@@ -1476,10 +1506,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     }
     let layout = shape.layout();
     let slices = if layout.desc.dimension == whiskey_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-    let missing = (c.new.0..c.new.1.min(layout.desc.mips))
-        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
-        .filter(|p| !c.done.contains(p))
-        .count();
+    let missing = missing_pieces(c.done, c.new.0..c.new.1.min(layout.desc.mips), slices);
     if missing > 0 {
         premise(PLACE, || {
             format!(
@@ -1630,6 +1657,9 @@ struct Store {
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: u64,
+    /// The most bytes kept, as the last look set it ([`kept_ceiling`]); none: only the
+    /// budget's rule bounds them.
+    ceiling: Option<u64>,
 }
 
 impl Store {
@@ -1639,6 +1669,7 @@ impl Store {
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
+            crate::cardmem::add(crate::cardmem::KEPT_NOT_FOUND, 1);
             return None;
         };
         if s.key != *key {
@@ -1656,7 +1687,9 @@ impl Store {
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            KEPT_SEEN.store(self.kept_bytes, Relaxed);
             add(FROM_KEPT, 1);
+            crate::cardmem::add(crate::cardmem::KEPT_FOUND, 1);
         } else {
             add(FROM_SHOWN, 1);
         }
@@ -1677,6 +1710,7 @@ impl Store {
             }
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            KEPT_SEEN.store(self.kept_bytes, Relaxed);
             add(SUPERSEDED, 1);
         }
         self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
@@ -1700,6 +1734,7 @@ impl Store {
         (s.since, s.bytes) = (self.tick, bytes);
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
+        KEPT_SEEN.store(self.kept_bytes, Relaxed);
         add(KEPT_ENTERED, 1);
         self.trim();
     }
@@ -1708,22 +1743,36 @@ impl Store {
     /// textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
     /// not have gone yet count as free). With no budget reported, nothing
-    /// is kept. Looked at once a frame, at the first call of it: a frame
-    /// keeps tens of textures and sends tens of submissions.
+    /// is kept. The card is looked at once a frame, at the first call of
+    /// it: a frame keeps tens of textures and sends tens of submissions. A
+    /// ceiling ([`kept_ceiling`]) holds at every keep: it asks the system
+    /// nothing, and a frame's tens of textures would pass it by as much.
     fn trim(&mut self) {
         if self.kept.is_empty() {
             return;
         }
         let frame = crate::frame::current();
-        if self.looked == frame {
-            return;
+        if self.looked != frame {
+            self.looked = frame;
+            self.look(frame);
         }
-        self.looked = frame;
+        if let Some(ceiling) = self.ceiling {
+            while self.kept_bytes > ceiling {
+                let Some(bytes) = self.drop_oldest(frame) else { break };
+                crate::cardmem::add(crate::cardmem::KEPT_CEILING_DROPPED, 1);
+                crate::cardmem::add(crate::cardmem::KEPT_CEILING_DROPPED_BYTES, bytes);
+            }
+        }
+    }
+
+    /// [`Store::trim`]'s look at the card's memory, once a frame.
+    fn look(&mut self, frame: u64) {
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
-            while self.drop_oldest(frame).is_some() {}
+            while self.drop_for_target(frame).is_some() {}
             return;
         };
+        self.ceiling = kept_ceiling(kept_cap(), crate::cardmem::guarding());
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
@@ -1734,9 +1783,17 @@ impl Store {
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+            let Some(bytes) = self.drop_for_target(frame) else { break };
             free += bytes;
         }
+    }
+
+    /// [`Store::drop_oldest`], counted with the budget's line as dropped for the target.
+    fn drop_for_target(&mut self, frame: u64) -> Option<u64> {
+        let bytes = self.drop_oldest(frame)?;
+        crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
+        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, bytes);
+        Some(bytes)
     }
 
     /// The least recently kept texture leaves the store (counted): its
@@ -1745,19 +1802,73 @@ impl Store {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        KEPT_SEEN.store(self.kept_bytes, Relaxed);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+}
+
+/// The most bytes the kept side holds, if anything bounds it beside the budget's free-space
+/// rule: `asked`, the player's ceiling ([`kept_cap`]), and while the card's guard acts
+/// (`guarded`, `crate::cardmem::guarding`) at most its floor, `crate::cardmem::GUARD_FLOOR`.
+fn kept_ceiling(asked: Option<u64>, guarded: bool) -> Option<u64> {
+    let floor = guarded.then_some(crate::cardmem::GUARD_FLOOR);
+    match (asked, floor) {
+        (Some(a), Some(f)) => Some(a.min(f)),
+        (a, f) => a.or(f),
+    }
+}
+
+/// `WHISKEY_KEPT_MIPS_MB=<n>` (off until asked for): the kept textures hold at most `n` MiB
+/// (`0`: none is kept), read once. Off, they hold what the card's target leaves (module comment,
+/// "The limit"), which on a card with room is gigabytes no frame shows. The cost of a ceiling: a
+/// texture the title asks for again once it was dropped is read from storage, detiled and
+/// uploaded again, so it comes later than a kept one would (the title shows a coarser level of
+/// it until then) and costs that work; the account's line counts the textures dropped for the
+/// ceiling, and the streaming's own line the textures found kept and not found. The idea is
+/// a sibling layer's, written anew.
+fn kept_cap() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let value = std::env::var("WHISKEY_KEPT_MIPS_MB").ok();
+        let cap = kept_cap_of(value.as_deref());
+        match (cap, value.as_deref().map(str::trim)) {
+            (Some(cap), _) => tracing::info!(
+                "card memory: the kept mip textures hold at most {} MB (WHISKEY_KEPT_MIPS_MB); one asked for again past it \
+                 is read from storage again",
+                cap >> 20
+            ),
+            (None, Some(v)) if !v.is_empty() && !v.eq_ignore_ascii_case("off") => tracing::warn!(
+                "card memory: WHISKEY_KEPT_MIPS_MB={v} is no number of megabytes; the kept mip textures hold what the \
+                 card's target leaves"
+            ),
+            _ => {}
+        }
+        cap
+    })
+}
+
+/// The ceiling a value of `WHISKEY_KEPT_MIPS_MB` (`None`: not set) asks for, in bytes: a whole
+/// number of MiB; unset, blank, `off` or anything else asks for none.
+fn kept_cap_of(value: Option<&str>) -> Option<u64> {
+    value?.trim().parse::<u64>().ok()?.checked_mul(1 << 20)
 }
 
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
 /// handles' lock.
 pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
+}
+
+/// [`Store::kept_bytes`] as the store last set it, read without the handles' lock: for the
+/// five-second line, on the thread that presents, which waits for no lock of the streaming's.
+static KEPT_SEEN: AtomicU64 = AtomicU64::new(0);
+
+/// [`KEPT_SEEN`].
+pub(crate) fn kept_seen() -> u64 {
+    KEPT_SEEN.load(Relaxed)
 }
 
 /// The store's look at the card's memory once a submission
@@ -1776,7 +1887,7 @@ fn kept_check() -> bool {
     #[cfg(feature = "diagnostics")]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("WHISKEY_KEPT_CHECK").is_some_and(|v| v == "1"))
+        *ON.get_or_init(|| crate::perf_flags::switch("WHISKEY_KEPT_CHECK", false))
     }
     #[cfg(not(feature = "diagnostics"))]
     false
@@ -1830,10 +1941,21 @@ pub struct Loaded {
     /// chunks are read before its place), and their size.
     pub memory: usize,
     pub size: u64,
+    /// The most of its memory's start the title's CPU row reader can ask
+    /// for at the texture's width (`apps/whiskey` `mips.rs`
+    /// `rows_from_memory`): kept as placed where the layer cannot rebuild
+    /// them ([`placed_row_prefix`]).
+    pub row_prefix_len: usize,
 }
 
 /// A loaded handle's own part of its record.
 struct Loading {
+    /// The first bytes of its memory as the title placed them, padding
+    /// included, which no read back from the card can give
+    /// ([`placed_row_prefix`]); let go of for good once a resource object
+    /// is made at the handle, as the title's lists may change the texture
+    /// from then.
+    row_prefix: Option<Arc<[u8]>>,
     /// The texture's memory field names the handle ([`field_names`]), and
     /// whether the front end has said so once (before that the handle lives
     /// whatever names it: the title is creating its resource).
@@ -1851,14 +1973,17 @@ struct Loading {
 
 /// A loaded handle's upload memory, kept until its upload is on the queue.
 struct Unsent {
-    /// Keeps the memory mapped.
-    _buffer: ID3D12Resource,
+    /// Keeps the memory mapped; a reader takes a reference of its own
+    /// ([`level_image`]).
+    buffer: ID3D12Resource,
     /// The mapping's start: the footprints' offsets are from there.
     base: *const u8,
     copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
 }
-// SAFETY: the mapping of a live upload buffer the card only reads; it is
-// read under the handles' lock.
+// SAFETY: the mapping of a live upload buffer the card only reads, written
+// once (the detiling) before it is noted here: its upload memory is cut from
+// an arena that only grows (`crate::texevents`), never cut again. A reader
+// keeps the buffer.
 unsafe impl Send for Unsent {}
 
 thread_local! {
@@ -1883,6 +2008,14 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let shape = crate::texevents::handle_shape(&key, 0);
     let hosted = shape.as_deref().and_then(Hosted::for_loaded);
     let texture = l.texture;
+    let bytes: &[u8] = if l.memory == 0 || l.size == 0 {
+        &[]
+    } else {
+        // SAFETY: the texture's bytes, which the title's own constructor
+        // gave the card as its memory: committed and readable, written by
+        // the storage read before the place.
+        unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) }
+    };
     let range = Range {
         kind: Kind::Whole,
         texinfo: l.texture,
@@ -1906,15 +2039,17 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         next_change: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
-        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, unsent: None, sent: false })),
+        loaded: Some(Box::new(Loading { row_prefix: None, field: false, told: false, objects: 0, unsent: None, sent: false })),
     };
     let mut ops = Vec::new();
+    // Whether the layer can rebuild the texture's memory from its levels
+    // (`memory_start`): it is hosted, and every piece was where its layout
+    // puts it. Where it cannot, the start of the bytes is kept as placed for
+    // the title's CPU row reader ([`placed_row_prefix`]); where it can, the
+    // rebuilding serves as before and no copy is held.
+    let mut rebuilt = false;
     match (&shape, &hosted) {
-        (Some(shape), Some(hosted)) if l.memory != 0 && l.size != 0 => {
-            // SAFETY: the texture's bytes, which the title's own constructor
-            // gave the card as its memory: committed and readable, written
-            // by the storage read before the place.
-            let bytes = unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) };
+        (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
             let layout = shape.layout();
@@ -1928,11 +2063,13 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                         l.size, layout.size
                     )
                 });
+            } else {
+                rebuilt = d.upload.is_some();
             }
             if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
                 && let Some(loading) = record.loaded.as_mut()
             {
-                loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
+                loading.unsent = Some(Unsent { buffer: buffer.clone(), base: d.base, copies: copies.clone() });
             }
             ops.extend(d.upload);
             ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
@@ -1944,6 +2081,13 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                  no bytes: it is not uploaded"
             )
         }),
+    }
+    let prefix = l.row_prefix_len.min(bytes.len());
+    if !rebuilt
+        && prefix != 0
+        && let Some(loading) = record.loaded.as_mut()
+    {
+        loading.row_prefix = Some(Arc::from(&bytes[..prefix]));
     }
     let handle = with_mips(|m| {
         let handle = insert(m, record);
@@ -2080,6 +2224,17 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
     // so it lives meanwhile).
     match hosted.texture(crate::texevents::Maker::Slot) {
         Some(texture) => {
+            // The placed bytes go before the object is handed out, even in a
+            // layout that only reads: the title's lists may write the texture
+            // through it from now on (the object names the handle, so the
+            // record lives).
+            with_mips(|m| {
+                if let Ok(r) = record(m, handle)
+                    && let Some(l) = r.loaded.as_mut()
+                {
+                    l.row_prefix = None;
+                }
+            });
             add(OBJECTS_MADE, 1);
             AtHandle::Loaded(texture.clone(), hosted.rest().0 as u32)
         }
@@ -2212,7 +2367,9 @@ pub(crate) fn sent(handle: u64) {
 pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     let _zone = whiskey_tracy::zone!("mips: a loaded level's image");
     enum Got {
-        Image(CpuImage),
+        /// Upload memory (kept mapped by its buffer), from where each
+        /// piece lies there.
+        Upload(ID3D12Resource, usize, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>, Plan),
         Card(Arc<Hosted>, Plan),
     }
     let got = with_mips(|m| {
@@ -2255,11 +2412,9 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
                     };
                     at.push((sub, f));
                 }
-                // SAFETY: the upload memory's mapping holds each footprint
-                // (the buffer is kept under the lock held here).
-                let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
-                add(IMAGES_UPLOAD, 1);
-                Some(Got::Image(plan.image(bytes)))
+                // Read with the lock let go: megabytes of rows held every
+                // other thread's mip call meanwhile (a hitch of its own).
+                Some(Got::Upload(u.buffer.clone(), u.base as usize, at, plan))
             }
             None if l.sent => Some(Got::Card(hosted, plan)),
             None => {
@@ -2269,7 +2424,15 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         }
     })?;
     let (hosted, plan) = match got {
-        Got::Image(image) => return Some(image),
+        Got::Upload(buffer, base, at, plan) => {
+            // SAFETY: the upload memory's mapping holds each footprint, and
+            // `buffer` keeps it mapped through the read; the detiling wrote
+            // it before it was noted, and nothing writes it after (`Unsent`).
+            let bytes = unsafe { tight_from_upload(base as *const u8, &at, plan.rows, plan.row_bytes) };
+            drop(buffer);
+            add(IMAGES_UPLOAD, 1);
+            return Some(plan.image(bytes));
+        }
         Got::Card(hosted, plan) => (hosted, plan),
     };
     let began = std::time::Instant::now();
@@ -2285,6 +2448,19 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     // SAFETY: the read-back buffer's bytes hold each footprint.
     let bytes = unsafe { tight(bytes.as_ptr(), &plan.parts, plan.rows, plan.row_bytes) };
     Some(plan.image(bytes))
+}
+
+/// The first bytes of loaded handle `handle`'s memory as the title placed
+/// them, kept when it was handed out ([`Loaded::row_prefix_len`]), if they
+/// hold the `len` asked for (or the whole texture, a smaller one) and no
+/// resource object was ever made at the handle. The reader keeps a
+/// reference of its own. (clancy-larp 9149bb6.)
+pub fn placed_row_prefix(handle: u64, len: usize) -> Option<Arc<[u8]>> {
+    with_mips(|m| {
+        let r = record(m, handle).ok()?;
+        let bytes = r.loaded.as_ref()?.row_prefix.as_ref()?;
+        (bytes.len() >= len.min(r.range.size as usize)).then(|| bytes.clone())
+    })
 }
 
 /// The first `len` bytes of loaded handle `handle`'s memory as the title
@@ -2415,6 +2591,135 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
         }
     }
     out
+}
+
+/// [`tight`] for upload memory, which the CPU maps write-combined: plain
+/// loads there are not cached and go a few bytes at a time (megabytes of
+/// rows took tens of milliseconds), so the rows are read with streaming
+/// loads (`movntdqa`), 64 bytes at a time, where the processor has SSE4.1,
+/// and plainly where it has not. The bytes are the same either way.
+///
+/// # Safety
+/// `base` holds every footprint, and nothing writes them during the read.
+unsafe fn tight_from_upload(
+    base: *const u8,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    rows: u32,
+    row_bytes: u32,
+) -> Vec<u8> {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("sse4.1") {
+        let (rows, row_bytes) = (rows as usize, row_bytes as usize);
+        let total = parts.iter().map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes).sum();
+        let mut out = vec![0u8; total];
+        let mut at = 0;
+        for (_, f) in parts {
+            let pitch = f.Footprint.RowPitch as usize;
+            for row in 0..f.Footprint.Depth as usize * rows {
+                // SAFETY: the caller's for the source; `out` has `total`
+                // bytes, the rows' sum, so this row's lie inside it; SSE4.1
+                // was checked for just above.
+                unsafe { stream_read(out.as_mut_ptr().add(at), base.add(f.Offset as usize + row * pitch), row_bytes) };
+                at += row_bytes;
+            }
+        }
+        return out;
+    }
+    // SAFETY: the caller's.
+    unsafe { tight(base, parts, rows, row_bytes) }
+}
+
+/// Copies `len` bytes from `from`, in write-combined memory, to `to`: the
+/// bytes before `from`'s first 16-byte boundary and after its last one
+/// plainly, the rest with streaming loads (which need that alignment).
+///
+/// # Safety
+/// `from` and `to` hold `len` bytes each and do not overlap; the processor
+/// has SSE4.1.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn stream_read(to: *mut u8, from: *const u8, len: usize) {
+    use std::arch::x86_64::{__m128i, _mm_storeu_si128, _mm_stream_load_si128};
+    let head = from.align_offset(16).min(len);
+    // SAFETY: the caller's, for every copy, load and store below: each stays
+    // inside `len` bytes, and every streaming load is from a 16-byte
+    // boundary of `from` (past `head`, in steps of 16).
+    unsafe {
+        std::ptr::copy_nonoverlapping(from, to, head);
+        let mut at = head;
+        while at + 64 <= len {
+            let src = from.add(at).cast::<__m128i>();
+            let (a, b, c, d) = (
+                _mm_stream_load_si128(src),
+                _mm_stream_load_si128(src.add(1)),
+                _mm_stream_load_si128(src.add(2)),
+                _mm_stream_load_si128(src.add(3)),
+            );
+            let dst = to.add(at).cast::<__m128i>();
+            _mm_storeu_si128(dst, a);
+            _mm_storeu_si128(dst.add(1), b);
+            _mm_storeu_si128(dst.add(2), c);
+            _mm_storeu_si128(dst.add(3), d);
+            at += 64;
+        }
+        while at + 16 <= len {
+            _mm_storeu_si128(to.add(at).cast::<__m128i>(), _mm_stream_load_si128(from.add(at).cast::<__m128i>()));
+            at += 16;
+        }
+        std::ptr::copy_nonoverlapping(from.add(at), to.add(at), len - at);
+    }
+}
+
+#[cfg(test)]
+mod upload_read_tests {
+    use super::*;
+
+    fn part(offset: u64, depth: u32, pitch: u32) -> (u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT) {
+        let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: offset, ..Default::default() };
+        f.Footprint.Depth = depth;
+        f.Footprint.RowPitch = pitch;
+        (0, f)
+    }
+
+    #[test]
+    fn rows_read_from_upload_memory_are_the_rows_read_plainly() {
+        let source: Vec<u8> = (0..64 * 1024u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        // Rows of every length around the 16- and 64-byte steps, at offsets
+        // on and off a 16-byte boundary, over pieces of one and two slices,
+        // from a start shifted by 0 to 15 bytes.
+        for shift in 0..16usize {
+            for row_bytes in [1u32, 15, 16, 17, 63, 64, 65, 127, 200, 1000] {
+                for offset in [0u64, 3, 16, 77] {
+                    let parts = [part(offset, 1, 1024), part(offset + 8192, 2, 1040)];
+                    let base = source[shift..].as_ptr();
+                    // SAFETY: every footprint lies in `source` past `shift`
+                    // (the last row ends below 8192 + 77 + 6 * 1040 + 1000).
+                    let (plain, streamed) = unsafe {
+                        (tight(base, &parts, 3, row_bytes), tight_from_upload(base, &parts, 3, row_bytes))
+                    };
+                    assert_eq!(streamed, plain, "rows of {row_bytes} bytes from offset {offset}, shifted {shift}");
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_streamed_copy_is_the_bytes_whatever_its_alignment_and_length() {
+        if !std::is_x86_feature_detected!("sse4.1") {
+            return;
+        }
+        let source: Vec<u8> = (0..1024u32).map(|n| (n.wrapping_mul(40_503) >> 7) as u8).collect();
+        for start in 0..32 {
+            for len in [0usize, 1, 15, 16, 17, 31, 63, 64, 65, 129, 500] {
+                let mut out = vec![0xa5u8; len];
+                // SAFETY: `start + len` stays inside `source`, `out` holds
+                // `len` bytes, the two are apart, and SSE4.1 was checked for.
+                unsafe { stream_read(out.as_mut_ptr(), source[start..].as_ptr(), len) };
+                assert_eq!(out, source[start..start + len], "{len} bytes from {start}");
+            }
+        }
+    }
 }
 
 /// At the end of a place on this thread (`crate::streamed::placed`, with
@@ -2728,6 +3033,81 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod kept_ceiling_tests {
+    use super::{kept_cap_of, kept_ceiling};
+
+    #[test]
+    fn the_kept_textures_have_no_ceiling_unless_a_number_of_megabytes_asks_for_one() {
+        for none in [None, Some(""), Some("  "), Some("off"), Some("OFF"), Some("lots"), Some("-1"), Some("1.5")] {
+            assert_eq!(kept_cap_of(none), None, "{none:?}");
+        }
+        assert_eq!(kept_cap_of(Some("1024")), Some(1 << 30));
+        assert_eq!(kept_cap_of(Some(" 512\r\n")), Some(512 << 20));
+        // 0 keeps nothing: every texture let go is dropped.
+        assert_eq!(kept_cap_of(Some("0")), Some(0));
+        // A number past what bytes can count asks for none.
+        assert_eq!(kept_cap_of(Some(&u64::MAX.to_string())), None);
+        assert_eq!(kept_ceiling(None, false), None);
+        assert_eq!(kept_ceiling(Some(256 << 20), false), Some(256 << 20));
+    }
+
+    #[test]
+    fn while_the_guard_acts_the_kept_textures_hold_its_floor_or_a_lower_ceiling() {
+        let floor = crate::cardmem::GUARD_FLOOR;
+        assert_eq!(kept_ceiling(None, true), Some(floor));
+        assert_eq!(kept_ceiling(Some(4 << 30), true), Some(floor));
+        assert_eq!(kept_ceiling(Some(64 << 20), true), Some(64 << 20));
+        assert_eq!(kept_ceiling(Some(0), true), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod piece_tests {
+    use super::{BTreeSet, missing_pieces, place, relocated};
+    use whiskey_formats::texture::{Desc, Dimension, Layout, Swizzle};
+
+    #[test]
+    fn duplicate_and_unrequested_pieces_cannot_fill_a_gap() {
+        let mut done: Vec<_> = (0..16).flat_map(|l| (0..129).map(move |s| (l, s))).collect();
+        done.retain(|&(l, s)| (l + s) % 11 != 0);
+        done.reverse();
+        done.extend_from_within(..300);
+        let unique: BTreeSet<_> = done.iter().copied().collect();
+        for levels in [0..16, 2..8, 15..16, 7..7] {
+            for slices in [0, 1, 6, 64, 128, 130] {
+                let expected = levels.clone()
+                    .flat_map(|l| (0..slices).map(move |s| (l, s)))
+                    .filter(|piece| !unique.contains(piece))
+                    .count();
+                assert_eq!(missing_pieces(done.clone(), levels.clone(), slices), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_partial_array_keeps_only_the_shifted_levels_of_its_slice() {
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 64, height: 64, depth: 6, mips: 4, element_bytes: 4,
+            block: 1, samples: 1, swizzle: Swizzle(0),
+        }).unwrap();
+        let pieces = [(2, 3), (3, 1), (3, 4), (4, 1), (4, 3), (5, 4)];
+        let offset = layout.slice_size;
+        for slice in 1..6 {
+            let r = relocated(&layout, slice, offset, layout.size - offset, &pieces, 2);
+            for level in 0..4 {
+                let expected = if pieces.contains(&(level + 2, slice)) {
+                    place(&layout, level, slice).0 - offset
+                } else {
+                    0
+                };
+                assert_eq!(r.mips[level as usize].offset, expected);
+            }
+        }
     }
 }
 

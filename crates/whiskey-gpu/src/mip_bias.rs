@@ -22,12 +22,17 @@
 //! samplers whose LOD range is flat (`MinLOD >= MaxLOD`, which is also what
 //! `crate::sampler` makes of a console sampler without a mip filter), and
 //! point samplers (point minification and magnification, not anisotropic).
+//! A console sampler that carries the title's own upscaler bias (its
+//! secondary bias, which `crate::sampler` reads) gets no automatic offset:
+//! the title's is the same formula's, and both sampled about a level and a
+//! half finer than the console; a named offset is still added.
 //!
 //! Known limits:
 //!
 //! - static samplers (those of shader code, in root signatures:
 //!   `crate::pipeline`) are not touched, since they name the pipelines'
-//!   blobs on disk (`crate::pipeline::sampler_order`);
+//!   blobs on disk (`crate::pipeline::sampler_order`); nor is their
+//!   secondary bias read (`crate::sampler`'s module comment);
 //! - `auto` and `auto-soft` take the ratio as it stands when the sampler is
 //!   made ([`set_scale`], told by `crate::dlss` once the title's frame reset
 //!   is hooked, at each frame reset, where the title sizes its targets, and
@@ -206,12 +211,34 @@ fn apply(mut desc: D3D12_SAMPLER_DESC, offset: f32) -> (D3D12_SAMPLER_DESC, Verd
 
 /// The sampler the title made, with the switch's offset on its bias. Off (the
 /// default): `desc` as it came, at the cost of one `OnceLock` read.
-pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+/// `upscaler_bias`: the title's description carries its upscaler's own bias
+/// already (`crate::sampler::upscaler_bias`), and `auto` or `auto-soft`
+/// leave it as it is ([`adjusted`]).
+pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC, upscaler_bias: bool) -> D3D12_SAMPLER_DESC {
     let mode = mode();
     if mode == Mode::Off {
         return desc;
     }
-    apply(desc, offset(mode, render_ratio())).0
+    if upscaler_bias && matches!(mode, Mode::Auto | Mode::AutoSoft) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!("WHISKEY_MIP_BIAS: samplers that carry the title's own upscaler bias keep it, the layer's not added");
+        });
+    }
+    adjusted(desc, mode, render_ratio(), upscaler_bias)
+}
+
+/// `desc` with `mode`'s offset for the scene's width over the output's
+/// (`ratio`) on its bias. A sampler that carries the title's upscaler bias
+/// (`upscaler_bias`) gets no automatic offset: the title's is the same
+/// formula's, and the two together sampled every texture about a level and
+/// a half finer than the console, which shimmered under the upscaler
+/// (seen in a sibling layer's releases). A named offset is the player's own, and added.
+fn adjusted(desc: D3D12_SAMPLER_DESC, mode: Mode, ratio: Option<f32>, upscaler_bias: bool) -> D3D12_SAMPLER_DESC {
+    if upscaler_bias && matches!(mode, Mode::Auto | Mode::AutoSoft) {
+        return desc;
+    }
+    apply(desc, offset(mode, ratio)).0
 }
 
 #[cfg(test)]
@@ -342,8 +369,22 @@ mod tests {
             desc(|w| w[16] = 4),
             desc(|w| w[3] = 0),
         ] {
-            assert_eq!(format!("{:?}", adjust(d)), format!("{d:?}"));
+            assert_eq!(format!("{:?}", adjust(d, false)), format!("{d:?}"));
         }
+    }
+
+    #[test]
+    fn mip_bias_auto_adds_nothing_to_a_sampler_with_the_titles_upscaler_bias() {
+        let half = Some(0.5);
+        let own = desc(|w| (w[11], w[12]) = (0.0f32.to_bits(), (-2.0f32).to_bits()));
+        let none = desc(|w| w[11] = 0.0f32.to_bits());
+        for mode in [Mode::Auto, Mode::AutoSoft] {
+            assert_eq!(format!("{:?}", adjusted(own, mode, half, true)), format!("{own:?}"));
+            // One without it still gets the automatic offset.
+            assert!(adjusted(none, mode, half, false).MipLODBias < 0.0);
+        }
+        // A named offset is the player's own: added either way.
+        assert_eq!(adjusted(own, Mode::Offset(-0.5), half, true).MipLODBias, own.MipLODBias - 0.5);
     }
 
     #[test]

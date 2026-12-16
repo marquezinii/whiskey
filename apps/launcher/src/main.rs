@@ -24,6 +24,12 @@ mod brand;
 mod canvas;
 mod check;
 mod find;
+/// The game's settings as the layer offers them: the same table its menu in the game (F10) and
+/// `settings.ini` are made from, read here as source so the launcher depends on none of the
+/// layer's crates, and its rows and the game's menu cannot drift apart.
+#[allow(dead_code)]
+#[path = "../../../crates/whiskey-game/src/settings.rs"]
+mod game_settings;
 mod github;
 mod intro;
 mod json;
@@ -46,7 +52,10 @@ mod update;
 use canvas::{Canvas, Surface};
 use github::Release;
 use lang::tr;
-use options::{ADDONS, ANISOTROPY, AfterLaunch, DLSS_PRESETS, FRAME_RATES, Language, MipBias, Options, PadSymbols, Priority, RESOLUTIONS, STREAM_BUDGETS, Touchpad};
+use options::{
+    ADDONS, ANISOTROPY, AfterLaunch, DLSS_PRESETS, FRAME_RATES, Language, MipBias, Options, PadSymbols, Priority, RAY_TRACING, RESOLUTIONS,
+    RayTracing, STREAM_BUDGETS, ShaderWait, StickCurve, Touchpad,
+};
 use play::Layout;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -70,7 +79,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SW_SHOW, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetProcessDPIAware, SetTimer,
     SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_DEVICECHANGE, WM_DROPFILES, WM_ERASEBKGND,
     WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR,
-    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
+    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
 };
 
 /// The app's name, on its window and its messages.
@@ -95,10 +104,12 @@ const GAME_ENDED: u32 = WM_APP + 2;
 const SAVES_FOUND: u32 = WM_APP + 3;
 /// A version was put in place: the launcher starts again as it.
 const RESTART: u32 = WM_APP + 4;
-/// The timer that moves the animation over the page ([`intro`]), about 60 times a second, and the
-/// one that lights what the pointer came over.
+/// The timer that moves the animation over the page ([`intro`]), about 60 times a second, the
+/// one that lights what the pointer came over, and the one that carries what a click set moving
+/// ([`ui::moving`]). Each stops itself once what it moves is still.
 const INTRO_TIMER: usize = 1;
 const HOVER_TIMER: usize = 2;
+const MOTION_TIMER: usize = 3;
 const FRAME_MS: u32 = 15;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,6 +161,17 @@ pub struct App {
     pub page: Page,
     pub hover: Option<Hit>,
     pub hover_since: Instant,
+    /// The page left for the one shown, and when, while the new one comes in.
+    pub page_from: Option<(Page, Instant)>,
+    /// The row whose value a click just changed, which way, and when.
+    pub changed: Option<(Id, Part, Instant)>,
+    /// Where the rows were scrolled when a section was chosen in the index, and when: they glide
+    /// from there to it.
+    pub glide: Option<(i32, Instant)>,
+    /// The section chosen in the page's index, until the rows are scrolled by hand.
+    pub section: Option<usize>,
+    /// Whether Windows' animations are on: off, nothing moves.
+    pub motion: bool,
     /// The window's client area, at 96 dots an inch.
     pub size: (i32, i32),
     pub maximized: bool,
@@ -232,6 +254,11 @@ impl App {
             page: Page::Home,
             hover: None,
             hover_since: Instant::now(),
+            page_from: None,
+            changed: None,
+            glide: None,
+            section: None,
+            motion: ui::motion_on(),
             size: ui::FIRST_SIZE,
             maximized: false,
             scroll: [0; ui::PAGES.len()],
@@ -282,11 +309,48 @@ impl App {
     /// Reads the game's own picture settings the pages show.
     fn title_now(&mut self) {
         let (data, id) = (self.layout.data(), self.title_id());
-        self.title = [Id::Upscaler, Id::UpscalerMode, Id::Sharpening, Id::Reflex]
+        self.title = [Id::Upscaler, Id::UpscalerMode, Id::Sharpening, Id::FrameGeneration, Id::Reflex]
             .into_iter()
+            .chain(ui::menu_rows())
             .filter_map(ui::title_values)
             .map(|(_, key, _)| (key, system::title_value(&data, id, key)))
             .collect();
+        // And those the presets set, which tell Balanced from Series S (`Preset::of`), and the
+        // five ray-tracing ones the game's minimum sets.
+        for key in Preset::title_keys_read().chain(system::RAY_TRACING_FIELDS) {
+            if !self.title.iter().any(|(k, _)| *k == key) {
+                self.title.push((key, system::title_value(&data, id, key)));
+            }
+        }
+        // The cap is the game's setting, which the menu in the game (F10) changes too: the last
+        // change either way is the one shown, and the one `options.ini` keeps at its next save.
+        let file = system::title_value(&data, id, "frame_rate");
+        self.options.frame_rate = options::frame_rate_now(self.options.frame_rate, Some(&file));
+        // The same for the game's minimum: it stands while the five are at their least. One the
+        // menu changed since is the last change: the row says On, and nothing is put back over it.
+        // Read only; the game's settings are written at a click alone.
+        if !system::ray_tracing_at_least(&self.title) {
+            if self.options.ray_tracing == RayTracing::GameMinimum {
+                self.options.ray_tracing = RayTracing::On;
+            }
+            self.options.ray_tracing_kept.clear();
+        }
+    }
+
+    /// The Ray tracing row's change from `before` to the options' value now, in the game's
+    /// settings (`system::ray_tracing_change`): the five written at their least, or put back, and
+    /// what is kept to put back. Before the options are saved, which hold what is kept.
+    fn ray_tracing_now(&mut self, before: RayTracing) {
+        let (writes, kept) =
+            system::ray_tracing_change(before, self.options.ray_tracing, &self.title, &self.options.ray_tracing_kept);
+        let (data, id) = (self.layout.data(), self.title_id());
+        for (section, key, value) in writes {
+            if let Err(e) = system::set_title_value(&data, id, section, key, value) {
+                self.note = e;
+            }
+        }
+        self.options.ray_tracing_kept = kept;
+        self.title_now();
     }
 
     /// The game's settings of the first start's preset, once the game's folder is known.
@@ -347,7 +411,8 @@ fn start() -> Result<(), String> {
             a.preset = preset;
             a.check_now();
             if a.first_start {
-                preset.apply(&mut a.options);
+                // Not asked for: fast math, which changes the picture, is left to the player.
+                preset.suggest(&mut a.options);
                 a.seed = preset.title_settings();
                 a.save();
                 a.seed_now();
@@ -878,6 +943,18 @@ fn pick_saves(hwnd: HWND, configuration: &str) -> Option<saves::Found> {
 
 // --- Playing --------------------------------------------------------------------------------
 
+/// Before a start: what an earlier version's `options.ini` carries over to the game's settings
+/// ([`system::carried_over`]), written there once, `options.ini` saved without it. Only before a
+/// start, so that a screenshot or a look at the pages writes nothing.
+fn carry_over(a: &mut App) {
+    match system::carry_over(&mut a.options, &a.layout.data()) {
+        Ok(true) => a.save(),
+        Ok(false) => {}
+        Err(e) => a.note = e,
+    }
+    a.title_now();
+}
+
 /// Starts the game with this PC's card as the layer takes it: its video memory, and whether it is
 /// AMD's.
 fn start_game(a: &App) -> Result<std::process::Child, String> {
@@ -920,6 +997,7 @@ fn play(hwnd: HWND) {
             return Some(Err(format!("{}\n\n{}", tr("The game cannot start:", "O jogo não pode abrir:"), blocking.join("\n\n"))));
         }
         a.seed_now();
+        carry_over(a);
         Some(start_game(a).map(|child| {
             a.running = true;
             a.note = tr("The game is running. In the game: F9 performance, F10 settings.", "O jogo está rodando. No jogo: F9 desempenho, F10 ajustes.").to_owned();
@@ -1002,6 +1080,7 @@ fn quick_play(mut a: App) -> Result<(), String> {
     if !blocking.is_empty() {
         return Err(format!("{}\n\n{}", tr("The game cannot start:", "O jogo não pode abrir:"), blocking.join("\n\n")));
     }
+    carry_over(&mut a);
     let child = start_game(&a)?;
     let began = Instant::now();
     let day = saves::stamp().chars().take(10).collect::<String>();
@@ -1051,9 +1130,8 @@ fn step(o: &mut Options, id: Id, back: bool) -> bool {
         Id::Vsync => o.vsync = !o.vsync,
         Id::Vrr => o.vrr = !o.vrr,
         Id::TriggerStrength => o.trigger_strength = around(&[0, 1, 2], &o.trigger_strength.min(2), back),
-        Id::FrameGeneration => o.frame_generation = !o.frame_generation,
         Id::DlssPreset => o.dlss_preset = around(&DLSS_PRESETS, &o.dlss_preset, back),
-        Id::RayTracing => o.ray_tracing = !o.ray_tracing,
+        Id::RayTracing => o.ray_tracing = around(&RAY_TRACING, &o.ray_tracing, back),
         Id::TextureBudget => {
             let mut budgets: Vec<Option<u64>> = vec![None];
             budgets.extend(STREAM_BUDGETS.iter().map(|&mb| Some(mb)));
@@ -1062,7 +1140,7 @@ fn step(o: &mut Options, id: Id, back: bool) -> bool {
         Id::MipBias => o.mip_bias = around(&[MipBias::Off, MipBias::Soft, MipBias::Auto], &o.mip_bias, back),
         Id::Anisotropy => o.anisotropy = around(&ANISOTROPY, &o.anisotropy, back),
         Id::FastMath => o.fast_math = around(&[0, 1, 2], &o.fast_math.min(2), back),
-        Id::ShaderWait => o.shader_wait_needed = !o.shader_wait_needed,
+        Id::ShaderWait => o.shader_wait = around(&[ShaderWait::Auto, ShaderWait::Every, ShaderWait::Needed], &o.shader_wait, back),
         Id::RecordPriority => o.record_priority = !o.record_priority,
         Id::RecordingThreads => o.recording_threads_auto = !o.recording_threads_auto,
         Id::AmdCompatibility => o.amd_compatibility = !o.amd_compatibility,
@@ -1077,12 +1155,16 @@ fn step(o: &mut Options, id: Id, back: bool) -> bool {
             o.licenses = around(&sets, &o.licenses, back);
         }
         Id::MouseKeyboard => o.mouse_keyboard = !o.mouse_keyboard,
+        Id::AudioThreads => o.audio_threads = !o.audio_threads,
         Id::ModsOn => o.mods = !o.mods,
         Id::ModsUpdate => o.update_mods = !o.update_mods,
         Id::PadSymbols => o.pad_symbols = around(&[PadSymbols::Auto, PadSymbols::Xbox, PadSymbols::PlayStation], &o.pad_symbols, back),
         Id::AdaptiveTriggers => o.adaptive_triggers = !o.adaptive_triggers,
         Id::Haptics => o.haptics = !o.haptics,
         Id::Touchpad => o.touchpad = around(&[Touchpad::On, Touchpad::Map, Touchpad::Split, Touchpad::Off], &o.touchpad, back),
+        Id::VibrationFollowsInput => o.vibration_follows_input = !o.vibration_follows_input,
+        Id::SwapFaceButtons => o.swap_face_buttons = !o.swap_face_buttons,
+        Id::StickCurve => o.stick_curve = around(&[StickCurve::Default, StickCurve::Smooth, StickCurve::SmoothAim], &o.stick_curve, back),
         Id::AutoUpdate => o.check_updates = !o.check_updates,
         Id::Language => o.language = around(&[Language::Auto, Language::English, Language::Portuguese], &o.language, back),
         _ => return false,
@@ -1093,13 +1175,32 @@ fn step(o: &mut Options, id: Id, back: bool) -> bool {
 /// What a click on the part `part` of the row `id` does.
 fn act(hwnd: HWND, id: Id, part: Part) {
     let back = part == Part::Back;
+    // While the game runs its settings file is F10's (`ui::writes_title_settings`): the row is
+    // shown disabled, and a quick option for it does nothing either.
+    if ui::writes_title_settings(id) && app(|a| a.running) {
+        return;
+    }
     // An option of `options.ini`: its next value, saved at once.
     if app(|a| {
+        let before = a.options.ray_tracing;
         let stepped = step(&mut a.options, id, back);
         if stepped {
-            a.save();
+            // Cleared first, so that what the steps below and the save say stays.
             a.note.clear();
+            // The game's minimum is in the game's settings: written there, or put back, before
+            // the save, which holds what is kept to put back.
+            if id == Id::RayTracing {
+                a.ray_tracing_now(before);
+            }
+            a.save();
             lang::set(a.options.language);
+            // The cap's step goes to the game's settings, where F10 changes it too.
+            if id == Id::FrameRate {
+                let fps = options::game_frame_rate(a.options.frame_rate).to_string();
+                if let Err(e) = system::set_title_value(&a.layout.data(), a.title_id(), "picture", "frame_rate", &fps) {
+                    a.note = e;
+                }
+            }
         }
         stepped
     }) {
@@ -1109,8 +1210,13 @@ fn act(hwnd: HWND, id: Id, part: Part) {
     if let Some((section, key, values)) = ui::title_values(id) {
         app(|a| {
             let now = a.title.iter().find(|(k, _)| *k == key).map_or("default", |(_, v)| v.as_str());
-            let at = values.iter().position(|v| *v == now).unwrap_or(0);
-            let next = values[if back { (at + values.len() - 1) % values.len() } else { (at + 1) % values.len() }];
+            // FSR's frame generation makes one picture to each frame: 3x and 4x are NVIDIA's.
+            let values = if id == Id::FrameGeneration && !a.pc.as_ref().is_some_and(|p| p.nvidia) {
+                &values[..ui::FRAME_GENERATION_ELSEWHERE]
+            } else {
+                values
+            };
+            let next = ui::next_title_value(values, now, back);
             let (data, title) = (a.layout.data(), a.title_id());
             match system::set_title_value(&data, title, section, key, next) {
                 Ok(()) => a.note.clear(),
@@ -1122,7 +1228,7 @@ fn act(hwnd: HWND, id: Id, part: Part) {
     }
     match id {
         Id::Preset => app(|a| {
-            let now = Preset::of(&a.options);
+            let now = Preset::of(&a.options, &a.title);
             let next = match now {
                 Some(p) => around(&PRESETS, &p, back),
                 None => a.preset,
@@ -1275,6 +1381,15 @@ fn act(hwnd: HWND, id: Id, part: Part) {
                 });
             }
         }
+        Id::Exclusions => {
+            if back {
+                let cache = app(|a| a.folder("cache"));
+                let _ = std::fs::create_dir_all(&cache);
+                open(hwnd, &cache, None);
+            } else {
+                open_windows_security(hwnd);
+            }
+        }
         Id::Report => open_address(hwnd, &format!("{}/issues/new/choose", brand::WEBSITE)),
         Id::Discuss => open_address(hwnd, &format!("{}/discussions", brand::WEBSITE)),
         Id::Source => open_address(hwnd, brand::WEBSITE),
@@ -1399,6 +1514,10 @@ fn click(hwnd: HWND, hit: Hit) {
     match hit {
         Hit::Play => play(hwnd),
         Hit::Nav(page) => app(|a| {
+            if a.page != page {
+                a.page_from = Some((a.page, Instant::now()));
+                a.section = None;
+            }
             a.page = page;
             a.note.clear();
             if page == Page::Controller {
@@ -1428,7 +1547,19 @@ fn click(hwnd: HWND, hit: Hit) {
                 install_version(hwnd, release);
             }
         }
-        Hit::Row(id, part) => act(hwnd, id, part),
+        Hit::Row(id, part) => {
+            app(|a| a.changed = Some((id, part, Instant::now())));
+            act(hwnd, id, part);
+        }
+        Hit::Section(i) => {
+            // From where the rows are on the screen, though they are still gliding.
+            let (from, to) = with_canvas(|c| app(|a| (ui::scroll_shown(c, a), ui::section_scroll(c, a, i))));
+            app(|a| {
+                a.glide = Some((from, Instant::now()));
+                a.scroll[a.page.index()] = to;
+                a.section = Some(i);
+            });
+        }
         Hit::CloseIntro => close_intro(hwnd),
     }
 }
@@ -1475,6 +1606,15 @@ fn open_address(hwnd: HWND, address: &str) {
         return;
     }
     let (verb, address) = (wide("open"), wide(address));
+    // SAFETY: NUL-terminated strings that outlive the call.
+    unsafe { ShellExecuteW(hwnd, verb.as_ptr(), address.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
+}
+
+/// Opens Windows Security at its virus and threat protection settings, where the player can add
+/// an exclusion by hand. Only this one fixed address: the launcher adds none itself.
+fn open_windows_security(hwnd: HWND) {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let (verb, address) = (wide("open"), wide("windowsdefender://threatsettings"));
     // SAFETY: NUL-terminated strings that outlive the call.
     unsafe { ShellExecuteW(hwnd, verb.as_ptr(), address.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
 }
@@ -1700,13 +1840,14 @@ fn paint_into(w: i32, h: i32, a: &App, shown: impl FnOnce(&Surface)) {
                 let mut backdrop = cell.borrow_mut();
                 let key = (a.background_number, w, h);
                 if backdrop.as_ref().is_none_or(|b| b.key != key) {
-                    ui::draw_backdrop(&mut c, a.size, a.background.as_deref());
-                    *backdrop = Some(ui::Backdrop { key, pixels: c.pixels().to_vec() });
-                } else if let Some(b) = backdrop.as_ref() {
-                    c.copy(&b.pixels);
+                    *backdrop = Some(ui::Backdrop::draw(&mut c, key, a.size, a.background.as_deref()));
+                }
+                if let Some(b) = backdrop.as_ref() {
+                    // The home page's holds its whiskey; the others' do not.
+                    c.copy(b.of(a.page));
+                    ui::paint(&mut c, a, b.of(a.page));
                 }
             });
-            ui::paint(&mut c, a);
         }
         shown(surface);
     });
@@ -1810,7 +1951,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     } as isize;
                 }
                 // The bar drags the window (and a double click maximizes it), but for its buttons.
-                if app(|a| ui::on_caption(a, unscaled(at.x), unscaled(at.y))) {
+                if with_canvas(|c| app(|a| ui::on_caption(c, a, unscaled(at.x), unscaled(at.y)))) {
                     return HTCAPTION as isize;
                 }
                 return HTCLIENT as isize;
@@ -1892,6 +2033,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 }
                 return 0;
             }
+            WM_TIMER if wparam == MOTION_TIMER => {
+                if !app(|a| ui::moving(a)) {
+                    KillTimer(hwnd, MOTION_TIMER);
+                }
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                return 0;
+            }
+            // A setting of Windows' changed: its animations may have been turned on or off.
+            WM_SETTINGCHANGE => {
+                app(|a| a.motion = ui::motion_on());
+            }
             WM_TIMER if wparam == HOVER_TIMER => {
                 if app(|a| a.hover.is_none() || a.hover_since.elapsed() >= ui::HOVER) {
                     KillTimer(hwnd, HOVER_TIMER);
@@ -1957,11 +2109,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             }
             WM_MOUSEWHEEL => {
                 let notches = (wparam >> 16 & 0xFFFF) as i16 as i32;
-                let room = with_canvas(|c| app(|a| ui::scroll_room(c, a)));
+                let (room, shown) = with_canvas(|c| app(|a| (ui::scroll_room(c, a), ui::scroll_shown(c, a))));
                 app(|a| {
                     if a.intro.is_none() {
                         let at = &mut a.scroll[a.page.index()];
-                        *at = (*at - notches * 58 / 120).clamp(0, room);
+                        // From where the rows are shown, should they be gliding.
+                        let shown = a.glide.map_or(*at, |_| shown);
+                        *at = (shown - notches * 58 / 120).clamp(0, room);
+                        a.glide = None;
+                        a.section = None;
                         a.hover = None;
                     }
                 });
@@ -2004,6 +2160,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 let (x, y) = (unscaled(x), unscaled(y));
                 if let Some(hit) = with_canvas(|c| app(|a| ui::hit_at(c, a, x, y))) {
                     click(hwnd, hit);
+                    // What the click set moving is carried, frame by frame, until it is still.
+                    if app(|a| ui::moving(a)) {
+                        SetTimer(hwnd, MOTION_TIMER, FRAME_MS, None);
+                    }
                     if WINDOW.load(Ordering::Relaxed) != 0 {
                         with_canvas(|c| app(|a| a.hover = ui::hit_at(c, a, x, y)));
                         InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -2114,7 +2274,6 @@ mod tests {
             Id::Vsync,
             Id::Vrr,
             Id::TriggerStrength,
-            Id::FrameGeneration,
             Id::DlssPreset,
             Id::RayTracing,
             Id::TextureBudget,
@@ -2131,12 +2290,16 @@ mod tests {
             Id::AfterLaunch,
             Id::Addons,
             Id::MouseKeyboard,
+            Id::AudioThreads,
             Id::ModsOn,
             Id::ModsUpdate,
             Id::PadSymbols,
             Id::AdaptiveTriggers,
             Id::Haptics,
             Id::Touchpad,
+            Id::VibrationFollowsInput,
+            Id::SwapFaceButtons,
+            Id::StickCurve,
             Id::AutoUpdate,
             Id::Language,
         ] {

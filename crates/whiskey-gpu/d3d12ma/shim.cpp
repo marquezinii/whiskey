@@ -19,6 +19,17 @@
 // megabytes, leave free space in which no large texture fits, and a heap is then made for one with
 // hundreds of megabytes free (a drive as a Series S: 12 heaps made so with 600 to 870 MB free).
 //
+// Where in a heap a piece is cut (`fit`, `WHISKEY_TEXHEAP_FIT`: on by default where the card is short of room, 1 or 0 for any card): the allocator's
+// own choice takes the piece from a larger free range first and splits it, the smallest-memory
+// strategy takes the free range nearest the piece's size first, so that a small texture fills the
+// hole a small texture left and the large free ranges stay whole for the large textures. Which heap
+// is looked at first is the same (the pool's, by free space: `BlockVector::AllocatePage`); only the
+// search inside a heap differs, and so what is taken is not: the size and alignment of every
+// piece, the budget rule (`grow`) and the textures' detail are as they were. What it costs is a
+// walk of the free ranges of about the piece's size, on the thread that places the texture.
+// The idea is DarlingLucia's `texheap_fit` (Praisser/DarlingLucia, commit b9bae8ef, GPL-3.0),
+// written anew.
+//
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
 // the texture, whoever held it last.
 #include "D3D12MemAlloc.h"
@@ -31,14 +42,18 @@ struct Heaps {
     // [0] textures that are no targets, [1] targets, [2] textures placed on 4 KiB (no targets).
     D3D12MA::Pool* pools[3];
     UINT64 block;
+    // The strategy flag of every piece cut from a pool: the smallest-memory one, or none.
+    D3D12MA::ALLOCATION_FLAGS fit;
 };
 
 static D3D12_HEAP_FLAGS holds(int target) {
     return target ? D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES : D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
 }
 
-// The allocator and its pools of heaps of `block` bytes.
-extern "C" HRESULT whiskey_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, Heaps** heaps) {
+// The allocator and its pools of heaps of `block` bytes, whose pieces are cut with the smallest-memory
+// strategy where `fit` is not 0.
+extern "C" HRESULT whiskey_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, int fit,
+                                          Heaps** heaps) {
     *heaps = nullptr;
     D3D12MA::ALLOCATOR_DESC desc = {};
     desc.pDevice = device;
@@ -47,6 +62,7 @@ extern "C" HRESULT whiskey_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* ad
     desc.Flags = D3D12MA::ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED;
     Heaps made = {};
     made.block = block;
+    made.fit = fit ? D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY : D3D12MA::ALLOCATION_FLAG_NONE;
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made.allocator);
     for (int i = 0; SUCCEEDED(hr) && i < 3; ++i) {
         D3D12MA::POOL_DESC pool = {};
@@ -113,10 +129,10 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     } else {
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[on_small ? 2 : target];
-        in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+        in.Flags = heaps->fit | (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
         if (FAILED(hr) && !grow) {
-            in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+            in.Flags = heaps->fit;
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
             *how = 1;
         }

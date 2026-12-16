@@ -8,7 +8,7 @@
 //! load, they are loaded here as without it.
 //!
 //! Ported from VODKA (skuza-oss/vodka, commit 926b76c), GPL-3.0-or-later, itself ported from
-//! LarpCity's `apps/larp/src/mods.rs` (the `mods\` loader; neither its MFG Unlocker, `winmm.dll`
+//! larp (the `mods\` loader; neither its MFG Unlocker, `winmm.dll`
 //! and host-name parts nor VODKA's built-in ultrawide are part of this port).
 
 use std::collections::HashSet;
@@ -133,7 +133,7 @@ fn mod_dirs() -> Vec<PathBuf> {
 /// Loads the `.dll` and `.asi` mods ([`mod_dirs`], [`load_folders`]), unless
 /// `WHISKEY_NO_MODS=1`.
 pub fn load_mods() {
-    if std::env::var("WHISKEY_NO_MODS").is_ok_and(|v| v.trim() == "1") {
+    if whiskey_core::switch::switch("WHISKEY_NO_MODS", false) {
         tracing::info!("mods: off (WHISKEY_NO_MODS=1)");
         return;
     }

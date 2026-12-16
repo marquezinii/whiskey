@@ -41,12 +41,12 @@ use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
 pub(crate) fn check() -> bool {
     static CHECK: OnceLock<bool> = OnceLock::new();
     cfg!(feature = "diagnostics")
-        && *CHECK.get_or_init(|| std::env::var_os("WHISKEY_DSTORAGE_CACHE_CHECK").is_some_and(|v| v == "1"))
+        && *CHECK.get_or_init(|| whiskey_core::switch::switch("WHISKEY_DSTORAGE_CACHE_CHECK", false))
 }
 
-/// The decoded-data cache's magic, as the layer Whiskey started from wrote it: kept, so a cache
-/// moved from an earlier install (the launcher's transfer) is read, not made again.
-const MAGIC: &[u8; 16] = b"yotikz dstorage\0";
+/// The decoded-data cache's magic. A cache from another layer or an earlier format has another
+/// header and is made again (the identity after it changes with fast-bcpack's version anyway).
+const MAGIC: &[u8; 16] = b"whiskey dstore\0\0";
 /// The layout of the two files.
 const FORMAT: u32 = 1;
 /// Magic and identity.
@@ -54,7 +54,7 @@ const HEADER: u64 = 48;
 const KEY: usize = 48;
 /// Key, data offset, path length, decoded length, decoded CRC, own CRC.
 const INDEX_RECORD: usize = KEY + 8 + 4 + 4 + 4 + 4;
-const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"LDSR");
+const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"WDSR");
 /// Magic, path length, key.
 const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Decoded bytes waiting for the writer.
@@ -177,6 +177,13 @@ fn identity() -> [u8; 32] {
     }
     // the A/B switch changes what the decoder writes for BC7
     hash.update(&[u8::from(whiskey_formats::bcpack::old_bc7_reading())]);
+    // So does fast-bcpack's going first: it writes what our decoder writes on
+    // the streams ours takes, but takes some ours refuses, and a stream with
+    // bytes after it ours may end differently. Its release and its switch
+    // are part of what fills the store, and turning it off is a clean A/B.
+    let fast = whiskey_formats::bcpack::fast_decoding() && !whiskey_formats::bcpack::old_bc7_reading();
+    hash.update(&[u8::from(fast)]);
+    hash.update(whiskey_formats::bcpack::FAST_VERSION.as_bytes());
     *hash.finalize().as_bytes()
 }
 

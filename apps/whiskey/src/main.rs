@@ -6,6 +6,7 @@
 mod agility;
 mod census;
 mod copyback;
+mod cpuuse;
 mod heap_events;
 mod hooks;
 mod inspect;
@@ -26,8 +27,13 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// The layer's own allocations (the title's memory is its own): mimalloc, whose per-thread pools
 /// take the many small allocations each submission and draw makes without the system heap's
 /// lock, which the title's recording threads, the submission and the workers all went through.
+/// Not in a diagnostics build: there the layer counts its own blocks with an allocator of its own
+/// (whiskey-gpu's copystat), and a program has one.
+#[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+#[cfg(feature = "diagnostics")]
+use mimalloc as _;
 
 #[derive(Parser)]
 #[command(
@@ -207,8 +213,16 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
-            // Mods load before the title is mapped and started.
             if execute {
+                // The cushion below 4 GiB for the title's 32-bit memory, before anything else
+                // is mapped into the process: mods and the libraries they pull in, the title's
+                // file read whole, its libraries, the driver's. Each takes address space where
+                // the system puts it, often low; what is left below 4 GiB later may not hold the
+                // title's 32-bit pools, and a refused 32-bit allocation ends the title at its
+                // first frame, out of memory. (clancy-larp ae68371, ka1qux/clancy-larp,
+                // GPL-3.0-or-later.) `run` asks again; the second ask keeps this one.
+                whiskey_hle::modules::xmem::reserve_low4g_cushion();
+                // Mods load before the title is mapped and started.
                 mods::load_mods();
             }
             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)

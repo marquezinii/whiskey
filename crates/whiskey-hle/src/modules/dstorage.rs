@@ -484,19 +484,86 @@ fn depth_now() -> (usize, usize) {
 
 /// The workers' priority (`WHISKEY_DSTORAGE_PRIORITY`, read once): below
 /// the title's threads by default, `lowest` lower still, `0` as Windows
-/// gives it (the title's own). The workers read, inflate, copy and detile
-/// (`whiskey_gpu::mips::landed`): in a town run's slowest frames that was
-/// about 135 ms of processor a frame between them, at the title's own
-/// priority on a 12-thread processor, and the title's recording phases took
-/// twice as long in those frames as in the fast ones (a Tracy capture). Below
-/// it, a recording thread that becomes ready takes a worker's place at once;
-/// the workers run on what is left, which most frames have plenty of.
+/// gives it (the title's own), `above` over it. The workers read, inflate,
+/// copy and detile (`whiskey_gpu::mips::landed`): in a town run's slowest
+/// frames that was about 135 ms of processor a frame between them, at the
+/// title's own priority on a 12-thread processor, and the title's recording
+/// phases took twice as long in those frames as in the fast ones (a Tracy
+/// capture). Below it, a recording thread that becomes ready takes a
+/// worker's place at once; the workers run on what is left, which most
+/// frames have plenty of.
+///
+/// `above` is for an A/B of the other side of that trade: a texture or a
+/// stretch of road that lands frames late is detail the console shows and
+/// the player does not, and above the title's threads the reads land sooner
+/// while the recording waits for them. A sibling layer runs its workers
+/// above normal and found roads and textures that
+/// came late on an AMD card came in time; nothing of it is measured here.
+/// With `WHISKEY_DSTORAGE_YIELD_MS` the workers also give way while the
+/// title submits ([`yield_ms`]).
 fn worker_priority() -> Option<i32> {
-    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST};
-    match std::env::var("WHISKEY_DSTORAGE_PRIORITY").ok().as_deref().map(str::trim) {
-        Some("0") | Some("normal") => None,
+    worker_priority_of(std::env::var("WHISKEY_DSTORAGE_PRIORITY").ok().as_deref())
+}
+
+/// [`worker_priority`] for a value of `WHISKEY_DSTORAGE_PRIORITY` (`None`:
+/// not set), whatever its case and with the blanks around it left out;
+/// a value that is none of the words is the default.
+fn worker_priority_of(value: Option<&str>) -> Option<i32> {
+    use windows_sys::Win32::System::Threading::{
+        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST,
+    };
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("normal") => None,
         Some("lowest") => Some(THREAD_PRIORITY_LOWEST),
+        Some("above") => Some(THREAD_PRIORITY_ABOVE_NORMAL),
+        // `0`, and the other words a switch is off for: not lowered.
+        Some(v) if !v.is_empty() && !whiskey_core::switch::switch_on(v) => None,
         _ => Some(THREAD_PRIORITY_BELOW_NORMAL),
+    }
+}
+
+/// `WHISKEY_DSTORAGE_YIELD_MS=N` (read once; unset or 0: off, as before;
+/// at most 20): after each read it has finished and published, a worker
+/// that finds a title thread inside a submission of ours
+/// (`whiskey_gpu::queue::submitting`) waits, without the scheduler's lock,
+/// until none is or N ms have gone by, before it takes the next read. The
+/// frame waits for that thread (the copies a submission is prepared with
+/// run on it), and with the workers at `above` they would take its
+/// processor. Reads are only delayed, never dropped or reordered. The wait
+/// is in steps of the system's timer, about 1 ms under the layer's
+/// `timeBeginPeriod(1)`, so a worker may wait up to a step past the
+/// submission's end. A submission that waits for the card (where it settles
+/// flights) is counted too, so a worker may stand aside while the processor
+/// is free: one more reason the switch is off and for an A/B.
+///
+/// The idea is a sibling layer's (its workers give way while a submission
+/// waits for its lists' translators), written anew for where this layer's frame
+/// waits.
+fn yield_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = yield_ms_of(std::env::var("WHISKEY_DSTORAGE_YIELD_MS").ok().as_deref());
+        if ms != 0 {
+            tracing::info!(ms, "dstorage: the workers give way while a title thread submits (WHISKEY_DSTORAGE_YIELD_MS)");
+        }
+        ms
+    })
+}
+
+/// The longest wait [`yield_ms`] takes.
+const YIELD_MOST_MS: u64 = 20;
+
+/// [`yield_ms`] for a value of `WHISKEY_DSTORAGE_YIELD_MS` (`None`: not set):
+/// a whole number of milliseconds up to [`YIELD_MOST_MS`]; anything else 0.
+fn yield_ms_of(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(YIELD_MOST_MS)
+}
+
+/// Waits while a title thread submits, for `ms` at most ([`yield_ms`]).
+fn give_way(ms: u64) {
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    while whiskey_gpu::queue::submitting() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
 
@@ -515,6 +582,7 @@ fn work(scheduler: &'static Scheduler) {
         // SAFETY: this thread's own handle.
         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
     }
+    let give_way_ms = yield_ms();
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -540,6 +608,13 @@ fn work(scheduler: &'static Scheduler) {
             scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
+        // The read is finished and published: the wait holds nothing back
+        // but this worker's next read.
+        if give_way_ms != 0 && whiskey_gpu::queue::submitting() {
+            drop(lanes);
+            give_way(give_way_ms);
+            lanes = scheduler.lock();
+        }
     }
 }
 
@@ -931,8 +1006,27 @@ extern "system" fn submit(this: QueueRef) {
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
     lanes.submit(id);
-    scheduler.work.notify_all();
+    // A worker for each command, not all of them: woken all at each submit,
+    // most found nothing to start and slept again, each wake a switch on a
+    // processor the render threads share. A worker that starts one looks for
+    // the next before it sleeps, and one refused for room is woken again by
+    // the finish that makes it (`starved`).
+    for _ in 0..wakes(pending) {
+        scheduler.work.notify_one();
+    }
 }
+
+/// The workers a submit of `commands` wakes: one for each, one at least (a
+/// submit of none wakes one as a submit always did), at most [`WAKES_MOST`].
+/// Each command is one read or one status, never cut into more.
+///
+/// The idea from clancy-larp 1e7e961 (GPL-3.0); written anew.
+fn wakes(commands: usize) -> usize {
+    commands.clamp(1, WAKES_MOST)
+}
+
+/// More workers than any processor has threads for.
+const WAKES_MOST: usize = 256;
 
 /// Ends the queue whatever its reference count: what was not started never
 /// completes, and this returns once the reads already running have
@@ -1177,7 +1271,13 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
 
 /// The tables whiskey ships with.
 fn load_bcpack_tables() -> Result<Tables, String> {
-    Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
+    let tables = Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))?;
+    tracing::info!(
+        fast = tables.decodes_fast(),
+        version = bcpack::FAST_VERSION,
+        "dstorage: BCPack decoded by fast-bcpack first, ours where it refuses (WHISKEY_FAST_BCPACK=0: ours alone)"
+    );
+    Ok(tables)
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
@@ -1212,6 +1312,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         .state
         .file;
     let mut done = 0;
+    let mut waited = 0;
     loop {
         if done == out.len() {
             break Ok(());
@@ -1219,9 +1320,40 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         match read_at(file, &mut out[done..], request.offset + done as u64) {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
+            // Windows out of a kernel resource for the moment (seen on PCs short of memory as
+            // hundreds of failed reads, then the title's assertion): wait and read again, for
+            // about a second and a half at most.
+            Err(error) if transient(&error) && waited < RETRY_WAITS.len() => {
+                retried(&error);
+                std::thread::sleep(std::time::Duration::from_millis(RETRY_WAITS[waited]));
+                waited += 1;
+            }
             Err(error) => break Err(from_win32(&error)),
         }
     }
+}
+
+/// The waits before each new try of a read Windows refused for want of a
+/// resource, in ms: 1.5 s in all, then the read fails as before. (From
+/// vodka-rdna's pull request 26, VGLALALA/vodka-rdna, GPL-3.0; its issue 16
+/// saw such reads fail and the title stop at its assertion.)
+const RETRY_WAITS: [u64; 8] = [2, 5, 10, 20, 50, 100, 300, 1000];
+
+/// Whether a read failed for want of a resource that may be had a moment
+/// later: `ERROR_NO_SYSTEM_RESOURCES` (1450), `ERROR_NONPAGED_SYSTEM_RESOURCES`
+/// (1451), `ERROR_PAGED_SYSTEM_RESOURCES` (1452), `ERROR_WORKING_SET_QUOTA`
+/// (1453), `ERROR_COMMITMENT_LIMIT` (1455), `ERROR_NOT_ENOUGH_MEMORY` (8),
+/// `ERROR_OUTOFMEMORY` (14).
+fn transient(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(8 | 14 | 1450 | 1451 | 1452 | 1453 | 1455))
+}
+
+/// Says the first read tried again, with its error.
+fn retried(error: &std::io::Error) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(%error, "dstorage: Windows refused a read for want of a resource; it is read again after a wait (said once)");
+    });
 }
 
 /// Reads into `out` from `file` at `at`: how many bytes came (0 at the end).
@@ -1348,6 +1480,63 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_workers_run_below_the_title_unless_asked_otherwise() {
+        use windows_sys::Win32::System::Threading::{
+            THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST,
+        };
+        for unset_or_unknown in [None, Some(""), Some(" "), Some("1"), Some("high"), Some("above_normal")] {
+            assert_eq!(worker_priority_of(unset_or_unknown), Some(THREAD_PRIORITY_BELOW_NORMAL), "{unset_or_unknown:?}");
+        }
+        for title_own in ["0", "normal", " Normal\r\n"] {
+            assert_eq!(worker_priority_of(Some(title_own)), None, "{title_own:?}");
+        }
+        assert_eq!(worker_priority_of(Some("lowest")), Some(THREAD_PRIORITY_LOWEST));
+        for above in ["above", " ABOVE ", "Above\r\n"] {
+            assert_eq!(worker_priority_of(Some(above)), Some(THREAD_PRIORITY_ABOVE_NORMAL), "{above:?}");
+        }
+    }
+
+    #[test]
+    fn the_workers_give_way_only_when_asked_and_for_twenty_ms_at_most() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("-3"), Some("4.5")] {
+            assert_eq!(yield_ms_of(off), 0, "{off:?}");
+        }
+        assert_eq!(yield_ms_of(Some("4")), 4);
+        assert_eq!(yield_ms_of(Some(" 4 ")), 4);
+        assert_eq!(yield_ms_of(Some("20")), 20);
+        assert_eq!(yield_ms_of(Some("500")), 20);
+    }
+
+    #[test]
+    fn a_worker_waits_no_longer_than_asked_while_a_title_thread_submits() {
+        // Nothing submits in a test: the wait ends at once.
+        let started = std::time::Instant::now();
+        give_way(20);
+        assert!(started.elapsed() < std::time::Duration::from_millis(20));
+    }
+
+    #[test]
+    fn reads_refused_for_want_of_a_resource_are_tried_again_for_a_while() {
+        for code in [8, 14, 1450, 1451, 1452, 1453, 1455] {
+            assert!(transient(&std::io::Error::from_raw_os_error(code)), "{code}");
+        }
+        // Not found, end of file, a bad handle, a broken read: no new try.
+        for code in [2, 38, 6, 23] {
+            assert!(!transient(&std::io::Error::from_raw_os_error(code)), "{code}");
+        }
+        assert!(!transient(&std::io::Error::other("no code")));
+        assert!(RETRY_WAITS.iter().sum::<u64>() < 2000, "a read gives up within two seconds");
+    }
+
+    #[test]
+    fn a_submit_wakes_a_worker_for_each_command_and_one_at_least() {
+        assert_eq!(wakes(0), 1);
+        assert_eq!(wakes(1), 1);
+        assert_eq!(wakes(7), 7);
+        assert_eq!(wakes(100_000), WAKES_MOST);
+    }
 
     #[test]
     fn a_whole_stream_inflates_a_short_one_passes_and_garbage_fails() {

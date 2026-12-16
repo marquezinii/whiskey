@@ -53,10 +53,12 @@ use crate::object::This;
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
-/// `WHISKEY_UPSCALER=off` leaves the title's own, unhooked.
+/// `WHISKEY_UPSCALER=off` leaves the title's own, unhooked, as `0`, the
+/// option's off by its number, and the other words a switch is off for
+/// (`crate::perf_flags::switch`).
 pub fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("WHISKEY_UPSCALER").map_or(true, |v| !v.trim().eq_ignore_ascii_case("off")))
+    *ON.get_or_init(|| crate::perf_flags::switch("WHISKEY_UPSCALER", true))
 }
 
 /// The upscalers: the title's own (TAA2), DLSS, FSR.
@@ -193,30 +195,61 @@ pub fn live() -> bool {
     NOT_USED.get().is_none() && RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)
 }
 
-/// For the settings menu: how the upscaler stands against what was asked
-/// for: which answers (and FSR's version), why one asked is not there, or
-/// when what is asked is taken; empty with nothing to say.
-pub fn status() -> String {
+/// For the settings menu, in its language (`pt`, `crate::menu_words`): how
+/// the upscaler stands against what was asked for: which answers (and FSR's
+/// version), why one asked is not there, or when what is asked is taken;
+/// empty with nothing to say.
+pub fn status(pt: bool) -> String {
     if let Some(why) = NOT_USED.get() {
-        return format!("Not there: {why}.");
+        return said(&Said::NotUsed(why), pt);
     }
-    let mut said = Vec::new();
+    let mut lines = Vec::new();
     let asked = ASKED_UPSCALER.load(Relaxed);
     if matches!(asked, DLSS | FSR) && !ready(asked) {
         let why = MISSING[asked as usize - 1].get().map_or("not readied", String::as_str);
-        said.push(format!("{} not there: {why}.", name(asked)));
+        lines.push(said(&Said::Missing(asked, why), pt));
     }
     match TAKEN.load(Relaxed) {
         taken if taken != NOT_TAKEN && taken != asked_for() => {
-            said.push(if live() { "Waits for the title's frame reset." } else { "Taken at the next start." }.to_owned());
+            lines.push(said(if live() { &Said::AtReset } else { &Said::AtStart }, pt));
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
-            DLSS => said.push("DLSS answers.".to_owned()),
-            FSR => said.push(crate::fsr::version().map_or("FSR answers.".to_owned(), |v| format!("FSR {v} answers."))),
+            DLSS => lines.push(said(&Said::Answers(DLSS, None), pt)),
+            FSR => lines.push(said(&Said::Answers(FSR, crate::fsr::version()), pt)),
             _ => {}
         },
     }
-    said.join(" ")
+    lines.join(" ")
+}
+
+/// A sentence of [`status`].
+enum Said<'a> {
+    /// Neither DLSS nor FSR answers in this run, and why.
+    NotUsed(&'a str),
+    /// The upscaler asked for is not there, and why.
+    Missing(u32, &'a str),
+    /// What is asked is taken at the title's frame reset, or at the next start.
+    AtReset,
+    AtStart,
+    /// The upscaler that answers, with FSR's version where it is known.
+    Answers(u32, Option<String>),
+}
+
+/// A sentence of [`status`] in the menu's language.
+fn said(said: &Said, pt: bool) -> String {
+    use crate::menu_words::{reason, tr};
+    match said {
+        Said::NotUsed(why) => format!("{} {}.", tr(pt, "Not there:", "Indisponível:"), reason(why, pt)),
+        Said::Missing(upscaler, why) => {
+            format!("{} {} {}.", name(*upscaler), tr(pt, "not there:", "indisponível:"), reason(why, pt))
+        }
+        Said::AtReset => tr(pt, "Waits for the title's frame reset.", "Espera o reset de quadro do jogo.").to_owned(),
+        Said::AtStart => tr(pt, "Taken at the next start.", "Vale no próximo início.").to_owned(),
+        Said::Answers(upscaler, version) => {
+            let which = version.as_ref().map_or_else(|| name(*upscaler).to_owned(), |v| format!("{} {v}", name(*upscaler)));
+            format!("{which} {}", tr(pt, "answers.", "em uso."))
+        }
+    }
 }
 
 /// What the title is answered with: at its first question what is asked,
@@ -676,7 +709,7 @@ pub fn prepare() -> Result<String, String> {
     let paths: &'static [*const u16] = Box::leak(
         model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
     );
-    let log = std::env::var_os("WHISKEY_DLSS_LOG").is_some_and(|v| v == "1");
+    let log = crate::perf_flags::switch("WHISKEY_DLSS_LOG", false);
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
         paths: if paths.is_empty() { std::ptr::null() } else { paths.as_ptr() },
         path_count: paths.len() as u32,
@@ -790,6 +823,19 @@ impl Drop for Feature {
     }
 }
 
+/// Puts in `slot` the feature `create` makes, the slot's share of the one it held let go
+/// first. Dropping the last share calls NGX and takes [`lock`], which `create` takes too, so
+/// the caller holds it for neither. `None` if `create` made none: the slot is empty then, as it
+/// was when the replaced feature stayed until `create` had answered.
+///
+/// From vodka pull request 1666 (skuza-oss/vodka, GPL-3.0): the feature it replaced stayed on
+/// the card while the new one was made. Written anew.
+fn replace_feature<T>(slot: &mut Option<Arc<T>>, create: impl FnOnce() -> Option<T>) -> Option<Arc<T>> {
+    drop(slot.take());
+    *slot = create().map(Arc::new);
+    slot.clone()
+}
+
 /// A context the title made.
 struct Context {
     flags: u32,
@@ -800,8 +846,47 @@ struct Context {
     /// and output size, auto exposure): not tried again as long as the
     /// title asks the same.
     refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
+    /// Whether the feature's history still follows the title's frames
+    /// ([`Gap`]); held while a dispatch is evaluated, so the evaluation and
+    /// its reset are decided in the order of the dispatches.
+    gap: Mutex<Gap>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
+}
+
+/// Whether a DLSS dispatch of the context's was missed (recorded nothing,
+/// or failed) since the last that was evaluated. The history the feature
+/// keeps is then of a frame before the one the title's next motion vectors
+/// start from, and a reset the title asked for in the missed frame was not
+/// passed: the next evaluation resets, as the title would after a cut, and
+/// tells frame generation so. Only an evaluation that succeeds ends the
+/// gap. As `crate::fsr`'s `Upscaler` does for FSR.
+///
+/// From larp-amd pull request 1415, GPL-3.0.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct Gap(bool);
+
+impl Gap {
+    /// `evaluate` with the reset the title `asked` for, or one the gap
+    /// asks: its result, and the reset it was given.
+    fn record(&mut self, asked: bool, evaluate: impl FnOnce(bool) -> u32) -> (u32, bool) {
+        let reset = asked || self.0;
+        let result = evaluate(reset);
+        self.0 = !succeeded(result);
+        (result, reset)
+    }
+
+    /// A dispatch recorded nothing.
+    fn missed(&mut self) {
+        self.0 = true;
+    }
+}
+
+impl Context {
+    /// A dispatch of the title's on this context recorded nothing ([`Gap`]).
+    fn missed(&self) {
+        self.gap.lock().unwrap_or_else(|e| e.into_inner()).missed();
+    }
 }
 
 /// Since the start: features made and released, the detour's answers that
@@ -928,6 +1013,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
         feature: Mutex::new(None),
         refused: Mutex::new(None),
+        gap: Mutex::new(Gap::default()),
         fsr,
     };
     tracing::info!(
@@ -1235,8 +1321,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let title_list = read::<usize>(desc, 0x10) as This;
     // `FfxApiResource`: the resource first, 0x30 bytes each.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
-    let (color, depth, vectors, exposure, out) =
-        (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
+    let (color, depth, vectors, exposure, reactive, out) =
+        (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0xD8), resource(0x138));
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
@@ -1305,6 +1391,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         ran = true;
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
+            ctx.missed();
+            // Inputs an earlier recording of the list held for frame
+            // generation are of another frame (as FSR's dispatch does).
+            crate::dlssfg::missed_upscale(title_list);
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -1323,6 +1413,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
+        // The title's reactive mask, where it names one and it is asked for
+        // ([`reactive_on`]): not read otherwise.
+        let reactive = if reactive_on() { input(list, reactive) } else { None };
         let raw = list.list.as_raw();
         let wanted_render = feature_render(ctx.max_render, render, upscale);
         // The feature for these sizes, made on this list if it is not yet.
@@ -1347,14 +1440,19 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 (None, slot.take())
             } else {
                 made_here = true;
-                let made = {
+                // The context's share of the feature it replaces goes before the new one is
+                // made, not after: the old feature's memory is on the card until the last share
+                // goes, and both were there at once while the new one was made. The lists that
+                // evaluated the old one hold shares of their own until they have run, so what
+                // runs still has it. Dropped under the context's locks, whose order the
+                // creation here takes the same (the context's, then NGX's: `Feature::drop` and
+                // `make_feature` both take [`lock`]; nothing takes the context's under it).
+                let feature = replace_feature(&mut *slot, || {
                     let _held = lock();
                     make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)
-                };
-                *refused = made.is_none().then_some(asked);
-                let feature = made.map(Arc::new);
-                let old = std::mem::replace(&mut *slot, feature.clone());
-                (feature, old)
+                });
+                *refused = feature.is_none().then_some(asked);
+                (feature, None)
             }
         };
         // The context's share of a feature replaced goes outside the lock.
@@ -1365,20 +1463,34 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 // a pipeline of NGX's: the title's next draw sets its own.
                 state.after_foreign(list);
             }
+            ctx.missed();
+            crate::dlssfg::missed_upscale(title_list);
             return;
         };
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
-        let result = {
+        // The context's gap, held through the evaluation; taken before NGX's
+        // lock, as the context's other locks are.
+        let mut gap = ctx.gap.lock().unwrap_or_else(|e| e.into_inner());
+        let (result, reset) = gap.record(reset, |reset| {
             let _held = lock();
             map.set_resource(c"Color", color);
             map.set_resource(c"Output", out);
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+            if reactive_on() {
+                // Set at every dispatch, null where the title names none: the map outlives
+                // the dispatch, and a mask of an earlier one must not stay.
+                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", reactive.unwrap_or(std::ptr::null_mut()));
+            }
+            // No NaN or infinity reaches NGX: one spreads through the temporal history as
+            // blobs of a flat colour that stay for many frames. (The pre-exposure is made
+            // sound below, `usable_pre_exposure`.)
+            let (jitter, scale, frame_ms) = (sound_jitter(jitter), sound_vectors_scale(scale), sound_frame_ms(frame_ms));
             map.set_f32(c"Jitter.Offset.X", jitter[0]);
             map.set_f32(c"Jitter.Offset.Y", jitter[1]);
-            map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
-            map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
+            map.set_f32(c"MV.Scale.X", scale[0]);
+            map.set_f32(c"MV.Scale.Y", scale[1]);
             map.set_i32(c"Reset", i32::from(reset));
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
@@ -1388,7 +1500,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
             // SAFETY: an open host list, a live feature and its map.
             unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
-        };
+        });
+        drop(gap);
         // NGX left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.
@@ -1408,8 +1521,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     vectors: title_vectors,
                     render,
                     upscale,
-                    vectors_scale: scale,
-                    jitter,
+                    // As NGX was given them: frame generation's inputs of this frame are
+                    // the upscaler's.
+                    vectors_scale: sound_vectors_scale(scale),
+                    jitter: sound_jitter(jitter),
                     reset,
                     planes: [read(desc, 0x19C), read(desc, 0x1A0)],
                     fov: read(desc, 0x1A4),
@@ -1419,10 +1534,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 },
             );
         } else {
+            crate::dlssfg::missed_upscale(title_list);
             once_failed("evaluating", result);
         }
     });
     if !ran {
+        ctx.missed();
         SKIPPED.fetch_add(1, Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -1486,6 +1603,54 @@ fn usable_pre_exposure(pre_exposure: f32) -> f32 {
     if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 }
 }
 
+/// Whether DLSS is handed the title's reactive mask (`WHISKEY_DLSS_REACTIVE=1`): the parts
+/// of the frame the title marks for its own upscaler to take more of the current frame for
+/// (particles, transparent and animated surfaces), as DLSS's bias towards the current colour.
+/// Off unless asked: that the title's mask means for DLSS what it means for the title's
+/// upscaler is not measured, and one read otherwise would change every DLSS player's
+/// picture. From victory-bogdy pull request 152, GPL-3.0-or-later.
+fn reactive_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::perf_flags::switch("WHISKEY_DLSS_REACTIVE", false);
+        if on {
+            tracing::info!("DLSS: the title's reactive mask is its bias towards the current colour (WHISKEY_DLSS_REACTIVE=1)");
+        }
+        on
+    })
+}
+
+/// A jitter offset that is not finite is none (0).
+fn sound_jitter(jitter: [f32; 2]) -> [f32; 2] {
+    jitter.map(|v| if v.is_finite() { v } else { 0.0 })
+}
+
+/// A motion vector scale of 0 or not finite is 1 (the vectors taken as they are); a finite
+/// negative one is the title's and stays. Before, only an exact 0 was replaced.
+fn sound_vectors_scale(scale: [f32; 2]) -> [f32; 2] {
+    scale.map(|v| if v.is_finite() && v != 0.0 { v } else { 1.0 })
+}
+
+/// A frame time that is negative or not finite is a 60 Hz frame's.
+fn sound_frame_ms(frame_ms: f32) -> f32 {
+    if frame_ms.is_finite() && frame_ms >= 0.0 { frame_ms } else { 16.667 }
+}
+
+#[cfg(test)]
+#[test]
+fn no_nan_or_infinity_reaches_ngx() {
+    assert_eq!(sound_jitter([0.25, -0.5]), [0.25, -0.5]);
+    assert_eq!(sound_jitter([f32::NAN, f32::INFINITY]), [0.0, 0.0]);
+    assert_eq!(sound_vectors_scale([-1.0, -0.5]), [-1.0, -0.5]);
+    assert_eq!(sound_vectors_scale([0.0, -0.0]), [1.0, 1.0]);
+    assert_eq!(sound_vectors_scale([f32::NAN, f32::NEG_INFINITY]), [1.0, 1.0]);
+    assert_eq!(sound_frame_ms(8.3), 8.3);
+    assert_eq!(sound_frame_ms(0.0), 0.0);
+    assert_eq!(sound_frame_ms(-1.0), 16.667);
+    assert_eq!(sound_frame_ms(f32::NAN), 16.667);
+    assert_eq!(sound_frame_ms(f32::INFINITY), 16.667);
+}
+
 #[cfg(test)]
 #[test]
 fn only_a_finite_positive_pre_exposure_reaches_dlss() {
@@ -1515,4 +1680,146 @@ fn a_feature_renders_at_most_the_output_and_at_least_the_dispatch() {
     assert_eq!(feature_render([1280, 720], [1707, 960], [2560, 1440]), [1707, 960]);
     // Native: the output.
     assert_eq!(feature_render([2560, 1440], [2560, 1440], [2560, 1440]), [2560, 1440]);
+}
+
+#[cfg(test)]
+mod gap_tests {
+    use super::Gap;
+
+    /// `NVSDK_NGX_Result_Success` and `NVSDK_NGX_Result_Fail`.
+    const OK: u32 = 1;
+    const FAIL: u32 = 0xBAD0_0000;
+
+    /// Dispatches in turn on one context: the title's reset and the
+    /// evaluation's result (none: it recorded nothing); the reset each
+    /// evaluated one was given.
+    fn run(gap: &mut Gap, frames: &[(bool, Option<u32>)]) -> Vec<Option<bool>> {
+        frames
+            .iter()
+            .map(|&(asked, result)| match result {
+                Some(code) => {
+                    let mut passed = None;
+                    let (result, reset) = gap.record(asked, |reset| {
+                        passed = Some(reset);
+                        code
+                    });
+                    assert_eq!((result, passed), (code, Some(reset)));
+                    Some(reset)
+                }
+                None => {
+                    gap.missed();
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_evaluation_after_a_missed_or_failed_one_resets_until_one_succeeds() {
+        let mut gap = Gap::default();
+        let resets = run(
+            &mut gap,
+            &[
+                (false, Some(OK)),   // runs on: no reset
+                (true, None),        // the title's reset in a frame that recorded nothing
+                (false, Some(FAIL)), // owed, and failed: still owed
+                (false, Some(FAIL)),
+                (false, Some(OK)),   // owed and evaluated
+                (false, Some(OK)),   // runs on again
+                (false, Some(FAIL)), // a failure opens a gap
+                (false, Some(OK)),
+                (true, Some(OK)),    // the title's own reset passes as it is
+                (false, Some(OK)),
+            ],
+        );
+        assert_eq!(
+            resets,
+            [
+                Some(false),
+                None,
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(false),
+                Some(true),
+                Some(true),
+                Some(false),
+            ]
+        );
+        assert_eq!(gap, Gap::default());
+    }
+
+    #[test]
+    fn each_context_keeps_its_own_gap() {
+        let (mut a, mut b) = (Gap::default(), Gap::default());
+        a.missed();
+        assert!(a.record(false, |_| OK).1);
+        assert!(!b.record(false, |_| OK).1);
+    }
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::*;
+
+    #[test]
+    fn a_feature_is_let_go_by_the_context_before_the_one_that_replaces_it_is_made() {
+        for in_flight in [false, true] {
+            let mut slot = Some(Arc::new(1));
+            let old = Arc::downgrade(slot.as_ref().unwrap());
+            // A list that evaluated it and has not run keeps its share.
+            let list = in_flight.then(|| slot.clone().unwrap());
+            let made = replace_feature(&mut slot, || {
+                assert_eq!(old.upgrade().is_some(), in_flight, "the context's share was still held");
+                Some(2)
+            });
+            assert_eq!(made.as_deref(), Some(&2));
+            assert_eq!(slot.as_deref(), Some(&2));
+            drop(list);
+            assert!(old.upgrade().is_none(), "the old feature went with its last share");
+        }
+    }
+
+    #[test]
+    fn a_feature_that_could_not_be_made_leaves_the_slot_empty() {
+        let mut slot = Some(Arc::new(1));
+        assert!(replace_feature(&mut slot, || None).is_none());
+        assert!(slot.is_none());
+        // An empty slot is filled as well.
+        assert_eq!(replace_feature(&mut slot, || Some(3)).as_deref(), Some(&3));
+    }
+}
+
+#[cfg(test)]
+mod menu_line_tests {
+    use super::{DLSS, FSR, Said, said};
+    use crate::menu_words::ROOM;
+
+    /// Every sentence of the upscaler's line in the settings menu is in both languages and fits
+    /// its row; the English is the line as it was.
+    #[test]
+    fn the_upscalers_menu_line_is_in_english_and_portuguese() {
+        let all = [
+            Said::NotUsed("neither DLSS nor FSR is there"),
+            Said::Missing(DLSS, "not readied"),
+            Said::Missing(FSR, "DLSS needs a newer driver"),
+            Said::AtReset,
+            Said::AtStart,
+            Said::Answers(DLSS, None),
+            Said::Answers(FSR, Some("3.1.4".to_owned())),
+        ];
+        for s in &all {
+            let (en, pt) = (said(s, false), said(s, true));
+            assert!(!en.is_empty() && en != pt, "{en}");
+            for line in [&en, &pt] {
+                assert!(line.chars().count() <= ROOM, "longer than the menu's row: {line}");
+            }
+        }
+        assert_eq!(said(&Said::NotUsed("neither DLSS nor FSR is there"), false), "Not there: neither DLSS nor FSR is there.");
+        assert_eq!(said(&Said::NotUsed("neither DLSS nor FSR is there"), true), "Indisponível: nem DLSS nem FSR estão presentes.");
+        assert_eq!(said(&Said::AtReset, false), "Waits for the title's frame reset.");
+        assert_eq!(said(&Said::Answers(FSR, Some("3.1.4".to_owned())), false), "FSR 3.1.4 answers.");
+        assert_eq!(said(&Said::Answers(DLSS, None), true), "DLSS em uso.");
+    }
 }

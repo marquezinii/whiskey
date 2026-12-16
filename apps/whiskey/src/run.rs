@@ -124,7 +124,7 @@ pub fn run(
     prompts(&hash, &image);
     // DualSense adaptive triggers, R2 notch, PS5 rumble curve, light bar and
     // USB haptics (ported from VODKA, skuza-oss/vodka commit 926b76c, there
-    // from larpcity/larp #1525/#1380/#1672): hooks into the title before it
+    // from larp #1525/#1380/#1672): hooks into the title before it
     // runs, in the build they are for and each checked against the title's
     // code where it is placed, and their release when `run` returns.
     whiskey_hle::modules::gameinput::install_dualsense_triggers(&hash);
@@ -137,7 +137,8 @@ pub fn run(
     let _pad_release = PadReleaseGuard;
     // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
-    // heap reservation always fits.
+    // heap reservation always fits. A run from the command line took it already,
+    // at its start (`main`); this keeps it for any other way here.
     whiskey_hle::modules::xmem::reserve_low4g_cushion();
     // Which processors title threads run on, before anything starts one.
     whiskey_hle::modules::placement::start();
@@ -147,9 +148,12 @@ pub fn run(
     whiskey_hle::settings::load(whiskey_hle::runtime::title().settings_file());
     whiskey_loader::report_crashes();
     whiskey_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    whiskey_hle::modules::d3d12x::failure_record_at(temp.with_file_name("failure-record.txt"));
     whiskey_hle::modules::kernel::report_host_aborts();
     whiskey_hle::modules::kernel::report_layer_state();
     whiskey_hle::runtime::use_console_timers();
+    // The processor the run takes, in the log every ten seconds.
+    crate::cpuuse::start();
     // Every thread's stack when the title stops for good (the stall observer).
     whiskey_hle::modules::d3d12x::stacks_at_stall(whiskey_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]
@@ -177,6 +181,7 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    crate::hooks::weather(&hash, image.base(), image.info().size_of_image as usize);
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -482,13 +487,57 @@ impl LoaderLock {
             }
             *owner = (Some(me), owner.1 + 1);
         }
-        let result = f();
-        let mut owner = lock();
-        owner.1 -= 1;
-        if owner.1 == 0 {
-            owner.0 = None;
-            self.free.notify_one();
+        // Let go on every way out of `f`, a panic's unwind too: else a
+        // panic inside a load left the count at 1 and the owner a thread
+        // that holds it no more, and every later load waited for good. (A
+        // panic inside a nested hold leaves it to the outer one's.)
+        struct Release<'a>(&'a LoaderLock);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                let mut owner = self.0.owner.lock().unwrap_or_else(|e| e.into_inner());
+                owner.1 -= 1;
+                if owner.1 == 0 {
+                    owner.0 = None;
+                    self.0.free.notify_one();
+                }
+            }
         }
-        result
+        let _release = Release(self);
+        f()
+    }
+}
+
+#[cfg(test)]
+mod loader_lock_tests {
+    use super::LoaderLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    #[test]
+    fn a_load_that_panics_lets_the_loader_lock_go() {
+        let lock = Arc::new(LoaderLock::default());
+        let panicked = {
+            let lock = lock.clone();
+            std::thread::spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lock.hold(|| panic!("a load that panics"))))
+            })
+            .join()
+            .expect("the thread catches its own panic")
+        };
+        assert!(panicked.is_err(), "the panic goes on out of hold");
+        let counter = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        let other = {
+            let (lock, counter) = (lock.clone(), counter.clone());
+            std::thread::spawn(move || {
+                lock.hold(|| counter.fetch_add(1, Ordering::SeqCst));
+                let _ = tx.send(());
+            })
+        };
+        // Fails rather than hangs if the lock was kept.
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok(), "the next hold waited for good");
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        let _ = other.join();
     }
 }

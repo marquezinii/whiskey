@@ -106,8 +106,17 @@ impl Heap {
 
     /// The handle of descriptor `index` of this heap.
     pub(crate) fn handle(&self, index: u32) -> Option<u64> {
-        let step = u64::from(increment(self.desc.kind)?);
-        (index < self.desc.count).then(|| self.start + u64::from(index) * step)
+        self.handles()(index)
+    }
+
+    /// The arithmetic for a pass over the heap. Workers need only these three
+    /// values, so the heap object itself stays on the recording thread.
+    pub(crate) fn handles(&self) -> impl Fn(u32) -> Option<u64> + Copy + use<> {
+        let (start, count, step) = (self.start, self.desc.count, increment(self.desc.kind));
+        move |index| {
+            let step = u64::from(step?);
+            (index < count).then(|| start + u64::from(index) * step)
+        }
     }
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
@@ -383,7 +392,50 @@ impl Drop for Heap {
             let at = std::ptr::from_ref::<Heap>(self) as usize;
             SHADER_HEAPS.change(|heaps| heaps.retain(|&(_, _, h)| h != at));
         }
+        // What the draw pass and the copies by address keep per host heap is
+        // kept by the host heap's address, which a heap made later can be
+        // given: it goes with this one, or the new heap would start from it.
+        if let Some(Some(host)) = self.host.get() {
+            crate::draw::forget_heap(host);
+            crate::memory::forget_heap(host);
+        }
+        // The host heap goes once the submissions running now have finished
+        // (`crate::host::retire`): one may still have it bound, and the
+        // resources its slots hold (`HostHeap`'s `kept`) are what keeps
+        // those slots' views from reading freed memory. The lists keep the
+        // descriptor heap itself, not what its slots show.
+        if heap_retired()
+            && let Some(Some(host)) = self.host.take()
+        {
+            crate::host::retire(host);
+        }
     }
+}
+
+/// [`heap_retired_by`] for this run's `WHISKEY_HEAP_RETIRE`, read once.
+fn heap_retired() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| heap_retired_by(std::env::var("WHISKEY_HEAP_RETIRE").ok().as_deref()))
+}
+
+/// Whether a heap the title lets go keeps its host heap until the
+/// submissions running then have finished: yes, unless
+/// `WHISKEY_HEAP_RETIRE` is `0` or `off`, which lets it go with the heap,
+/// as before.
+fn heap_retired_by(asked: Option<&str>) -> bool {
+    // A blank is taken as unset: the fix stays on.
+    asked.map(str::trim).filter(|v| !v.is_empty()).is_none_or(crate::perf_flags::switch_on)
+}
+
+#[cfg(test)]
+#[test]
+fn a_heap_let_go_waits_for_the_card_unless_asked_not_to() {
+    assert!(heap_retired_by(None));
+    assert!(heap_retired_by(Some("1")));
+    assert!(heap_retired_by(Some("")));
+    assert!(!heap_retired_by(Some("0")));
+    assert!(!heap_retired_by(Some(" off ")));
+    assert!(!heap_retired_by(Some("False")));
 }
 
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
@@ -1283,7 +1335,11 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// meanwhile; else it reads again. The reader pays two loads and takes no
 /// lock; writers in a stripe count with no lock either, and the stripes
 /// are a line of memory each, so writers of slots apart do not share one
-/// (slots in a row lie in stripes in a row).
+/// (slots in a row lie in stripes in a row). A reader waits for any writer
+/// of its stripe, so a writer put off the processor in the middle of a
+/// record held up the readers of every 64th slot while there were 64: there
+/// are enough now that slots in use at the same time rarely meet, for 512 KiB
+/// of static memory.
 ///
 /// The title's own stores into records are not counted: the pool's push
 /// of a freed slot (`crate::slotfree`) stores one word, the free list's
@@ -1295,15 +1351,18 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// stores it reads the record before or after, never a mix.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+const STRIPES: usize = 4096;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
 /// A stripe's word: the writes under way below this, the writes done in
 /// units of it.
 const STRIPE_DONE: u64 = 1 << 16;
 
-/// The stripe of the record at `handle`: by its 32-byte slot.
+/// The stripe of the record at `handle`: by its 32-byte slot, with the bits
+/// above those of the stripes folded in, so that the same slots of heaps or
+/// tables a power of two apart do not meet.
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+    let slot = (handle >> 5) as usize;
+    &STRIPE[(slot ^ (slot >> 12) ^ (slot >> 24)) % STRIPES].0
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -1332,8 +1391,9 @@ pub(crate) fn writing(handle: u64) -> Writing {
 /// Spins in [`read_record`] before it sleeps 1 ms between reads. An
 /// ordinary write to another slot of the stripe ends well within them (32
 /// were too few: recording threads slept on such writes, 50-100 ms spikes
-/// of frame time in larp's measurements); past them the writer is taken to
-/// be preempted.
+/// of frame time in the measurements of the project this is from); past
+/// them the writer is taken to be preempted. From larp (commits f63a6f58
+/// and a9d77b86), GPL-3.0-or-later.
 const READ_SPINS: u32 = 2048;
 
 /// The first `N` words of the record at `handle` (3: tag, index,

@@ -549,6 +549,25 @@ fn creation_failure(
     }
 }
 
+/// The host device's answer to whether it was removed (`Ok`: it was not, or
+/// there is none yet).
+fn host_removed_reason() -> windows::core::Result<()> {
+    match crate::host::host_if_initialized() {
+        // SAFETY: a plain query of the host device.
+        Some(host) => unsafe { host.device.GetDeviceRemovedReason() },
+        None => Ok(()),
+    }
+}
+
+/// Whether a creation that failed with `error` failed because the host
+/// device is lost ([`creation_failure`]): no description, with or without
+/// a stage, can be made on it then.
+///
+/// From larp-amd pull request 1418, GPL-3.0.
+pub(crate) fn device_gone(error: &windows::core::Error) -> bool {
+    device_lost(creation_failure(error.clone(), host_removed_reason).code())
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses the blob) by `create(None)`,
 /// its blob then queued for the writer. Returned at once in every case. A
@@ -558,15 +577,7 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    let create = |blob: Option<&[u8]>| {
-        create(blob).map_err(|error| {
-            creation_failure(error, || match crate::host::host_if_initialized() {
-                // SAFETY: a plain query of the host device.
-                Some(host) => unsafe { host.device.GetDeviceRemovedReason() },
-                None => Ok(()),
-            })
-        })
-    };
+    let create = |blob: Option<&[u8]>| create(blob).map_err(|error| creation_failure(error, host_removed_reason));
     if NO_BLOB.get() {
         let _call = call("make", name);
         MADE.fetch_add(1, Relaxed);
@@ -609,8 +620,11 @@ pub(crate) fn pipeline(
                         *refused.entry(e.code().0).or_default() += 1;
                         first
                     };
+                    // The first only, at info: after a driver update every
+                    // blob is refused and the start compiles them all, and
+                    // this says why.
                     if first {
-                        tracing::debug!(
+                        tracing::info!(
                             error = %e,
                             "pipeline blobs: the host refused a cached blob (another driver, adapter or vkd3d-proton \
                              build, or a damaged blob), the pipeline is made without it and its entry replaced; the \
@@ -1115,7 +1129,7 @@ mod tests {
 
 #[cfg(test)]
 mod device_lost_tests {
-    use super::{creation_failure, device_lost};
+    use super::{creation_failure, device_gone, device_lost};
     use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY};
     use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
     use windows::core::Error;
@@ -1136,5 +1150,12 @@ mod device_lost_tests {
         assert_eq!(refused.code(), E_INVALIDARG);
         let odd = creation_failure(Error::from(E_INVALIDARG), || Err(Error::from(E_FAIL)));
         assert_eq!(odd.code(), E_INVALIDARG);
+    }
+
+    #[test]
+    fn a_stage_is_not_dropped_for_a_lost_device() {
+        // The code says it; else the host device is asked, and there is none here.
+        assert!(device_gone(&Error::from(DXGI_ERROR_DEVICE_REMOVED)));
+        assert!(!device_gone(&Error::from(E_INVALIDARG)));
     }
 }

@@ -42,8 +42,9 @@ const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
 /// One thing a waiting queue holds back.
 enum Held {
-    /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    /// The queue waits for the fence to reach the value (a reference of
+    /// ours: the title may release the fence while the wait stands).
+    Wait(crate::fence::FenceRef, u64),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
@@ -52,8 +53,9 @@ enum Held {
     /// run what came before the bottom-of-pipe write that met a wait before
     /// it ([`value_met`]; 0: none).
     Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2]),
-    /// A signal of the queue's, due after what it holds before it.
-    Signal(usize, u64),
+    /// A signal of the queue's, due after what it holds before it (the
+    /// fence held as the wait holds it).
+    Signal(crate::fence::FenceRef, u64),
 }
 
 /// The queues that hold something (their addresses). A queue is taken off
@@ -398,8 +400,8 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
             loop {
                 let met = match held.first() {
                     None => break,
-                    Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::value(fence as This) < value =>
+                    Some(Held::Wait(fence, value))
+                        if !all && crate::fence::value(fence.this()) < *value =>
                     {
                         break;
                     }
@@ -503,8 +505,8 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence, value) {
-                            crate::fence::set(fence as This, value);
+                        if !crate::host::late_signal(fence.this(), value) {
+                            crate::fence::set(fence.this(), value);
                         }
                     }
                 }
@@ -543,19 +545,19 @@ pub(crate) fn held_report() -> Vec<String> {
         };
         let stands = match held.first() {
             None => "nothing".to_string(),
-            Some(&Held::Wait(fence, value)) => {
-                format!("a wait for the fence {fence:#x} to reach {value} (now {})", crate::fence::value(fence as This))
+            Some(Held::Wait(fence, value)) => {
+                format!("a wait for the fence {:#x} to reach {value} (now {})", fence.address(), crate::fence::value(fence.this()))
             }
             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
             Some(Held::Run(_, order, _)) => format!("a submission of {} lists", order.len()),
-            Some(&Held::Signal(fence, value)) => format!("a signal of the fence {fence:#x} to {value}"),
+            Some(Held::Signal(fence, value)) => format!("a signal of the fence {:#x} to {value}", fence.address()),
         };
         let count = |f: fn(&Held) -> bool| held.iter().filter(|h| f(h)).count();
         let signals: Vec<String> = held
             .iter()
             .filter_map(|h| match h {
-                &Held::Signal(fence, value) => {
-                    Some(format!("{fence:#x} to {value} (now {})", crate::fence::value(fence as This)))
+                Held::Signal(fence, value) => {
+                    Some(format!("{:#x} to {value} (now {})", fence.address(), crate::fence::value(fence.this())))
                 }
                 _ => None,
             })
@@ -680,6 +682,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
+    let _submitting = Submitting::begin();
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
@@ -778,12 +781,12 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
     // A queue that waits signals after what it holds.
-    if hold(this, || Held::Signal(fence as usize, value)) {
+    if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
         return S_OK;
     }
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
-    if crate::host::late_signal(fence as usize, value) {
+    if crate::host::late_signal(fence, value) {
         return S_OK;
     }
     let _ = this;
@@ -817,7 +820,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
             if behind {
-                held.push(Held::Wait(fence as usize, value));
+                held.push(Held::Wait(crate::fence::FenceRef::retain(fence), value));
             }
             behind
         };
@@ -937,6 +940,41 @@ fn system_timestamp() -> u64 {
 
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// The title's threads inside a submission of ours now ([`submitting`]).
+static SUBMITTING: AtomicUsize = AtomicUsize::new(0);
+
+/// The calling thread counted in [`SUBMITTING`] until this is dropped.
+struct Submitting;
+
+impl Submitting {
+    fn begin() -> Submitting {
+        SUBMITTING.fetch_add(1, Ordering::Relaxed);
+        Submitting
+    }
+}
+
+impl Drop for Submitting {
+    fn drop(&mut self) {
+        SUBMITTING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether a title thread is inside `ExecuteCommandLists` of ours now: what
+/// the frame waits for runs on that thread (the copies and compares a
+/// submission is prepared with, the sending), not on threads of ours. For
+/// `whiskey-hle`'s decompression workers, which may give way to it
+/// (`WHISKEY_DSTORAGE_YIELD_MS`). A hint read without a lock: a thread that
+/// comes in or goes out meanwhile is seen at the next look.
+///
+/// Not the present: it ends in the swap chain's `Present`, which may block
+/// for a frame's time with the processor free. A submission may wait for
+/// the card too (where it settles flights: a synchronous one, the cap on
+/// lists in the air), and is counted all the same: telling those waits apart
+/// is `crate::host`'s submission path's to do.
+pub fn submitting() -> bool {
+    SUBMITTING.load(Ordering::Relaxed) != 0
+}
 
 /// What runs after each present, on the presenting thread, once the host's
 /// Present has returned (`whiskey-hle` gameinput: the time from a change of
@@ -1192,5 +1230,31 @@ mod tests {
         assert_eq!(listed(), 0, "a queue that holds nothing is taken off by the pass");
         assert!(!any_waiting());
         agree();
+    }
+
+    /// Held waits and signals are made here without a queue: a queue's
+    /// would put it in [`WAITING`], which the test above has to itself.
+    #[test]
+    fn a_held_wait_or_signal_keeps_its_fence_after_the_title_lets_it_go() {
+        let mut fence: This = std::ptr::null();
+        assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), S_OK);
+        let refs = || {
+            let n = object::add_ref(fence) - 1;
+            object::release(fence);
+            n
+        };
+        assert_eq!(refs(), 1);
+        let held = vec![
+            Held::Wait(crate::fence::FenceRef::retain(fence), 1),
+            Held::Signal(crate::fence::FenceRef::retain(fence), 2),
+        ];
+        assert_eq!(refs(), 3);
+        // The title's release: the fence stays for what is held.
+        object::release(fence);
+        assert_eq!(refs(), 2);
+        crate::fence::set(fence, 2);
+        assert_eq!(crate::fence::value(fence), 2);
+        // The last held reference frees it.
+        drop(held);
     }
 }

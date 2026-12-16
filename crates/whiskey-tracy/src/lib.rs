@@ -79,7 +79,7 @@ pub fn fine() -> bool {
         static FINE: AtomicU8 = AtomicU8::new(0);
         match FINE.load(Relaxed) {
             0 => {
-                let on = std::env::var_os("WHISKEY_TRACY_FINE").is_some_and(|v| v == "1");
+                let on = whiskey_core::switch::switch("WHISKEY_TRACY_FINE", false);
                 FINE.store(if on { 2 } else { 1 }, Relaxed);
                 on
             }

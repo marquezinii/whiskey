@@ -116,7 +116,7 @@ struct List {
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
     host: Option<crate::host::HostList>,
-    state: std::sync::Mutex<crate::draw::State>,
+    state: cell::StateCell,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     earlier: Vec<Part>,
@@ -142,17 +142,206 @@ struct Part {
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
-/// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU.
-pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+/// A title list's draw state, and whether it is as `State::clear` leaves it.
+/// In a module of its own so that nothing reaches the state but through
+/// [`StateGuard`](cell::StateGuard), whose every write marks it as written.
+///
+/// From larp-amd pull request 1437, GPL-3.0.
+mod cell {
+    use super::This;
+
+    /// The draw state of a title list, and whether nothing took it for
+    /// writing since it was cleared: the reset of a list whose submission
+    /// took its state away ([`StateCell::swap`], `detach`) finds the spare
+    /// one put in its place cleared, and need not clear it again. The flag
+    /// is set only where the state was cleared, and every `&mut` of the
+    /// state goes through [`StateGuard`]'s `DerefMut`, which drops it; the
+    /// state has no field written through a `&` (no cell, lock or atomic).
+    pub(super) struct StateCell(std::sync::Mutex<Slot>);
+
+    struct Slot {
+        state: crate::draw::State,
+        clean: bool,
+    }
+
+    pub(super) struct StateGuard<'a>(std::sync::MutexGuard<'a, Slot>);
+
+    impl StateCell {
+        /// `state`, taken as written (the first reset clears it).
+        pub(super) fn new(state: crate::draw::State) -> Self {
+            StateCell(std::sync::Mutex::new(Slot { state, clean: false }))
+        }
+
+        pub(super) fn lock(&self) -> StateGuard<'_> {
+            StateGuard(self.0.lock().unwrap_or_else(|e| e.into_inner()))
+        }
+
+        /// `spare`, cleared ([`super::spare_state`]), in place of the
+        /// state, which is returned.
+        pub(super) fn swap(&self, spare: crate::draw::State) -> crate::draw::State {
+            let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            slot.clean = true;
+            std::mem::replace(&mut slot.state, spare)
+        }
+    }
+
+    impl StateGuard<'_> {
+        /// `State::reset`, without clearing a state that is clear.
+        pub(super) fn reset(&mut self, pipeline: This) {
+            let slot = &mut *self.0;
+            if slot.clean {
+                slot.state.reset_clean(pipeline);
+            } else {
+                slot.state.reset(pipeline);
+                slot.clean = true;
+            }
+        }
+    }
+
+    impl std::ops::Deref for StateGuard<'_> {
+        type Target = crate::draw::State;
+        fn deref(&self) -> &crate::draw::State {
+            &self.0.state
+        }
+    }
+
+    impl std::ops::DerefMut for StateGuard<'_> {
+        fn deref_mut(&mut self) -> &mut crate::draw::State {
+            self.0.clean = false;
+            &mut self.0.state
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::StateCell;
+
+        fn clean(cell: &StateCell) -> bool {
+            cell.0.lock().unwrap().clean
+        }
+
+        #[test]
+        fn a_state_is_clean_after_a_reset_or_a_swap_until_it_is_taken_for_writing() {
+            let cell = StateCell::new(crate::draw::State::default());
+            assert!(!clean(&cell), "a new list's state is cleared at its first reset");
+            cell.lock().reset(std::ptr::null());
+            assert!(clean(&cell));
+            // Read only: still clean.
+            {
+                let guard = cell.lock();
+                let _: &crate::draw::State = &guard;
+            }
+            assert!(clean(&cell));
+            // Taken for writing, whatever is written: cleared at the next reset.
+            {
+                let mut guard = cell.lock();
+                let _: &mut crate::draw::State = &mut guard;
+            }
+            assert!(!clean(&cell));
+            cell.lock().reset(std::ptr::null());
+            assert!(clean(&cell));
+            {
+                let mut guard = cell.lock();
+                let _: &mut crate::draw::State = &mut guard;
+            }
+            let mut spare = crate::draw::State::default();
+            spare.clear();
+            drop(cell.swap(spare));
+            assert!(clean(&cell), "the spare put in its place was cleared");
+        }
+    }
+}
+
+/// Runs `f` with the host list and the draw state's cell of a title list,
+/// if there is a host GPU. A panic of ours in `f` leaves that call out of
+/// the list ([`caught`]) instead of ending the process.
+fn with_cell(this: This, f: impl FnOnce(&crate::host::HostList, &cell::StateCell)) {
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    caught(|| f(list, state));
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
+}
+
+/// Panics caught in the recording of title calls ([`caught`]), since the start.
+static CAUGHT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Runs `record`, a title call being recorded into a list; whether it ran
+/// to its end. The title calls these methods through `extern "system"`
+/// functions, which cannot unwind: a panic of ours anywhere under one (an
+/// index past a table, an `expect` on a state the title should not reach)
+/// ended the process. Caught here, the call is left out of the list (a draw
+/// or a state change that does not happen) and the title goes on; the
+/// panic hook has written the panic to the crash log already, and the
+/// count is said. The draw state's lock takes a poisoned state as it is
+/// (`cell::StateCell::lock`), so the next call records again. Submissions
+/// and presents are not caught: one cut short would leave a fence the
+/// title waits for unsignalled, a hang in place of a crash.
+///
+/// `WHISKEY_CATCH_PANICS=0` (`off`, `false`) catches nothing: a panic ends
+/// the process as before, with its stack, for whoever looks for its cause.
+fn caught(record: impl FnOnce()) -> bool {
+    use std::sync::atomic::Ordering;
+    static CATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let catch = *CATCH.get_or_init(|| catch_by(std::env::var("WHISKEY_CATCH_PANICS").ok().as_deref()));
+    if !catch {
+        record();
+        return true;
+    }
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(record)).is_ok() {
+        return true;
+    }
+    let n = CAUGHT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n.is_power_of_two() {
+        tracing::error!(
+            caught = n,
+            "a panic in the recording of a title list was caught: that call is left out of the list (the crash log \
+             has the panic)"
+        );
+    }
+    false
+}
+
+/// Whether [`caught`] catches, for `WHISKEY_CATCH_PANICS`'s value: on unless
+/// it says off; a blank is taken as unset.
+fn catch_by(asked: Option<&str>) -> bool {
+    asked.map(str::trim).filter(|v| !v.is_empty()).is_none_or(crate::perf_flags::switch_on)
+}
+
+#[cfg(test)]
+#[test]
+fn panics_are_caught_unless_the_switch_says_off() {
+    for v in [None, Some(""), Some(" "), Some("1"), Some("on")] {
+        assert!(catch_by(v), "{v:?}");
+    }
+    for v in ["0", " off ", "False"] {
+        assert!(!catch_by(Some(v)), "{v}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_recording_that_panics_is_left_out_and_the_next_one_runs() {
+    let ran = std::cell::Cell::new(0);
+    assert!(!caught(|| panic!("a recording that panics")));
+    assert!(caught(|| ran.set(ran.get() + 1)));
+    assert_eq!(ran.get(), 1);
+    // The state's lock, poisoned by a panic while held, is taken again.
+    let cell = cell::StateCell::new(crate::draw::State::default());
+    assert!(!caught(|| {
+        let _state = cell.lock();
+        panic!("a recording that panics with the state held")
+    }));
+    assert!(caught(|| drop(cell.lock())));
+}
+
+/// Runs `f` with the host list and draw state of a title list, if there
+/// is a host GPU.
+pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    with_cell(this, |list, state| f(list, &mut state.lock()));
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -166,7 +355,7 @@ pub(crate) fn tables_done(lists: &[This]) {
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
         if !waits_in(list) {
-            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+            list.state.lock().tables_done();
         }
     }
 }
@@ -229,7 +418,7 @@ pub(crate) fn with_recording<R>(
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
-    let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = list.state.lock();
     Some(f(host, &mut state))
 }
 
@@ -287,9 +476,15 @@ const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 /// recording. At most [`IDLE_MOST`]'s count of them.
 static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
 
-/// A cleared draw state ([`SPARE_STATES`]), or a new one.
+/// A cleared draw state ([`SPARE_STATES`]), or a new one, cleared too (a
+/// list's reset may skip clearing it: `cell::StateCell::swap`).
 fn spare_state() -> crate::draw::State {
-    SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
+    let spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    spare.unwrap_or_else(|| {
+        let mut state = crate::draw::State::default();
+        state.clear();
+        state
+    })
 }
 
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
@@ -420,10 +615,7 @@ fn cut(this: This, wait: ValueWait) {
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        list.state.lock().replay(host);
         crate::query::take_over(host, open);
     }
 }
@@ -523,10 +715,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        list.state.lock().replay(host);
         crate::query::take_over(host, open);
     }
     write(WRITE_ENDED);
@@ -602,7 +791,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = list.state.swap(spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -696,7 +885,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = list.state.swap(spare);
         let mut places = Vec::with_capacity(earlier.len() + 1);
         for part in earlier {
             places.push(taken.len());
@@ -808,7 +997,7 @@ fn new_list(
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
-            std::sync::Mutex::new(state)
+            cell::StateCell::new(state)
         },
         earlier: Vec::new(),
         gate: Vec::new(),
@@ -871,10 +1060,10 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
     }
-    with_state(this, |host, state| {
+    with_cell(this, |host, state| {
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
-        state.reset(pipeline);
+        state.lock().reset(pipeline);
     });
     S_OK
 }
@@ -890,8 +1079,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
 /// that record its lists at `NORMAL`. On the console each has a processor
 /// of its own; on a host with fewer cores than the title keeps busy the
 /// scheduler lets any ready job thread go first, and the long recording
-/// tasks at the end of a frame wait. larp measured that on its own tree
-/// (an 8-core Ryzen 7 3700X with an RTX 3080, the city: 3.6 ms less a
+/// tasks at the end of a frame wait. The project this is ported from
+/// measured that on its own tree (an 8-core Ryzen 7 3700X with an RTX
+/// 3080, the city: 3.6 ms less a
 /// frame on 8 cores and 6.1 ms less limited to 6, nothing lost when the
 /// card is the limit); it has not been measured on this one, which is why
 /// it is asked for and not the default. Only the recording threads are
@@ -910,7 +1100,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
 /// resets a list. The segments are therefore not perfectly clean, and an
 /// `ab` table should be read with that in mind.
 ///
-/// Ported from larp (larpcity/larp, commit 79a3a467), GPL-3.0-or-later.
+/// Ported from larp (commit 79a3a467), GPL-3.0-or-later.
 fn recording_priority() {
     let mode = crate::perf_flags::opt_record_priority();
     if mode == 0 {
@@ -963,6 +1153,18 @@ fn recording_priority() {
     });
 }
 
+/// What else turns at each frame-rate line of the log beside
+/// [`record_priority_line`], in every build: `whiskey-hle` placement's
+/// `WHISKEY_TITLE_PRIORITY_MAX=ab`, the other side of the same contest for
+/// the processors.
+static ON_PRIORITY_LINE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Sets what runs at each frame-rate line of the log beside the recording
+/// threads' `ab` ([`ON_PRIORITY_LINE`]); a second call changes nothing.
+pub fn on_priority_line(line: fn()) {
+    let _ = ON_PRIORITY_LINE.set(line);
+}
+
 /// `WHISKEY_RECORD_PRIORITY=ab`: whether the recording threads run raised
 /// until the next frame-rate line.
 static RECORD_PRIORITY_PHASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -989,9 +1191,12 @@ fn record_priority_wanted(mode: u8, phase: bool) -> bool {
 /// that calls this beside its other report lines, `ab` never switches and
 /// runs raised throughout, as `1` does.
 ///
-/// Ported from larp (larpcity/larp, commit 79a3a467), GPL-3.0-or-later.
+/// Ported from larp (commit 79a3a467), GPL-3.0-or-later.
 #[allow(dead_code)]
 pub(crate) fn record_priority_line() {
+    if let Some(line) = ON_PRIORITY_LINE.get() {
+        line();
+    }
     if crate::perf_flags::record_priority_if_read() != 2 {
         return;
     }
@@ -1049,10 +1254,18 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     // A title texture's host texture is named by enhanced barriers alone
     // (`crate::barriers`): a legacy barrier that names one names no
     // resource on the host, which is every resource. A texture of the
-    // layer's own (an object at a loaded handle) is named as it is.
+    // layer's own (an object at a loaded handle) is named as it is, and
+    // the list keeps it until its reset: the barrier names it by its
+    // address only, and the title may release the object before the list
+    // runs (the resources of an aliasing barrier most of all), which would
+    // leave the card a barrier on a resource that is gone.
     let host = |r: This| -> Option<This> {
         let (copy, _) = crate::resource::host_side(r)?;
-        Some(if copy.rest().is_some() { copy.texture.as_raw().cast_const().cast() } else { std::ptr::null() })
+        if copy.rest().is_none() {
+            return Some(std::ptr::null());
+        }
+        list.keep(&copy.texture);
+        Some(copy.texture.as_raw().cast_const().cast())
     };
     match b.kind {
         0 => {
@@ -1088,7 +1301,11 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 // (the host gives the depth texture none): the barrier is
                 // on the texture shaders write, one of the layer's own.
                 match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
+                    Some(twin) => {
+                        // Kept as the texture is, above.
+                        list.keep(twin);
+                        twin.as_raw().cast_const().cast()
+                    }
                     None => host(b.first)?,
                 }
             },
@@ -1110,6 +1327,7 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    crate::drawruns::other();
     let _zone = whiskey_tracy::zone_fine!("list: barrier");
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -1296,6 +1514,7 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    crate::drawruns::other();
     let _zone = whiskey_tracy::zone_fine!("list: copy buffer region");
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
@@ -1322,6 +1541,7 @@ fn unlike(dst: This, src: This) -> bool {
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    crate::drawruns::other();
     let _zone = whiskey_tracy::zone_fine!("list: copy resource");
     let Some(list) = host_list(this) else {
         return;
@@ -1381,6 +1601,7 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    crate::drawruns::other();
     let _zone = whiskey_tracy::zone_fine!("list: copy texture region");
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
@@ -1730,6 +1951,7 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    crate::drawruns::other();
     let _zone = whiskey_tracy::zone_fine!("list: resolve");
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
@@ -1799,6 +2021,7 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    crate::drawruns::other();
     let _zone = whiskey_tracy::zone_fine!("list: clear");
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
@@ -1849,6 +2072,7 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    crate::drawruns::other();
     let _zone = whiskey_tracy::zone_fine!("list: clear");
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
@@ -1894,6 +2118,7 @@ extern "system" fn clear_dsv(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    crate::drawruns::other();
     let _zone = whiskey_tracy::zone_fine!("list: copy memory");
     if let Some(list) = host_list(this)
         && dst != 0
@@ -1973,6 +2198,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    crate::drawruns::other();
     if let Some(host) = host_list(this) {
         crate::query::begin(host, heap, kind, index);
     }
@@ -1980,6 +2206,7 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    crate::drawruns::other();
     if let Some(host) = host_list(this) {
         crate::query::end(host, heap, kind, index);
     }
@@ -2006,6 +2233,7 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    crate::drawruns::other();
     let _zone = whiskey_tracy::zone_fine!("list: resolve queries");
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
@@ -2071,6 +2299,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// uses barriers). The cache action records nothing (the host's barriers
 /// make memory visible).
 extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
+    crate::drawruns::other();
     #[cfg(feature = "diagnostics")]
     if let Some(list) = host_list(this) {
         crate::barriers::sync_seen(list, true, flags, control, "nothing recorded");
@@ -2081,6 +2310,7 @@ extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u6
 /// The wait for earlier work of the pipeline syncs ([`sync_cache`]): a
 /// global barrier ALL / COMMON to ALL / COMMON (`crate::barriers::sync_wait`).
 extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
+    crate::drawruns::other();
     if !this.is_null() {
         // SAFETY: the title passes one of our lists.
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2416,7 +2646,7 @@ mod state {
 }
 
 fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    DRAWS.add(1);
     crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
 
@@ -2440,6 +2670,8 @@ extern "system" fn execute_indirect(
 ) {
     let _zone = whiskey_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
+    // (Already an indirect execution: no run of draws spans it.)
+    crate::drawruns::other();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
@@ -2492,15 +2724,18 @@ pub(crate) fn take_indirect() -> u64 {
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::drawruns::other();
 }
-static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Draws recorded, added to by every recording thread at each draw: spread
+/// so that they do not all write one line of memory (`crate::spread`).
+static DRAWS: crate::spread::Spread = crate::spread::Spread::new();
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Draws (any kind, mesh and indirect included) and compute dispatches
 /// recorded since the last call.
 pub(crate) fn take_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
+    (DRAWS.take(), DISPATCHES.swap(0, Relaxed))
 }
 
 /// A GPU wait for a memory value: the list's commands after it run when
@@ -2623,9 +2858,11 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
     cut(this, wait);
 }
 extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
+    crate::drawruns::other();
     wait_for(this, address, comparison, reference, false);
 }
 extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
+    crate::drawruns::other();
     wait_for(this, address, comparison, reference, true);
 }
 
@@ -2635,6 +2872,7 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// syncs and accesses, the texture barriers on the textures' host copies,
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    crate::drawruns::other();
     let _zone = whiskey_tracy::zone_fine!("list: barrier groups");
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
@@ -2665,11 +2903,13 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 /// (the clocks a few frames later for its frame statistics, the
 /// watchdog's location markers at a crash).
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    crate::drawruns::other();
     crate::queues::write(crate::queues::WRITE_VALUE32);
     value_written(this, address, u64::from(value));
     write_value(this, address, Written::Value(u64::from(value)), 4);
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+    crate::drawruns::other();
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {

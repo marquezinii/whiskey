@@ -5,7 +5,7 @@
 
 use crate::find::GAME_EXE;
 use crate::libraries::{SETS, missing};
-use crate::options::{MipBias, Options, Priority, game_frame_rate};
+use crate::options::{MipBias, Options, Priority, RayTracing, ShaderWait, game_frame_rate};
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::windows::process::CommandExt;
@@ -47,6 +47,11 @@ impl Layout {
 
     pub fn log(&self) -> PathBuf {
         self.logs().join("play.log")
+    }
+
+    /// The earlier runs' logs ([`keep_last_log`]).
+    pub fn sessions(&self) -> PathBuf {
+        self.logs().join("sessions")
     }
 
     pub fn data(&self) -> PathBuf {
@@ -127,11 +132,10 @@ pub fn words(text: &str) -> Vec<String> {
 /// folders (Streamline's, `bin\streamline`, it finds by itself), the add-ons owned, the
 /// bindings of mouse and keyboard, and on an AMD card (`amd`) its shaders made as for NVIDIA's.
 pub fn env(l: &Layout, o: &Options, amd: bool) -> Vec<(&'static str, OsString)> {
-    let mut env: Vec<(&'static str, OsString)> = vec![
-        ("WHISKEY_CACHE_DIR", l.here.join("cache").into()),
-        ("WHISKEY_DATA_DIR", l.data().into()),
-        ("WHISKEY_FRAME_RATE", game_frame_rate(o.frame_rate).to_string().into()),
-    ];
+    // The game's own step of the cap is not passed: it is in the game's settings, where the menu
+    // in the game (F10) can change it (`WHISKEY_FRAME_RATE` would fix it there).
+    let mut env: Vec<(&'static str, OsString)> =
+        vec![("WHISKEY_CACHE_DIR", l.here.join("cache").into()), ("WHISKEY_DATA_DIR", l.data().into())];
     if game_frame_rate(o.frame_rate) != o.frame_rate {
         env.push(("WHISKEY_FRAME_CAP", o.frame_rate.to_string().into()));
     } else if o.vrr {
@@ -141,6 +145,10 @@ pub fn env(l: &Layout, o: &Options, amd: bool) -> Vec<(&'static str, OsString)> 
     if let Some(size) = &o.resolution {
         env.push(("WHISKEY_RESOLUTION", size.into()));
     }
+    // The menu in the game (F10) in the launcher's language, unless chosen in it (its own
+    // Language option, which this does not fix).
+    let language = if crate::lang::now() == crate::lang::Lang::Portuguese { "pt-br" } else { "en" };
+    env.push(("WHISKEY_LANGUAGE", language.into()));
     env.push(("WHISKEY_DLSS_PATH", l.bin.join("dlss").into()));
     env.push(("WHISKEY_FSR_PATH", l.bin.join("fsr").into()));
     let owned = o.owned_ids();
@@ -156,7 +164,9 @@ pub fn env(l: &Layout, o: &Options, amd: bool) -> Vec<(&'static str, OsString)> 
     if o.fullscreen {
         env.push(("WHISKEY_FULLSCREEN", "1".into()));
     }
-    if !o.ray_tracing {
+    // The game's minimum is the game's own settings (`settings.ini`): the card still traces, and
+    // nothing is passed for it.
+    if o.ray_tracing == RayTracing::Off {
         env.push(("WHISKEY_RAY_TRACING", "0".into()));
     }
     if amd && o.amd_compatibility {
@@ -167,8 +177,11 @@ pub fn env(l: &Layout, o: &Options, amd: bool) -> Vec<(&'static str, OsString)> 
     if amd {
         env.push(("WHISKEY_D3D12_DRED", "1".into()));
     }
-    if o.shader_wait_needed {
-        env.push(("WHISKEY_SHADER_WAIT", "needed".into()));
+    // Automatic is the layer's own choice: nothing passed.
+    match o.shader_wait {
+        ShaderWait::Auto => {}
+        ShaderWait::Every => env.push(("WHISKEY_SHADER_WAIT", "all".into())),
+        ShaderWait::Needed => env.push(("WHISKEY_SHADER_WAIT", "needed".into())),
     }
     if o.record_priority {
         env.push(("WHISKEY_RECORD_PRIORITY", "1".into()));
@@ -193,6 +206,11 @@ pub fn env(l: &Layout, o: &Options, amd: bool) -> Vec<(&'static str, OsString)> 
     }
     if o.performance_panel {
         env.push(("WHISKEY_PERF_OVERLAY", "1".into()));
+    }
+    // Off, nothing is passed, so a value set where the launcher was started ([`MEASURES`]) still
+    // reaches the layer for a measurement.
+    if o.audio_threads {
+        env.push(("WHISKEY_AUDIO_ASYNC", "1".into()));
     }
     env.extend(crate::pad::env(o));
     // The mods folder beside the launcher, where there is one; none loaded when turned off.
@@ -220,37 +238,196 @@ pub fn driver_crashed(l: &Layout) -> bool {
 /// The layer's switches for measuring and trying, taken over from the launcher's own environment:
 /// where the card's time goes (`WHISKEY_CARD_TIMES`), the log's filter, the performance panel from
 /// the start, and the title's recording threads (`WHISKEY_SUBRENDER_WORKERS`; at the title's own 5
-/// its asynchronous compute stays on).
-const MEASURES: [&str; 4] = ["WHISKEY_CARD_TIMES", "WHISKEY_LOG", "WHISKEY_PERF_OVERLAY", "WHISKEY_SUBRENDER_WORKERS"];
+/// its asynchronous compute stays on). And the ones that take back a change of the audio's and of
+/// the card's memory that could not be played through before it was made, so that each can be
+/// tried on and off in the same place: the work of the audio's decoders on other threads
+/// (`WHISKEY_AUDIO_ASYNC`), the XMA voices' lead, wait and refill (`WHISKEY_AUDIO_BUFFER_MS`,
+/// `WHISKEY_XMA_HOLD_MS`, `WHISKEY_XMA_REFILL`), and the card's pool of the lists' constants,
+/// heaps of the chunks, fit of the textures and copies of the alias pool sharing memory
+/// (`WHISKEY_CARD_CONST_POOL`, `WHISKEY_FIXED_TILE_HEAP`, `WHISKEY_TEXHEAP_FIT`,
+/// `WHISKEY_ALIAS_SHARE`; the last three on their own under 10 GiB, `1` or `0` for any card), the
+/// reverb's sum with AVX (`WHISKEY_DSP_SIMD`), and the textures' BCPack decoded by fast-bcpack
+/// first (`WHISKEY_FAST_BCPACK`), with the old reading of BC7's dictionary to compare against
+/// (`WHISKEY_BCPACK_OLD_BC7`, which leaves fast-bcpack out too). And the look at the card's memory
+/// once a second by a thread of its own, not by the one that presents
+/// (`WHISKEY_MEMORY_LOOK_ASIDE`). And the card memory given back: view heaps let go only once the
+/// card is done with them (`WHISKEY_HEAP_RETIRE`), heaps left free given back when the card is
+/// short of room (`WHISKEY_HEAP_RETIRE_IDLE`), the upload arenas trimmed (`WHISKEY_STAGING_TRIM`,
+/// off), and draws that run no work let go of (`WHISKEY_SKIP_EMPTY_WORK`, off). And the title's
+/// watchdog fed while no frame begins, up to a cap in seconds (`WHISKEY_STALL_FEED_S`, `0` as
+/// before), the cursor hidden while a pad is played (`WHISKEY_HIDE_PAD_CURSOR`, `0` as before),
+/// and the pipeline blobs of hosts no longer run let go of under Wine (`WHISKEY_CACHE_PRUNE`, `0`
+/// keeps them). And the frame-time work: the sweep run behind the flights instead of after waiting
+/// for the card (`WHISKEY_SWEEP_BEHIND`, off), and retired objects dropped by a thread of their
+/// own (`WHISKEY_DROP_ASIDE`, `0` as before). And the wet weathers' rain, to try the game with
+/// and without it (`WHISKEY_WEATHER_FIX`, off, `1` tries it). And the translator's: a descriptor
+/// joined after a per-lane branch read per lane (`WHISKEY_DESCRIPTOR_JOINS`, `0` as before), and
+/// the colours written clamped (`WHISKEY_CLAMP_HDR`, off); neither changes a translation's key
+/// while it is as it comes. And the alias pool's and the samplers': overlaps kept apart and the
+/// shore's pair (`WHISKEY_ALIAS_GUARDS`, `0` as before), members given memory of their own when it
+/// fits (`WHISKEY_ALIAS_OWN`, `WHISKEY_ALIAS_OWN_SCREEN`), a pool texture started as D3D12 asks
+/// (`WHISKEY_ALIAS_INIT`, `0` as before), the upscaler's bias on the title's own samplers
+/// (`WHISKEY_SECONDARY_BIAS`, `0` as before), and the three that cost and are off: the shared
+/// bytes kept (`WHISKEY_ALIAS_BYTES`), the pool cleared (`WHISKEY_POOL_ZEROS`), and DLSS's
+/// reactive mask (`WHISKEY_DLSS_REACTIVE`).
+const MEASURES: [&str; 53] = [
+    "WHISKEY_CARD_TIMES",
+    "WHISKEY_LOG",
+    "WHISKEY_PERF_OVERLAY",
+    "WHISKEY_SUBRENDER_WORKERS",
+    "WHISKEY_AUDIO_ASYNC",
+    "WHISKEY_AUDIO_BUFFER_MS",
+    "WHISKEY_XMA_HOLD_MS",
+    "WHISKEY_XMA_REFILL",
+    "WHISKEY_CARD_CONST_POOL",
+    "WHISKEY_FIXED_TILE_HEAP",
+    "WHISKEY_TEXHEAP_FIT",
+    "WHISKEY_ALIAS_SHARE",
+    "WHISKEY_DSP_SIMD",
+    "WHISKEY_FAST_BCPACK",
+    "WHISKEY_BCPACK_OLD_BC7",
+    "WHISKEY_MEMORY_LOOK_ASIDE",
+    "WHISKEY_HEAP_RETIRE",
+    "WHISKEY_HEAP_RETIRE_IDLE",
+    "WHISKEY_STAGING_TRIM",
+    "WHISKEY_SKIP_EMPTY_WORK",
+    "WHISKEY_STALL_FEED_S",
+    "WHISKEY_HIDE_PAD_CURSOR",
+    "WHISKEY_CACHE_PRUNE",
+    "WHISKEY_SWEEP_BEHIND",
+    "WHISKEY_DROP_ASIDE",
+    "WHISKEY_WEATHER_FIX",
+    "WHISKEY_DESCRIPTOR_JOINS",
+    "WHISKEY_CLAMP_HDR",
+    "WHISKEY_ALIAS_GUARDS",
+    "WHISKEY_ALIAS_OWN",
+    "WHISKEY_ALIAS_OWN_SCREEN",
+    "WHISKEY_ALIAS_INIT",
+    "WHISKEY_SECONDARY_BIAS",
+    "WHISKEY_ALIAS_BYTES",
+    "WHISKEY_POOL_ZEROS",
+    "WHISKEY_DLSS_REACTIVE",
+    "WHISKEY_TITLE_PRIORITY_MAX",
+    "WHISKEY_RECORD_PRIORITY",
+    "WHISKEY_DSTORAGE_PRIORITY",
+    "WHISKEY_DSTORAGE_YIELD_MS",
+    "WHISKEY_MAKE_OUTSIDE_LOCKS",
+    "WHISKEY_CARD_LOOK_ASIDE",
+    "WHISKEY_CPU_LINE",
+    "WHISKEY_VRAM_GUARD",
+    "WHISKEY_KEPT_MIPS_MB",
+    "WHISKEY_DRAW_RUNS",
+    "WHISKEY_RT_HOLD_FREES",
+    "WHISKEY_FAILURE_RECORD",
+    "WHISKEY_FILE_RETRY_MS",
+    "WHISKEY_SAVE_ASIDE",
+    "WHISKEY_INDIRECT_UNFILLED",
+    "WHISKEY_RT_DEFER_UNMAP",
+    "WHISKEY_CATCH_PANICS",
+];
+
+/// The names of the layer's variables a start gives the game: the launcher's own switches
+/// ([`env`]) and the measurements taken over from where the launcher was started ([`MEASURES`]).
+/// A setting of the game's whose variable is one of them is fixed by it, in the menu in the game
+/// (F10) as in the launcher's rows.
+pub fn reaching(l: &Layout, o: &Options, amd: bool) -> Vec<String> {
+    let mut names: Vec<String> = env(l, o, amd).into_iter().map(|(k, _)| k.to_owned()).collect();
+    names.extend(MEASURES.iter().filter(|m| std::env::var_os(m).is_some()).map(|m| (*m).to_owned()));
+    names
+}
+
+/// How much the earlier runs' logs keep at most, all together: a run's log is some hundreds of
+/// kilobytes an hour, so this is hundreds of runs. The oldest go first.
+const SESSIONS_KEPT: u64 = 512 << 20;
+
+/// Moves the last run's log, if it holds anything, into `logs\sessions`, named by the time it was
+/// last written ([`session_name`]), and lets the oldest there go past [`SESSIONS_KEPT`]. A run's
+/// log is then read days later, beside the others, instead of being written over by the next
+/// start. Nothing here stops a start: a log that cannot be moved is written over, as before.
+fn keep_last_log(l: &Layout) {
+    let last = l.log();
+    let Ok(meta) = std::fs::metadata(&last) else { return };
+    let dir = l.sessions();
+    if meta.len() == 0 || std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let ended = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    let mut name = session_name(ended, 1);
+    for n in 2..100 {
+        if !dir.join(&name).exists() {
+            break;
+        }
+        name = session_name(ended, n);
+    }
+    let _ = std::fs::rename(&last, dir.join(&name));
+    let mut kept: Vec<(String, u64)> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| Some((e.file_name().into_string().ok()?, e.metadata().ok()?.len())))
+        .filter(|(n, _)| n.starts_with("play-") && n.ends_with(".log"))
+        .collect();
+    // The names sort by time.
+    kept.sort_by(|a, b| b.0.cmp(&a.0));
+    for name in past_the_limit(&kept, SESSIONS_KEPT) {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+}
+
+/// A kept log's name: `play-` and the time the run's log was last written, in UTC as the log's own
+/// lines are, then `-2`, `-3` for runs that ended in the same second.
+fn session_name(ended: u64, n: u32) -> String {
+    let (days, secs) = ((ended / 86_400) as i64, ended % 86_400);
+    // Days since 1970 to a date (Howard Hinnant's civil_from_days, public domain).
+    let z = days + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let again = if n > 1 { format!("-{n}") } else { String::new() };
+    format!("play-{year:04}-{month:02}-{day:02}T{:02}-{:02}-{:02}Z{again}.log", secs / 3_600, secs / 60 % 60, secs % 60)
+}
+
+/// The kept logs to let go, from `kept` (name and size, newest first): those past `limit` bytes
+/// all together, the newest always kept.
+fn past_the_limit(kept: &[(String, u64)], limit: u64) -> Vec<&str> {
+    let mut total = 0u64;
+    kept.iter()
+        .enumerate()
+        .filter_map(|(i, (name, size))| {
+            total = total.saturating_add(*size);
+            (i > 0 && total > limit).then_some(name.as_str())
+        })
+        .collect()
+}
 
 /// Starts the game, its output in `logs\play.log` (written anew each start, after a heading that
-/// says what it was started with).
+/// says what it was started with; the one before kept in `logs\sessions`, [`keep_last_log`]).
 pub fn start(l: &Layout, o: &Options, vram_mb: Option<u64>, amd: bool) -> Result<Child, String> {
     let exe = Path::new(&o.game_dir).join(GAME_EXE);
     if !exe.is_file() {
-        return Err(format!("The game is not at {}.", exe.display()));
+        return Err(format!("{} {}.", crate::lang::tr("The game is not at", "O jogo não está em"), exe.display()));
     }
     // Without the Agility SDK's runtime the layer makes no device.
     let core = l.bin.join("D3D12").join("D3D12Core.dll");
     if !core.is_file() {
-        return Err(format!("{} is missing: unpack the whole package again.", core.display()));
+        return Err(format!("{} {}", core.display(), crate::lang::tr("is missing: unpack the whole package again.", "está faltando: descompacte o pacote inteiro de novo.")));
     }
-    // Frame generation on at the start: written in the game's settings as the menu would, so the
-    // menu (F10) still turns it off. On also when the menu turned it on last time.
-    if o.frame_generation {
-        // One generated to each frame of the game's: the most an RTX 40 card's DLSS, and FSR, make.
-        crate::system::set_title_setting(&l.data(), Path::new(&o.game_dir), "picture", "frame_generation", "2x")?;
-    }
-    let frame_generation = o.frame_generation
-        || crate::system::title_setting(&l.data(), Path::new(&o.game_dir), "frame_generation")
-            .is_some_and(|v| !matches!(v.to_ascii_lowercase().as_str(), "" | "off" | "default" | "0"));
+    // Frame generation is the game's setting, which the launcher's page and the menu in the game
+    // (F10) both write: on as it was left, the stream budget makes room for it.
+    let frame_generation = crate::system::title_setting(&l.data(), Path::new(&o.game_dir), "frame_generation")
+        .is_some_and(|v| !matches!(v.to_ascii_lowercase().as_str(), "" | "off" | "default" | "0"));
     if o.mouse_keyboard && !l.bindings().is_file() {
-        std::fs::write(l.bindings(), DEFAULT_BINDINGS).map_err(|e| format!("{} could not be written: {e}", l.bindings().display()))?;
+        std::fs::write(l.bindings(), DEFAULT_BINDINGS).map_err(|e| format!("{} {}: {e}", l.bindings().display(), crate::lang::tr("could not be written", "não pôde ser gravado")))?;
     }
     for dir in [l.here.join("cache"), l.data(), l.logs()] {
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{} could not be made: {e}", dir.display()))?;
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{} {}: {e}", dir.display(), crate::lang::tr("could not be made", "não pôde ser criada")))?;
     }
-    let mut log = std::fs::File::create(l.log()).map_err(|e| format!("{} could not be opened: {e}", l.log().display()))?;
+    keep_last_log(l);
+    let mut log = std::fs::File::create(l.log()).map_err(|e| format!("{} {}: {e}", l.log().display(), crate::lang::tr("could not be opened", "não pôde ser aberto")))?;
     let absent: Vec<&str> = SETS.iter().filter(|s| !missing(&l.bin, s).is_empty()).map(|s| s.name).collect();
     let owned = if o.licenses.is_empty() { "none".to_owned() } else { o.licenses.join(", ") };
     let _ = writeln!(
@@ -269,7 +446,26 @@ pub fn start(l: &Layout, o: &Options, vram_mb: Option<u64>, amd: bool) -> Result
         let made = if o.amd_compatibility { "as for NVIDIA's, in waves of 32 lanes" } else { "in AMD's waves of 64 lanes" };
         let _ = writeln!(log, "launcher       an AMD card: shaders made {made} (amd_compatibility)");
     }
-    let err = log.try_clone().map_err(|e| format!("{} could not be opened: {e}", l.log().display()))?;
+    // Who reads a player's log knows from this which of the two lesser pictures it was.
+    match o.ray_tracing {
+        RayTracing::On => {}
+        RayTracing::GameMinimum => {
+            let _ = writeln!(
+                log,
+                "launcher       ray tracing: the game's minimum, its ray-tracing settings at their least in settings.ini; the card traces"
+            );
+        }
+        RayTracing::Off => {
+            let _ = writeln!(log, "launcher       ray tracing: off, nothing traced (WHISKEY_RAY_TRACING=0)");
+        }
+    }
+    let err = log.try_clone().map_err(|e| format!("{} {}: {e}", l.log().display(), crate::lang::tr("could not be opened", "não pôde ser aberto")))?;
+    let mut env = env(l, o, amd);
+    // Where the game's settings hold no cap (its title id not read, so not written), the cap is
+    // passed as before, or the game would take its own 30.
+    if crate::system::title_setting(&l.data(), Path::new(&o.game_dir), "frame_rate").is_none() {
+        env.push(("WHISKEY_FRAME_RATE", game_frame_rate(o.frame_rate).to_string().into()));
+    }
     let mut play = Command::new(&l.layer);
     // Only the switches set here, and the layer's measurements ([`MEASURES`]): none else taken over
     // from where the launcher was started.
@@ -279,7 +475,7 @@ pub fn start(l: &Layout, o: &Options, vram_mb: Option<u64>, amd: bool) -> Result
             play.env_remove(name);
         }
     }
-    play.envs(env(l, o, amd))
+    play.envs(env)
         .current_dir(&l.here)
         .args(args(o, &exe, vram_mb, frame_generation))
         .creation_flags(NO_WINDOW | if o.priority == Priority::High { HIGH_PRIORITY } else { 0 })
@@ -287,7 +483,7 @@ pub fn start(l: &Layout, o: &Options, vram_mb: Option<u64>, amd: bool) -> Result
         .stdout(log)
         .stderr(err)
         .spawn()
-        .map_err(|e| format!("The game could not be started: {e}"))
+        .map_err(|e| format!("{}: {e}", crate::lang::tr("The game could not be started", "O jogo não pôde ser iniciado")))
 }
 
 /// `bindings.ini` as the layer's package came with it.
@@ -345,6 +541,43 @@ mod tests {
         Layout { bin: here.join("bin"), layer: here.join("bin").join("whiskey.exe"), here }
     }
 
+    /// A kept log is named by the time its run ended, in UTC, and the names sort as the times do.
+    #[test]
+    fn a_kept_log_is_named_by_when_its_run_ended() {
+        assert_eq!(session_name(1_797_350_692, 1), "play-2026-12-15T16-04-52Z.log");
+        assert_eq!(session_name(1_709_164_800, 1), "play-2024-02-29T00-00-00Z.log");
+        assert_eq!(session_name(0, 2), "play-1970-01-01T00-00-00Z-2.log");
+        assert!(session_name(1_709_164_800, 1) < session_name(1_797_350_692, 1));
+    }
+
+    #[test]
+    fn the_oldest_kept_logs_go_past_the_limit_and_the_newest_stays() {
+        let kept = [("c".to_owned(), 300), ("b".to_owned(), 300), ("a".to_owned(), 300)];
+        assert_eq!(past_the_limit(&kept, 700), ["a"]);
+        assert_eq!(past_the_limit(&kept, 100), ["b", "a"], "the newest is kept even past the limit");
+        assert!(past_the_limit(&kept, 900).is_empty());
+    }
+
+    /// The last run's log goes into `sessions` at a start; an empty one is left to be written over.
+    #[test]
+    fn a_start_keeps_the_last_runs_log_beside_the_others() {
+        let here = std::env::temp_dir().join(format!("whiskey-sessions-{}", std::process::id()));
+        let l = Layout { bin: here.join("bin"), layer: here.join("bin").join("whiskey.exe"), here: here.clone() };
+        std::fs::create_dir_all(l.logs()).unwrap();
+        std::fs::write(l.log(), "").unwrap();
+        keep_last_log(&l);
+        assert!(l.log().is_file() && !l.sessions().exists(), "an empty log is not kept");
+        for _ in 0..2 {
+            std::fs::write(l.log(), "a run").unwrap();
+            keep_last_log(&l);
+            assert!(!l.log().exists());
+        }
+        let names: Vec<String> = std::fs::read_dir(l.sessions()).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        assert_eq!(names.len(), 2, "two runs, in the same second or not: {names:?}");
+        assert!(names.iter().all(|n| n.starts_with("play-") && n.ends_with(".log")));
+        let _ = std::fs::remove_dir_all(&here);
+    }
+
     fn strings(v: Vec<OsString>) -> Vec<String> {
         v.into_iter().map(|a| a.to_string_lossy().into_owned()).collect()
     }
@@ -373,8 +606,7 @@ mod tests {
         let chosen = Options { stream_budget: Some(6000), ..o.clone() };
         assert_eq!(stream_budget(&chosen, Some(8000), true), Some(6000), "a budget chosen is kept");
         // Frame generation is the game's setting, which its menu changes: never fixed by a variable.
-        let fg = Options { frame_generation: true, ..o };
-        let env: Vec<&str> = env(&layout(), &fg, false).into_iter().map(|(k, _)| k).collect();
+        let env: Vec<&str> = env(&layout(), &o, false).into_iter().map(|(k, _)| k).collect();
         assert!(!env.contains(&"WHISKEY_FRAME_GENERATION"));
     }
 
@@ -392,7 +624,7 @@ mod tests {
         let get = |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("WHISKEY_CACHE_DIR"), Some("D:\\whiskey\\cache"));
         assert_eq!(get("WHISKEY_DATA_DIR"), Some("D:\\whiskey\\data"));
-        assert_eq!(get("WHISKEY_FRAME_RATE"), Some("30"));
+        assert_eq!(get("WHISKEY_FRAME_RATE"), None, "the cap is in the game's settings, where F10 changes it");
         assert_eq!(get("WHISKEY_FRAME_CAP"), None, "30 is a step of the game's");
         assert_eq!(get("WHISKEY_RESOLUTION"), Some("1920x1080"));
         assert_eq!(get("WHISKEY_DLSS_PATH"), Some("D:\\whiskey\\bin\\dlss"));
@@ -404,7 +636,7 @@ mod tests {
         let fifty = Options { frame_rate: 50, ..Options::default() };
         let env: Vec<(&str, String)> = super::env(&l, &fifty, false).into_iter().map(|(k, v)| (k, v.to_string_lossy().into_owned())).collect();
         let get = |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
-        assert_eq!((get("WHISKEY_FRAME_RATE"), get("WHISKEY_FRAME_CAP")), (Some("60"), Some("50")));
+        assert_eq!((get("WHISKEY_FRAME_RATE"), get("WHISKEY_FRAME_CAP")), (None, Some("50")));
         let vrr = Options { vrr: true, ..Options::default() };
         let env: Vec<(&str, String)> = super::env(&l, &vrr, false).into_iter().map(|(k, v)| (k, v.to_string_lossy().into_owned())).collect();
         assert!(env.contains(&("WHISKEY_FRAME_CAP", "vrr".to_owned())), "under the screen's rate on a G-Sync or FreeSync screen");
@@ -447,6 +679,69 @@ mod tests {
         assert_eq!(get("WHISKEY_ANISO"), Some("16"));
         assert_eq!(get("WHISKEY_DLSS_PRESET"), Some("K"));
         assert_eq!(get("WHISKEY_PERF_OVERLAY"), Some("1"));
+    }
+
+    #[test]
+    fn the_audios_own_threads_are_passed_only_when_asked_for() {
+        let l = layout();
+        let async_audio = |o: &Options| {
+            env(&l, o, false).into_iter().find(|(k, _)| *k == "WHISKEY_AUDIO_ASYNC").map(|(_, v)| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(async_audio(&Options::default()), None, "experimental: off unless asked for");
+        assert_eq!(async_audio(&Options { audio_threads: true, ..Options::default() }).as_deref(), Some("1"));
+    }
+
+    /// Only off turns the card's ray tracing off; the game's minimum is the game's own settings,
+    /// with the card still tracing.
+    #[test]
+    fn only_off_turns_the_cards_ray_tracing_off() {
+        let l = layout();
+        let off = |ray_tracing: RayTracing| {
+            let o = Options { ray_tracing, ..Options::default() };
+            env(&l, &o, true).into_iter().find(|(k, _)| *k == "WHISKEY_RAY_TRACING").map(|(_, v)| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(off(RayTracing::On), None);
+        assert_eq!(off(RayTracing::GameMinimum), None, "the card still traces");
+        assert_eq!(off(RayTracing::Off).as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn the_shader_wait_is_passed_only_when_chosen() {
+        let l = layout();
+        let wait = |shader_wait: ShaderWait| {
+            let o = Options { shader_wait, ..Options::default() };
+            env(&l, &o, false).into_iter().find(|(k, _)| *k == "WHISKEY_SHADER_WAIT").map(|(_, v)| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(wait(ShaderWait::Auto), None, "the layer's own choice");
+        assert_eq!(wait(ShaderWait::Every).as_deref(), Some("all"));
+        assert_eq!(wait(ShaderWait::Needed).as_deref(), Some("needed"));
+    }
+
+    /// No start fixes a setting of the game's menu (F10) by a variable, so each can be changed
+    /// there and in the launcher; the output size, which the game takes only at its start, is
+    /// given by one when chosen.
+    #[test]
+    fn no_setting_of_the_games_menu_is_fixed_by_a_start() {
+        let l = layout();
+        for o in [Options::default(), Options { frame_rate: 50, vrr: true, resolution: Some("2560x1440".to_owned()), ..Options::default() }] {
+            let names = reaching(&l, &o, true);
+            for s in crate::game_settings::SETTINGS.iter().filter(|s| !s.at_launch()) {
+                if let Some(var) = s.env {
+                    assert!(!names.iter().any(|n| n == var), "{} fixed by {var}", s.key);
+                }
+            }
+        }
+        let chosen = Options { resolution: Some("2560x1440".to_owned()), ..Options::default() };
+        assert!(reaching(&l, &chosen, false).iter().any(|n| n == "WHISKEY_RESOLUTION"));
+    }
+
+    /// The menu in the game follows the launcher's language, without fixing its own choice.
+    #[test]
+    fn the_games_menu_gets_the_launchers_language() {
+        let language = env(&layout(), &Options::default(), false).into_iter().find(|(k, _)| *k == "WHISKEY_LANGUAGE").map(|(_, v)| v);
+        assert!(language.is_some_and(|v| v == "en" || v == "pt-br"));
+        let menu = crate::game_settings::SETTINGS.iter().find(|s| s.key == "language").unwrap();
+        assert_eq!(menu.env, None, "a default, not a variable that wins over the menu");
     }
 
     #[test]
