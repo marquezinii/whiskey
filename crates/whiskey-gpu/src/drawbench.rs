@@ -52,6 +52,18 @@ fn bench_the_per_draw_shared_counters() {
     let six: Vec<f64> = threads.into_iter().map(|t| t.join().unwrap()).collect();
     let six = six.iter().sum::<f64>() / six.len() as f64;
     println!("bench: the per-draw shared counters: {alone:.1} ns a draw on one thread, {six:.1} ns on each of six");
+    // The same two counts as the layer keeps them now (`crate::spread`).
+    static CALLED_SPREAD: crate::spread::Spread = crate::spread::Spread::new();
+    static RAN_SPREAD: crate::spread::Spread = crate::spread::Spread::new();
+    let draw = |_| {
+        CALLED_SPREAD.add(1);
+        RAN_SPREAD.add(1);
+    };
+    let alone = per_call(10_000_000, 5, draw);
+    let threads: Vec<_> = (0..6).map(|_| std::thread::spawn(move || per_call(10_000_000, 5, draw))).collect();
+    let six: Vec<f64> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    let six = six.iter().sum::<f64>() / six.len() as f64;
+    println!("bench: the per-draw counters spread: {alone:.1} ns a draw on one thread, {six:.1} ns on each of six");
 }
 
 /// One count shared by every recording thread, taken and given back at a
@@ -74,7 +86,7 @@ fn bench_a_shared_count_taken_at_each_find() {
     println!("bench: a shared count taken and given back at a find: {alone:.1} ns on one thread, {six:.1} ns on each of six");
     // What a find in the fed heap does now (`super::FoundCopy::Fed`): the
     // copy lent, nothing written.
-    let lend = |_| {
+    let lend = move |_| {
         black_box(&**black_box(one));
     };
     let alone = per_call(10_000_000, 5, lend);

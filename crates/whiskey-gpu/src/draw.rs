@@ -1578,12 +1578,14 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
         .map_or_else(|| "?".to_owned(), |s| s.shader.hash.to_string())
 }
 
-/// Draws recorded on the host GPU since the last frame line.
-static DRAWN: AtomicU64 = AtomicU64::new(0);
+/// Draws recorded on the host GPU so far, added to by every recording thread
+/// at each draw: spread so that they do not all write one line of memory
+/// (`crate::spread`).
+static DRAWN: crate::spread::Spread = crate::spread::Spread::new();
 
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
-    DRAWN.load(Ordering::Relaxed)
+    DRAWN.sum()
 }
 
 /// The draws traced since the last present (diagnostics builds, with
@@ -5034,7 +5036,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            DRAWN.add(1);
             true
         };
         self.queried(list, ran);
@@ -6390,7 +6392,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            DRAWN.add(1);
         }
         self.queried(list, ran);
         if !ran {
@@ -6564,7 +6566,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            DRAWN.add(1);
         }
         self.queried(list, ran);
         if !ran {
@@ -6801,7 +6803,7 @@ impl State {
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            DRAWN.add(1);
         }
         true
     }

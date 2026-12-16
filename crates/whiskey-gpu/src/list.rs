@@ -2544,7 +2544,7 @@ mod state {
 }
 
 fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    DRAWS.add(1);
     crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
 
@@ -2621,14 +2621,16 @@ static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 fn count_dispatch() {
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
-static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Draws recorded, added to by every recording thread at each draw: spread
+/// so that they do not all write one line of memory (`crate::spread`).
+static DRAWS: crate::spread::Spread = crate::spread::Spread::new();
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Draws (any kind, mesh and indirect included) and compute dispatches
 /// recorded since the last call.
 pub(crate) fn take_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
+    (DRAWS.take(), DISPATCHES.swap(0, Relaxed))
 }
 
 /// A GPU wait for a memory value: the list's commands after it run when

@@ -107,6 +107,7 @@ mod memory;
 mod mip_bias;
 mod shadow;
 mod safecopy;
+mod spread;
 mod staging;
 #[cfg(feature = "diagnostics")]
 mod nullviews;
