@@ -302,6 +302,11 @@ impl crate::host::Reuse for Views {
     }
 }
 
+/// Microbenchmarks of pieces of the per-draw path, run by hand.
+#[cfg(test)]
+#[path = "drawbench.rs"]
+mod bench;
+
 #[cfg(test)]
 #[test]
 #[ignore = "requires D3D12; two real shader-visible heaps, no title"]
