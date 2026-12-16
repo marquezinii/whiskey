@@ -306,9 +306,8 @@ docs              how parts of the layer work
 
 ## Credits and licence
 
-Whiskey stands on other people's work: its layer comes from Yotikz by yotikz_0, built on larp, a
-modified [VIctory](https://github.com/Marvisak/VIctory), with fixes from VODKA, larp's forks and
-others. [CREDITS.md](CREDITS.md) names everyone, and
+Whiskey stands on other people's work: its layer comes from Yotikz by yotikz_0, which descends from
+[VIctory](https://github.com/Marvisak/VIctory), with fixes from VODKA and others. [CREDITS.md](CREDITS.md) names everyone, and
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) the files the package carries that are not
 Whiskey's.
 

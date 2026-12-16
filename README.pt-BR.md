@@ -310,9 +310,8 @@ docs              como partes da camada funcionam
 
 ## Créditos e licença
 
-O Whiskey se apoia no trabalho de outras pessoas: a camada vem do Yotikz, de yotikz_0, feito
-sobre o larp, um [VIctory](https://github.com/Marvisak/VIctory) modificado, com correções do
-VODKA, de forks do larp e de outros. O [CREDITS.md](CREDITS.md) nomeia todos, e o
+O Whiskey se apoia no trabalho de outras pessoas: a camada vem do Yotikz, de yotikz_0, que descende
+do [VIctory](https://github.com/Marvisak/VIctory), com correções do VODKA e de outros. O [CREDITS.md](CREDITS.md) nomeia todos, e o
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) os arquivos que o pacote leva e que não são do
 Whiskey.
 

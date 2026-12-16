@@ -36,10 +36,9 @@ publishes that version's section as the release's notes. The format follows
   textures (those not on screen) hold at most 256 MB and the layer's empty heaps go back, until
   the use is under 85% (`WHISKEY_VRAM_GUARD=0` goes back). A run on a 12 GB card at 4K went from
   11.4 to 12.05 GB of an 11.3 GB budget and the frame rate fell with it; the guard frees only
-  cache and empty heaps, and how far that brings the use down is not measured. After victory-bogdy
-  (V2.1), written here anew.
+  cache and empty heaps, and how far that brings the use down is not measured.
 - `WHISKEY_KEPT_MIPS_MB=<n>`, off unless asked: a ceiling on the kept textures, at the cost of a
-  texture asked for again coming later from the disk (after victory-bogdy, V1.8 and V2.3).
+  texture asked for again coming later from the disk.
 - The log's line every five seconds says what the layer holds on the card, by pool, the kept
   textures, the room free in its heaps and what is outside them all (the driver, DLSS, frame
   generation, the swap chain), so a run that runs out says who took it.
@@ -93,8 +92,7 @@ publishes that version's section as the release's notes. The format follows
 - For A/B runs, all off unless asked: `WHISKEY_TITLE_PRIORITY_MAX` (`1` or `ab`) keeps the
   game's threads at above normal at most on CPUs of 12 threads or fewer, where they crowd out the
   layer's own; `WHISKEY_DSTORAGE_PRIORITY=above` and `WHISKEY_DSTORAGE_YIELD_MS=N` for late
-  textures and roads. Ideas from victory-bogdy (V1.6, V2.3, V2.4) and MiniXS (501), written here
-  anew. Not run in the game.
+  textures and roads. Not run in the game.
 - The log's line every five seconds gives the slowest 1% and 0.1% of frames, the longest one and
   how many went past twice the median, with the run's lows so far; the F9 panel's detailed view
   too. Pauses of two seconds or more are left out.
@@ -187,8 +185,7 @@ publishes that version's section as the release's notes. The format follows
 - Ray tracing has a third choice, **The game's minimum**, between On and Off: the card's ray
   tracing stays on and the game's five ray-tracing settings go to their lowest, where Off drops
   the passes without the game knowing. Less than the console's, so a choice and never the
-  default; the player's own values come back when leaving it. The idea is victory-bogdy's (V2.3),
-  written here anew. Untested in the game, as the row says.
+  default; the player's own values come back when leaving it. Untested in the game, as the row says.
 - A look of its own. The pages are tabs along the top; the home page holds the whiskey, with
   PLAY and the four quick options (now named) in it and this PC's state above; every other page
   has an index of its sections that the rows glide to. Titles and values are set in Bahnschrift,
@@ -304,8 +301,8 @@ publishes that version's section as the release's notes. The format follows
 The first public version of Whiskey: a compatibility layer that runs an Xbox Series title on a
 Windows PC from your own copy of the game, and a launcher that sets it up for you.
 
-> **About this release.** The layer brings together fixes from the projects it builds on (larp,
-> its forks and VODKA) with Whiskey's own work. Each change builds and passes its tests; not
+> **About this release.** The layer brings together fixes from the projects it builds on (VODKA
+> and others) with Whiskey's own work. Each change builds and passes its tests; not
 > every one has been played through in Whiskey yet. If something looks or runs worse than it
 > should, an [issue](https://github.com/marquezinii/whiskey/issues/new/choose) with the support
 > bundle from *Help* is the fastest way to a fix.
