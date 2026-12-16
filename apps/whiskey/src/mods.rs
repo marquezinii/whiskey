@@ -8,7 +8,7 @@
 //! load, they are loaded here as without it.
 //!
 //! Ported from VODKA (skuza-oss/vodka, commit 926b76c), GPL-3.0-or-later, itself ported from
-//! LarpCity's `apps/larp/src/mods.rs` (the `mods\` loader; neither its MFG Unlocker, `winmm.dll`
+//! larp (the `mods\` loader; neither its MFG Unlocker, `winmm.dll`
 //! and host-name parts nor VODKA's built-in ultrawide are part of this port).
 
 use std::collections::HashSet;

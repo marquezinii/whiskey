@@ -1828,8 +1828,7 @@ fn kept_ceiling(asked: Option<u64>, guarded: bool) -> Option<u64> {
 /// uploaded again, so it comes later than a kept one would (the title shows a coarser level of
 /// it until then) and costs that work; the account's line counts the textures dropped for the
 /// ceiling, and the streaming's own line the textures found kept and not found. The idea is
-/// victory-bogdy's `BOGDY_KEPT_MIPS_MB` (`kept_limit`; ByBogdy/victory-bogdy, commit e8e25f0,
-/// GPL-3.0-or-later), written anew.
+/// a sibling layer's, written anew.
 fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {

@@ -661,7 +661,7 @@ impl HostHeap {
 /// slots past them up to `size` hold the plain linear sampler that a
 /// computed index clamped to 2,047 reads. Made null too, that read was a
 /// point sampler: filtered textures read as nearest texels. From larp-amd
-/// (iceboerg00/larp-amd, GPL-3.0-or-later) pull request 1365.
+/// pull request 1365, GPL-3.0-or-later.
 fn null_fill_count(sampler: bool, count: u32, size: u32) -> u32 {
     if sampler { count } else { size }
 }
@@ -4056,7 +4056,7 @@ impl FreeSlots {
 /// under its live view. Only slots that were taken are emptied. (`kept`'s
 /// locks are taken under `next`'s; nothing takes `next` under one of them.)
 ///
-/// From larp-amd (iceboerg00/larp-amd, main at b6f8949, GPL-3.0): the
+/// From larp-amd (main at b6f8949, GPL-3.0): the
 /// order of the two and its tests.
 fn give_back<T>(
     next: &Mutex<FreeSlots>,

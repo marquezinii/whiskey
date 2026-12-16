@@ -59,9 +59,8 @@
 //! costs is a texture the title asks for again once it was dropped, read
 //! from storage again and later than a kept one. The figures are the frame's,
 //! so a budget that falls is followed at the next frame. The idea, its lines
-//! and its floor are victory-bogdy's VRAM guard (`guard_on`, `guard_step`;
-//! ByBogdy/victory-bogdy, commit 2a2bc3a, GPL-3.0-or-later; there on AMD cards
-//! only, after devices removed at 95 to 97% of the budget), written anew.
+//! and its floor are a sibling layer's VRAM guard (there on AMD cards only,
+//! after devices removed at 95 to 97% of the budget), written anew.
 //!
 //! What was given up is counted in every build and said with the account's
 //! line ([`line`]).

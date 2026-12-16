@@ -1265,8 +1265,9 @@ fn commit_whole(section: HANDLE, size: usize) -> bool {
 }
 
 /// Whether we run under Wine: ntdll exports `wine_get_version`, or kernel32
-/// Wine's path conversions (which `HideWineExports` leaves). larp asks its
-/// core crate; Whiskey's has no such question, so it is asked here.
+/// Wine's path conversions (which `HideWineExports` leaves). larp, whose xmem
+/// this follows (commit 411f3c98, GPL-3.0-or-later), asks its core crate;
+/// Whiskey's has no such question, so it is asked here.
 fn on_wine() -> bool {
     static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WINE.get_or_init(|| {

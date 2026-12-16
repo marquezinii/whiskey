@@ -54,8 +54,8 @@
 //! piece runs with the piece's chunks mapped. An idle chunk's unmapping, of a buffer still
 //! alive, is followed by the same signal: the copy queue goes on writing the buffer's other
 //! chunks, and D3D12 calls a change of a resource's tile mappings while another queue writes the
-//! resource a race (message 1047), as for a mapping; seen 41 times before a page fault (larp-amd
-//! issue 698). The fix is Palmline's (DismalWraps/Palmline 47b8ec9, GPL-3.0-or-later; clancy-larp
+//! resource a race (message 1047), as for a mapping; seen 41 times before a page fault (as reported
+//! elsewhere). The fix is Palmline's (DismalWraps/Palmline 47b8ec9, GPL-3.0-or-later; clancy-larp
 //! 0149d09 too). No piece's bytes need that wait: a chunk is unmapped only when no piece holds
 //! it, and one a piece takes after that is mapped anew, behind the unmapping on the same queue.
 //! A copy queued for a piece released since

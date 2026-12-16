@@ -1,8 +1,8 @@
 //! Switches for the layer's CPU-side work, each read from the environment
 //! once, when the code it switches first asks.
 //!
-//! Ported from larp (larpcity/larp, commits 79a3a467 and 7404959e),
-//! GPL-3.0-or-later: [`opt_record_priority`] and its tests. larp reads it
+//! Ported from larp (commits 79a3a467 and 7404959e), GPL-3.0-or-later:
+//! [`opt_record_priority`] and its tests. The original reads it
 //! through a parser its core crate shares; so does this layer
 //! (`whiskey_core::switch`, here [`switch_on`] and [`switch`] for the plain
 //! on-or-off ones).
@@ -21,8 +21,8 @@ pub(crate) use whiskey_core::switch::switch;
 /// is made by a thread of its own (`WHISKEY_MEMORY_LOOK_ASIDE`, on unless
 /// `0` or `off`). It asks the system for the memory's budget and use, and
 /// on the presenting thread, right behind a present, that took 3.5 to 4 ms
-/// in about half of the seconds and once 16.5 ms (larp-amd's measurement,
-/// not this tree's). Off: the presenting thread asks, as before.
+/// in about half of the seconds and once 16.5 ms (a sibling project's
+/// measurement, not this tree's). Off: the presenting thread asks, as before.
 pub(crate) fn memory_look_aside() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -61,7 +61,7 @@ pub(crate) fn make_outside_locks() -> bool {
 /// their own (`WHISKEY_CARD_LOOK_ASIDE`, on unless `0`, `off`, `false` or
 /// blank). The first caller of a frame, a title thread making a copy or
 /// placing a texture, asked before, with every other such thread waiting
-/// on it (larp-amd measured 3.5 to 16.5 ms for its once-a-second look, which
+/// on it (a sibling project measured 3.5 to 16.5 ms for its once-a-second look, which
 /// asks the system the same and more, on its tree's presenting thread; this
 /// one's look is not measured). Aside, the callers go by the look
 /// before until the new one is in: figures up to a frame older. Off: the

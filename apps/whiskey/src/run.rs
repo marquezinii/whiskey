@@ -124,7 +124,7 @@ pub fn run(
     prompts(&hash, &image);
     // DualSense adaptive triggers, R2 notch, PS5 rumble curve, light bar and
     // USB haptics (ported from VODKA, skuza-oss/vodka commit 926b76c, there
-    // from larpcity/larp #1525/#1380/#1672): hooks into the title before it
+    // from larp #1525/#1380/#1672): hooks into the title before it
     // runs, in the build they are for and each checked against the title's
     // code where it is placed, and their release when `run` returns.
     whiskey_hle::modules::gameinput::install_dualsense_triggers(&hash);

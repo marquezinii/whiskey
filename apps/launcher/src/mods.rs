@@ -47,7 +47,7 @@ pub const CATALOG: [Entry; 8] = [
         repository: "ACDevkit/Kerosene",
         what: ("A story-mode menu, and the ViceHook loader other mods run on", "Um menu para o modo história, e o ViceHook que outros mods usam"),
         needs: &[],
-        // Its build for larp and larp's forks, whose `mods` folder Whiskey's is. Its
+        // Its build for sibling layers, whose `mods` folder Whiskey's is. Its
         // `xinput1_4.dll` is left out: the layer loads ViceHook from `mods` itself, and a second
         // loader would load it twice.
         asset: &["kerosene-", "-larp"],

@@ -87,8 +87,8 @@ impl Fields {
 
 // The fields of a description go to the host as they are where they are
 // valid; others become the nearest valid ones: the host removed the device
-// for a sampler of an invalid field. From larp-amd (iceboerg00/larp-amd,
-// GPL-3.0-or-later) pull request 1365.
+// for a sampler of an invalid field. From larp-amd pull request 1365,
+// GPL-3.0-or-later.
 
 /// A host address mode (wrap 1 ... mirror once 5); any other clamps.
 fn address_mode(mode: u32) -> D3D12_TEXTURE_ADDRESS_MODE {
@@ -161,7 +161,7 @@ pub(crate) fn upscaler_bias(words: &[u32; 27]) -> bool {
 /// half): left out, every texture was sampled as the render size would
 /// sample it, not the output's, a level or two blurrier than the console
 /// under an upscaler. A word that is no number is no bias. From larp-amd
-/// (iceboerg00/larp-amd, GPL-3.0-or-later) and VODKA (skuza-oss/vodka,
+/// (main at b6f8949, GPL-3.0-or-later) and VODKA (skuza-oss/vodka,
 /// GPL-3.0-or-later) pull request 1099.
 fn level_bias(first: f32, second: f32) -> f32 {
     /// `LOD_BIAS_SEC`'s range: six bits, four of them fraction.

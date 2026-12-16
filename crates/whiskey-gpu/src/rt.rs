@@ -3286,8 +3286,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // ([`build_writes`], [`build_room`]). An update the structure there no longer takes
             // ([`update_compatible`]) is a full build here, and may be larger than the range of a
             // compacted structure: written there, it would run over the structures the title
-            // packed after it, which the next top-level build reads as garbage (larp saw NVIDIA
-            // Xid 13 and 109 from it).
+            // packed after it, which the next top-level build reads as garbage (the project this
+            // check is from saw NVIDIA Xid 13 and 109 from it). From larp (commit 668486fa),
+            // GPL-3.0-or-later, adapted, with its tests.
             {
                 let writes = build_writes(updating, m.get(&job.dest).map(|s| s.size), info.ResultDataMaxSizeInBytes);
                 let room = build_room(job.span.as_ref().map(|s| s.1), job.block.as_ref().map(|_| job.range));
@@ -5487,7 +5488,7 @@ mod update_tests {
         assert_eq!(build_room(None, None), u64::MAX);
         assert!(decide(existing, 0x05, sig, KIB4, KIB8, None, None));
 
-        // larp's reported case: a 64,896-byte rebuild of a structure the title compacted into
+        // The reported case: a 64,896-byte rebuild of a structure the title compacted into
         // 42,112 bytes. Refused with no span, and with a 65,536-byte span that would let it in.
         const COMPACTED: u64 = 42_112;
         const REBUILD: u64 = 64_896;

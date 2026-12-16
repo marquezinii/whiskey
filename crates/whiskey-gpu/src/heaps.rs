@@ -55,9 +55,9 @@
 //! gains nothing from it and would pay for more heaps made and more mapping calls.
 //! `WHISKEY_FIXED_TILE_HEAP=1` or `0` says it for any card.
 //!
-//! The idea is that of two sibling projects, GPL-3.0: LarpCity pull request 5692 (commit
-//! 15e0c686: heaps of 4 MiB for ray tracing's chunks, as vodka carries it) and vodka pull
-//! request 2457 (Arkenoz: heaps of their own for streamed geometry's chunks), written anew.
+//! The idea is that of two sibling projects, GPL-3.0: heaps of 4 MiB for ray tracing's chunks
+//! (another layer's, as vodka carries it) and vodka pull request 2457 (Arkenoz: heaps of their
+//! own for streamed geometry's chunks), written anew.
 //!
 //! **The lock.** `POOLS` protects the table of heaps and their free pieces.
 //! The driver call that makes a heap is made with no lock held; the heap is
@@ -94,7 +94,7 @@ fn heap_size(kind: Kind) -> u64 {
 /// A heap's size for the chunks of ray tracing's buffers and streamed geometry's: the
 /// largest chunk of either (`crate::pieces`' 4 MiB), so that one chunk of it is one heap and
 /// goes back with it. In 4 MiB heaps of their own, ray tracing's chunks (64 KiB and 1 MiB)
-/// left 90 MB free to the texture streamer in LarpCity's runs (pull request 5692) where
+/// left 90 MB free to the texture streamer in a sibling project's runs where
 /// 16 MiB heaps kept 125 to 145 MB, with the frame rate as it was there.
 const TILE_HEAP: u64 = 4 << 20;
 

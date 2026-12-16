@@ -194,12 +194,12 @@ earlier runs.
 ## Looked at and left out
 
 - **A version for each pass of the translator** in place of its code in the key, so that an
-  update translates again only the shaders a pass touches (the fork larp-amd keeps a hand-raised
+  update translates again only the shaders a pass touches (a sibling fork keeps a hand-raised
   epoch and versions by path, checked by a tool that translates a frozen corpus for several host
   profiles). Without such a corpus nothing would catch a pass changed and its version not
   raised: a wrong translation served from the cache, a wrong picture. The driver's compile,
   the long part, is already done again only for programs whose code changed.
-- **A folder of blobs for each driver on Windows** (larp). It would make a driver update compile
+- **A folder of blobs for each driver on Windows** (a sibling layer's). It would make a driver update compile
   every pipeline again before the blobs could be told good, where now the drawn ones are
   compiled at the hold and the rest at their first draw; and it needs the old folders deleted.
 - **Making every pipeline again in the background after a driver update.** Some 100,000

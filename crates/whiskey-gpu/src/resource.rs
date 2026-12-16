@@ -893,7 +893,7 @@ pub(crate) extern "system" fn allocation_info(
 /// bytes, not the 72 a plain description and the region after it would
 /// take. Read as 72, every description after the first was read 8 bytes
 /// further on each time, and the last ran past what the title passed.
-/// (Kestrel-Next ef166ce and larp's d165fd6 found it.)
+/// (Kestrel-Next ef166ce and a sibling layer found it.)
 #[repr(C)]
 pub(crate) struct ResourceDesc1 {
     // (Read through `desc`, never by name: they are here for the layout.)

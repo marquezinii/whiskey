@@ -146,7 +146,7 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 /// In a module of its own so that nothing reaches the state but through
 /// [`StateGuard`](cell::StateGuard), whose every write marks it as written.
 ///
-/// From larp-amd pull request 1437 (iceboerg00/larp-amd, GPL-3.0).
+/// From larp-amd pull request 1437, GPL-3.0.
 mod cell {
     use super::This;
 
@@ -1079,8 +1079,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
 /// that record its lists at `NORMAL`. On the console each has a processor
 /// of its own; on a host with fewer cores than the title keeps busy the
 /// scheduler lets any ready job thread go first, and the long recording
-/// tasks at the end of a frame wait. larp measured that on its own tree
-/// (an 8-core Ryzen 7 3700X with an RTX 3080, the city: 3.6 ms less a
+/// tasks at the end of a frame wait. The project this is ported from
+/// measured that on its own tree (an 8-core Ryzen 7 3700X with an RTX
+/// 3080, the city: 3.6 ms less a
 /// frame on 8 cores and 6.1 ms less limited to 6, nothing lost when the
 /// card is the limit); it has not been measured on this one, which is why
 /// it is asked for and not the default. Only the recording threads are
@@ -1099,7 +1100,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
 /// resets a list. The segments are therefore not perfectly clean, and an
 /// `ab` table should be read with that in mind.
 ///
-/// Ported from larp (larpcity/larp, commit 79a3a467), GPL-3.0-or-later.
+/// Ported from larp (commit 79a3a467), GPL-3.0-or-later.
 fn recording_priority() {
     let mode = crate::perf_flags::opt_record_priority();
     if mode == 0 {
@@ -1190,7 +1191,7 @@ fn record_priority_wanted(mode: u8, phase: bool) -> bool {
 /// that calls this beside its other report lines, `ab` never switches and
 /// runs raised throughout, as `1` does.
 ///
-/// Ported from larp (larpcity/larp, commit 79a3a467), GPL-3.0-or-later.
+/// Ported from larp (commit 79a3a467), GPL-3.0-or-later.
 #[allow(dead_code)]
 pub(crate) fn record_priority_line() {
     if let Some(line) = ON_PRIORITY_LINE.get() {

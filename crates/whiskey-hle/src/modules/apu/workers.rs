@@ -1,4 +1,4 @@
-// Idea from VODKA (skuza-oss/vodka) commit 926b76c, crates/larp-hle/src/modules/apu/workers.rs and dsp.rs, GPL-3.0; origin of that: LarpCity #3858 / #5132
+// Idea from VODKA (skuza-oss/vodka) commit 926b76c, crates/larp-hle/src/modules/apu/workers.rs and dsp.rs, GPL-3.0
 //!
 //! Worker threads for the audio decoder (`apu.rs`) and the DSP (`dsp.rs`), and the lane that keeps
 //! the work of one stream in order.

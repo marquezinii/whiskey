@@ -862,7 +862,7 @@ struct Context {
 /// tells frame generation so. Only an evaluation that succeeds ends the
 /// gap. As `crate::fsr`'s `Upscaler` does for FSR.
 ///
-/// From larp-amd pull request 1415 (iceboerg00/larp-amd, GPL-3.0).
+/// From larp-amd pull request 1415, GPL-3.0.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 struct Gap(bool);
 
@@ -1608,7 +1608,7 @@ fn usable_pre_exposure(pre_exposure: f32) -> f32 {
 /// (particles, transparent and animated surfaces), as DLSS's bias towards the current colour.
 /// Off unless asked: that the title's mask means for DLSS what it means for the title's
 /// upscaler is not measured, and one read otherwise would change every DLSS player's
-/// picture. From victory-bogdy (ByBogdy/victory-bogdy, GPL-3.0-or-later) pull request 152.
+/// picture. From victory-bogdy pull request 152, GPL-3.0-or-later.
 fn reactive_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {

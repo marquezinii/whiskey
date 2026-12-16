@@ -3,8 +3,8 @@
 //! (`whiskey-gpu` `shader_cache::build`) and the names of the pipelines'
 //! blobs (`pipeline::blobs`). Hashed as written, a comment reworded or a line
 //! wrapped in the translator made every player translate every shader again
-//! at the next start (the fork larp-amd, 3be4257: "some 24,000 at
-//! 4.4-test, about 5 minutes" for a comment edit), though the translations
+//! at the next start (a sibling fork counted some 24,000 shaders, about 5
+//! minutes, for a comment edit), though the translations
 //! came out the same.
 //!
 //! What is dropped cannot change what the compiler makes of the file:

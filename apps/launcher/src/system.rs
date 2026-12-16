@@ -184,10 +184,8 @@ const QUALITY_KEYS: [(&str, &str, &str); 5] = [
 
 /// The game's ray-tracing settings, keys of the layer's table (`crate::game_settings`), which the
 /// Graphics page's "Game's minimum" sets at their least (`crate::options::RayTracing`). The idea,
-/// and these five fields, are victory-bogdy's (V2.3: `scripts/ENV_AMD.ps1`, `RT_PRESET_FIELDS` in
-/// `crates/bogdy-hle/src/settings.rs`, tag v2.4.0, d38b4ba; GPL-3.0-or-later), where ray tracing
-/// "off" became the title's lowest ray-tracing settings with the card still tracing; no code of
-/// theirs is here.
+/// and these five fields, are a sibling layer's, where ray tracing "off" became the title's
+/// lowest ray-tracing settings with the card still tracing; no code of theirs is here.
 pub const RAY_TRACING_FIELDS: [&str; 5] =
     ["bvh_quality", "rt_directional_shadows", "rt_local_shadows", "rt_lod_light_shadows", "rt_dynamic_shadows"];
 
@@ -792,7 +790,7 @@ mod tests {
     }
 
     /// The game's minimum is each of the five at its first choice, the number 0 as the layer's
-    /// table has it (victory-bogdy's off sets them all to 0), in the section the menu in the game
+    /// table has it (a sibling layer's off sets them all to 0), in the section the menu in the game
     /// writes them in; a value is read as the layer reads it.
     #[test]
     fn the_games_minimum_is_each_ray_tracing_settings_least() {

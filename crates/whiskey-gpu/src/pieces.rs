@@ -936,7 +936,7 @@ fn wait_for_room(len: u64) {
 /// makings waiting for room are woken, with the table let go. Without that
 /// they slept the whole second though the room was there.
 ///
-/// From larp-amd (iceboerg00/larp-amd, pull request 1404, which carries LarpCity
+/// From larp-amd (pull request 1404, which carries larp
 /// pull request 6855), GPL-3.0; written anew.
 fn release_room(mut g: std::sync::MutexGuard<'_, Option<State>>, len: u64) {
     if let Some(s) = g.as_mut() {

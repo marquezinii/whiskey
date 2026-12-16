@@ -423,7 +423,7 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// Once a second (the frame line's): [`look`], by a thread of its own
 /// (`crate::perf_flags::memory_look_aside`), or here.
 ///
-/// From larp-amd pull request 1438 (iceboerg00/larp-amd, GPL-3.0).
+/// From larp-amd pull request 1438, GPL-3.0.
 pub(crate) fn second() {
     if !crate::perf_flags::memory_look_aside() {
         return look();

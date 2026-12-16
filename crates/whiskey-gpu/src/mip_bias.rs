@@ -233,7 +233,7 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC, upscaler_bias: bool) -> D3D12_SAM
 /// (`upscaler_bias`) gets no automatic offset: the title's is the same
 /// formula's, and the two together sampled every texture about a level and
 /// a half finer than the console, which shimmered under the upscaler
-/// (larp-amd 4.7 to 4.7.3). A named offset is the player's own, and added.
+/// (seen in a sibling layer's releases). A named offset is the player's own, and added.
 fn adjusted(desc: D3D12_SAMPLER_DESC, mode: Mode, ratio: Option<f32>, upscaler_bias: bool) -> D3D12_SAMPLER_DESC {
     if upscaler_bias && matches!(mode, Mode::Auto | Mode::AutoSoft) {
         return desc;

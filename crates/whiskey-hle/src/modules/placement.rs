@@ -708,8 +708,8 @@ fn priority_line() {
 /// thread goes first, and the recording, the submission and the layer's
 /// threads the frame waits for wait behind it. The cap takes the other side
 /// of that contest: the job threads come down to where the recording
-/// threads, raised or not, are not always last. victory-bogdy (V1.6,
-/// `BOGDY_TITLE_PRIORITY_MAX`, from MiniXS pull request 501; both
+/// threads, raised or not, are not always last. A sibling layer (its
+/// cap from MiniXS pull request 501,
 /// GPL-3.0-or-later) measured frames over 50 ms in 2% of a 4-minute run
 /// against 13 to 28% without it, on its own tree; it has not been measured
 /// on this one, which is why it is asked for. Written anew from the idea.

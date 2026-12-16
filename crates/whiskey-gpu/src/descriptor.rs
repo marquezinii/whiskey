@@ -1391,8 +1391,9 @@ pub(crate) fn writing(handle: u64) -> Writing {
 /// Spins in [`read_record`] before it sleeps 1 ms between reads. An
 /// ordinary write to another slot of the stripe ends well within them (32
 /// were too few: recording threads slept on such writes, 50-100 ms spikes
-/// of frame time in larp's measurements); past them the writer is taken to
-/// be preempted.
+/// of frame time in the measurements of the project this is from); past
+/// them the writer is taken to be preempted. From larp (commits f63a6f58
+/// and a9d77b86), GPL-3.0-or-later.
 const READ_SPINS: u32 = 2048;
 
 /// The first `N` words of the record at `handle` (3: tag, index,

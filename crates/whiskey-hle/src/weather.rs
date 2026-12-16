@@ -59,7 +59,7 @@
 //! rain's intensity set while they rain. Written anew, with the yield turned
 //! the other way (theirs keeps going under a forced or frozen weather). The
 //! account of what holds the weather is sov87's weather fix's and
-//! LarpCity's. The hook: `apps/whiskey` `hooks.rs` `weather`; the table:
+//! a sibling layer's. The hook: `apps/whiskey` `hooks.rs` `weather`; the table:
 //! `whiskey_game::hooks::Weather`.
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};

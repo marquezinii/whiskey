@@ -180,7 +180,7 @@ impl LastInput {
 const DUALSENSE_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 /// Installs the DualSense adaptive-trigger, R2 vehicle notch, PS5 rumble curve,
-/// dynamic light bar and USB PadHaptics hooks (ported from larpcity/larp
+/// dynamic light bar and USB PadHaptics hooks (ported from larp
 /// #1525/#1380/#1672). Call once the title is mapped, before it runs.
 /// Whiskey: only in the image of [`DUALSENSE_BUILD`] (`blake3_hex` the
 /// mapped one's); each hook still checks the code or pointer it replaces.
@@ -195,7 +195,7 @@ pub fn install_dualsense_triggers(blake3_hex: &str) {
 }
 
 /// Stops rumble and releases DualSense adaptive triggers on all open
-/// PlayStation pads (larpcity/larp#875); `true` when a pad was told to.
+/// PlayStation pads (larp #875); `true` when a pad was told to.
 pub fn stop_playstation_rumble() -> bool {
     playstation::stop_rumble()
 }
@@ -616,7 +616,7 @@ impl Device {
             supported_input: kind(index),
             // Low and high frequency, plus the trigger motors while a
             // PlayStation pad's effects are forwarded (their levels drive
-            // the trigger rumble fallback; larpcity/larp#1525). Not without
+            // the trigger rumble fallback; larp #1525). Not without
             // one (VODKA lists them whenever its hooks are placed): the
             // title may send a pad with trigger motors other levels, and
             // the host's pads have nowhere to play the triggers' share.

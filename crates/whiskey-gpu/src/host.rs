@@ -2846,7 +2846,7 @@ pub(crate) fn dred_on() -> bool {
 /// not `0`, `off` or `false` (`crate::perf_flags::switch_on`). Any value
 /// turned it on before, `0` too.
 ///
-/// From larp-amd pull request 1420 (iceboerg00/larp-amd, GPL-3.0).
+/// From larp-amd pull request 1420, GPL-3.0.
 pub(crate) fn d3d12_debug_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::perf_flags::switch("WHISKEY_D3D12_DEBUG", false))
@@ -13786,9 +13786,10 @@ impl Host {
         }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         // The window the swap chain was made for can be destroyed after it
-        // (a report to larp: the title's first window went at frame 3 and
-        // another took its place). Presents to a dead window show nothing, so the visible
-        // one stayed white: make the swap chain again for the current window.
+        // (a report to the project this fix is from: the title's first window went at frame 3
+        // and another took its place). Presents to a dead window show nothing, so the visible
+        // one stayed white: make the swap chain again for the current window. From larp
+        // (commit 95df3387), GPL-3.0-or-later, adapted.
         if let Some(p) = presenter.as_ref()
             && !window_alive(p.hwnd)
         {

@@ -294,7 +294,7 @@ impl Want {
     /// and where there is none to spare a few hundred bytes still fit; the
     /// bytes would otherwise not go up at all.
     ///
-    /// From larp-amd (iceboerg00/larp-amd, pull request 1400, a port of vodka
+    /// From larp-amd (pull request 1400, a port of vodka
     /// 0.7.1), GPL-3.0; written anew.
     pub(crate) fn make_for_close(self) -> Option<Made> {
         self.make_for_close_with(Want::make)

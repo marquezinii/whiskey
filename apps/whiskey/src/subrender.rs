@@ -158,9 +158,9 @@ type TrackMap = std::collections::HashMap<usize, &'static Cells>;
 /// allocates again at the same address gets the same cells, cleared, as it
 /// did with the one lock.
 ///
-/// Ported from larp (larpcity/larp, commit c726e095), GPL-3.0-or-later: the
+/// Ported from larp (commit c726e095), GPL-3.0-or-later: the
 /// tables, the split maps and the tests below. The tables are `Cell`s here
-/// in place of larp's `UnsafeCell` (the same code for a `Copy` pair, with
+/// in place of the original's `UnsafeCell` (the same code for a `Copy` pair, with
 /// no `unsafe`), and a thread whose table is gone asks the maps.
 static TRACK: [std::sync::RwLock<Option<TrackMap>>; SHARDS] = [const { std::sync::RwLock::new(None) }; SHARDS];
 
@@ -233,7 +233,7 @@ type ShadowMap = std::collections::HashMap<(usize, usize, usize), usize>;
 /// same 32 bytes for the whole run; what changes is their content, which
 /// [`shadow_view`] copies anew at every use.
 ///
-/// Ported from larp (larpcity/larp, commit c726e095), GPL-3.0-or-later.
+/// Ported from larp (commit c726e095), GPL-3.0-or-later.
 static SHADOW_VIEWS: [std::sync::RwLock<Option<ShadowMap>>; SHARDS] = [const { std::sync::RwLock::new(None) }; SHARDS];
 
 /// The view of `key` (whose hash is `hash`) from the maps, made if there
@@ -1127,7 +1127,7 @@ mod tests {
     }
 
     // The three tests of the per-thread tables: ported from larp
-    // (larpcity/larp, commit c726e095), GPL-3.0-or-later.
+    // (commit c726e095), GPL-3.0-or-later.
 
     #[test]
     fn track_cell_tls_returns_stable_pointers_and_observes_in_place_reset() {

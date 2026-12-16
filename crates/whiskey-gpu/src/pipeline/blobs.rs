@@ -563,7 +563,7 @@ fn host_removed_reason() -> windows::core::Result<()> {
 /// device is lost ([`creation_failure`]): no description, with or without
 /// a stage, can be made on it then.
 ///
-/// From larp-amd pull request 1418 (iceboerg00/larp-amd, GPL-3.0).
+/// From larp-amd pull request 1418, GPL-3.0.
 pub(crate) fn device_gone(error: &windows::core::Error) -> bool {
     device_lost(creation_failure(error.clone(), host_removed_reason).code())
 }

@@ -970,8 +970,8 @@ impl Wait {
     /// The wait after a dispatch of the program `hash`, for the one program whose output
     /// later work reads with no barrier of the title's between that holds on the host: the
     /// distant windows' emissive cull. Without it the lit windows of far towers flicker (seen
-    /// on AMD, on Windows and under Wine, and gone with the wait; larp measured under 0.15 ms
-    /// a frame for it).
+    /// on AMD, on Windows and under Wine, and gone with the wait; the project this is from
+    /// measured under 0.15 ms a frame for it). From larp pull request 5243, GPL-3.0-or-later.
     pub(crate) fn after_compute(hash: &str) -> Option<Self> {
         (hash == "a1f6cdf8874960a9").then_some(Self::WindowVisibility)
     }

@@ -17,7 +17,7 @@
 //! The counters are kept with the switch off too: they say what it would let go of
 //! ([`report`]).
 //!
-//! The idea is that of VIctory Bogdy (pull request 215, `emptywork.rs`), GPL-3.0, written anew
+//! The idea is that of a sibling layer, written anew
 //! without its guards for passes this layer does not have, and for any card (it asks for an
 //! AMD one).
 

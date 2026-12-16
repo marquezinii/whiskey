@@ -2224,7 +2224,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
     }),
     // Facts of this build taken from other projects' tables, no code: the update, the globals
-    // and the records' layout as sov87's weather fix (VODKA's table), LarpCity's (Palmline's)
+    // and the records' layout as sov87's weather fix (VODKA's table), Palmline's
     // and the rain fix VODKA carries name them; the uses are the instructions Palmline's
     // weather fix and its trainer table quote (in the lookup by hash at title+0x1CD_5210,
     // set-now at title+0x237_1E60 and the update), their targets worked out again here. Not

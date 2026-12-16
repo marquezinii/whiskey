@@ -8900,7 +8900,7 @@ impl<'a> Lower<'a> {
     /// [`Self::handle`] keeps for the loads through the same view, and non-uniform. AMD's shader
     /// compiler fails on a size query sharing a uniform heap handle with loads (an access
     /// violation in `amdxc64.dll` at +0x861b9f, reading 0x8, while it made a compute pipeline;
-    /// larp issue #1723), and the guard then left those pipelines out. To every other host a
+    /// reported elsewhere), and the guard then left those pipelines out. To every other host a
     /// second handle of the same slot is the same view.
     fn measured_handle(&mut self, site: Site, src: &Source, props: (u32, u32)) -> Result<V, Why> {
         let Source::Loaded { load, first } = src else {

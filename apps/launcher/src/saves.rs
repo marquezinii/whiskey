@@ -1,5 +1,5 @@
-//! Saves from another launcher: the game's saves another install of the layer kept (larp's,
-//! VODKA's, Yotikz's, an earlier Whiskey's, another fork's), found on this PC or in a folder the user picks, copied into
+//! Saves from another launcher: the game's saves another install of the layer kept
+//! (VODKA's, Yotikz's, an earlier Whiskey's, another fork's), found on this PC or in a folder the user picks, copied into
 //! this install's so the game goes on where it was left.
 //!
 //! Every install of the layer keeps them alike, in its data folder: `saves\<player>\<service

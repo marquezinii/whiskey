@@ -496,8 +496,8 @@ fn depth_now() -> (usize, usize) {
 /// `above` is for an A/B of the other side of that trade: a texture or a
 /// stretch of road that lands frames late is detail the console shows and
 /// the player does not, and above the title's threads the reads land sooner
-/// while the recording waits for them. victory-bogdy (GPL-3.0-or-later,
-/// V2.3) runs its workers above normal and found roads and textures that
+/// while the recording waits for them. A sibling layer runs its workers
+/// above normal and found roads and textures that
 /// came late on an AMD card came in time; nothing of it is measured here.
 /// With `WHISKEY_DSTORAGE_YIELD_MS` the workers also give way while the
 /// title submits ([`yield_ms`]).
@@ -536,9 +536,8 @@ fn worker_priority_of(value: Option<&str>) -> Option<i32> {
 /// flights) is counted too, so a worker may stand aside while the processor
 /// is free: one more reason the switch is off and for an A/B.
 ///
-/// The idea is victory-bogdy's (GPL-3.0-or-later, V2.4
-/// `BOGDY_DSTORAGE_YIELD_MS`: its workers give way while a submission waits
-/// for its lists' translators), written anew for where this layer's frame
+/// The idea is a sibling layer's (its workers give way while a submission
+/// waits for its lists' translators), written anew for where this layer's frame
 /// waits.
 fn yield_ms() -> u64 {
     static MS: OnceLock<u64> = OnceLock::new();
